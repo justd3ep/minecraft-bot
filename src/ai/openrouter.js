@@ -414,11 +414,19 @@ class OpenRouterClient {
       }
     }
 
+    const reasoning =
+      typeof message.reasoning === 'string' && message.reasoning.trim()
+        ? message.reasoning.trim()
+        : typeof message.reasoning_content === 'string' && message.reasoning_content.trim()
+          ? message.reasoning_content.trim()
+          : '';
+
     return {
       id: data.id || null,
       model: usage.model,
       finishReason: choice.finish_reason || null,
       content: typeof message.content === 'string' ? message.content : '',
+      reasoning,
       toolCalls,
       rawAssistantMessage: {
         role: 'assistant',

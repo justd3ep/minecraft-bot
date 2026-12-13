@@ -1,0 +1,13 @@
+---
+name: my-custom-skill
+description: Short summary of what this skill teaches the bot
+triggers: [keyword1, keyword2, block_or_goal_name]
+always: false
+enabled: true
+---
+
+# Step-by-Step Instructions
+
+1. Add concise, concrete tool guidance here.
+2. Rename this file to `skills/my-custom-skill.md` (or `skills/my-custom-skill/SKILL.md`).
+3. Run `/skills` in the bot terminal to verify it is loaded!

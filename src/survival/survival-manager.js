@@ -2,6 +2,7 @@
 
 const { evaluateSurvivalState } = require('../utils/safety');
 const { findBestFoodInInventory } = require('../bot/events');
+const { equipBestWeaponAndShield } = require('../tools/combat');
 
 /**
  * Dedicated critical-health & survival manager:
@@ -47,6 +48,13 @@ class SurvivalManager {
         this.logger.warn(
           `SurvivalManager handling critical health (${survival.health}/20, food=${survival.food}/20, hostilesNearby=${hasImmediateHostiles}).`
         );
+      }
+
+      // Equip best defensive off-hand gear (totem_of_undying preferred at low HP, else shield)
+      try {
+        await equipBestWeaponAndShield(bot);
+      } catch (_err) {
+        // Off-hand equip best-effort during emergency
       }
 
       if (hasImmediateHostiles) {

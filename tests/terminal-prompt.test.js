@@ -49,8 +49,16 @@ test('TerminalPrompt executes slash commands, switches model, and routes natural
   fakeConnectionManager.getBot = () => fakeBot;
   fakeConnectionManager.isConnected = () => true;
 
+  const recentThoughts = [
+    {
+      timestamp: '2026-12-13T15:00:00.000Z',
+      kind: 'thought',
+      thought: 'Unequipping iron armor before depositing into base chest.',
+    },
+  ];
   const fakeTaskManager = new EventEmitter();
   fakeTaskManager.getStatusSnapshot = () => ({ activeTask: null, queuedCount: 0 });
+  fakeTaskManager.getRecentThoughts = () => recentThoughts;
   fakeTaskManager.cancelAllTasks = () => {
     stopCalled = true;
   };
@@ -117,6 +125,24 @@ test('TerminalPrompt executes slash commands, switches model, and routes natural
 
   await cli.handleLine('/learnings');
   assert.match(printed, /Always keep torches in hotbar/);
+  assert.match(printed, /\[LEARNED\]\[notes\] Always keep torches in hotbar/);
+
+  fakeTaskManager.emit('bot_thought', {
+    kind: 'thought',
+    thought: 'Equipping totem_of_undying into off-hand because HP is low.',
+  });
+  assert.match(printed, /\[THOUGHT\] Equipping totem_of_undying into off-hand because HP is low\./);
+
+  await cli.handleLine('/thoughts');
+  assert.match(printed, /Unequipping iron armor before depositing into base chest\./);
+
+  autoLearner.emit('task_reviewed', {
+    source: 'local',
+    summary: '"store armor" (2.0s): store_items | changes: unequipped torso:iron_chestplate',
+    checkNote: 'Verified: 1 action(s) succeeded.',
+  });
+  assert.match(printed, /\[SUMMARY\] "store armor"/);
+  assert.match(printed, /\[CHECK\] Verified: 1 action\(s\) succeeded\./);
 
   await cli.handleLine('/quit');
   assert.equal(exitCalled, true);

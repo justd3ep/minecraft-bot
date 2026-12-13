@@ -69,6 +69,8 @@ Any new prompt you type immediately cancels and replaces whatever task is curren
 | `/inv` | Show inventory counts and equipped gear |
 | `/stop` | Immediately cancel the current task and stop movement/mining/combat |
 | `/rerun` (or `rerun`) | Rerun the last command |
+| `/thoughts` | View the bot's recent LLM thoughts and planned tool decisions |
+| `/skills` | List loaded Markdown skills from `skills/` (or `/skills reload`, `/skills <name>`) |
 | `/learnings` | View survival lessons and shortcuts recorded in `data/learnings.md` |
 | `/learn <rule>` | Save a permanent survival tip or shortcut into `data/learnings.md` |
 | `/pause` / `/resume` | Pause the current task or resume paused tasks |
@@ -126,6 +128,7 @@ src/
 ├── survival/                # Critical health, auto-eat, self-defense & food hunting
 ├── tools/                   # AJV-validated tool registry & Minecraft gameplay tools
 └── utils/                   # Config, Winston logger (redacted), validation, safety rules
+skills/                      # Drop-in Markdown skill playbooks (`*.md` or `*/SKILL.md`)
 dashboard/                   # Optional React + Vite + Tailwind CSS UI
 scripts/                     # test-connection.js and run-goal.js
 tests/                       # node:test unit & integration tests

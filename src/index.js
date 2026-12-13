@@ -4,6 +4,7 @@ const { defaultConfig, validateConfig } = require('./utils/config');
 const { createLogger } = require('./utils/logger');
 const { MemoryManager } = require('./memory/memory-manager');
 const { AutoLearner } = require('./memory/auto-learner');
+const { SkillLoader } = require('./skills/skill-loader');
 const { BotConnectionManager } = require('./bot/connection');
 const { OpenRouterClient } = require('./ai/openrouter');
 const { ToolCaller } = require('./ai/tool-caller');
@@ -44,14 +45,23 @@ async function createApplication(customConfig = null) {
   );
 
   const memoryManager = new MemoryManager(config.storage.sqliteDbPath, logger.childModule('memory'));
-  const autoLearner = new AutoLearner(config.storage.learningsMdPath, {
-    enabled: config.ai.autoLearnEnabled,
-    logger: logger.childModule('auto-learn'),
-  });
   const openrouter = new OpenRouterClient(config, {
     logger: logger.childModule('openrouter'),
     memoryManager,
   });
+  const autoLearner = new AutoLearner(config.storage.learningsMdPath, {
+    enabled: config.ai.autoLearnEnabled,
+    llmReflectEnabled: config.ai.autoLearnLlmReflect,
+    openrouter,
+    logger: logger.childModule('auto-learn'),
+  });
+  const skillLoader = new SkillLoader(config.storage.skillsDir, {
+    enabled: config.ai.skillsEnabled,
+    logger: logger.childModule('skills'),
+  });
+  if (config.ai.skillsEnabled) {
+    logger.info(`Loaded ${skillLoader.listSkills().length} skill file(s) from ${config.storage.skillsDir}`);
+  }
 
   let taskManager = null;
   let chatHandler = null;
@@ -66,6 +76,9 @@ async function createApplication(customConfig = null) {
 
   const toolCaller = new ToolCaller({
     openrouter,
+    memoryManager,
+    autoLearner,
+    skillLoader,
     registry,
     config,
     logger: logger.childModule('tool-caller'),
@@ -76,6 +89,7 @@ async function createApplication(customConfig = null) {
     toolCaller,
     memoryManager,
     autoLearner,
+    skillLoader,
     config,
     logger: logger.childModule('planner'),
   });
@@ -172,7 +186,13 @@ async function createApplication(customConfig = null) {
   });
 
   taskManager.on('task_completed', (task) => {
-    autoLearner.observeTaskCompletion(task);
+    Promise.resolve(autoLearner.observeTaskCompletion(task)).catch((err) => {
+      logger.debug(`Post-task learning error: ${err.message}`);
+    });
+  });
+
+  taskManager.on('task_failed', (task) => {
+    autoLearner.observeTaskFailure(task);
   });
 
   const args = process.argv.slice(2);
@@ -204,6 +224,9 @@ async function createApplication(customConfig = null) {
     logger,
     memoryManager,
     openrouter,
+    memoryManager,
+    autoLearner,
+    skillLoader,
     registry,
     planner,
     recovery,
@@ -232,6 +255,7 @@ async function createApplication(customConfig = null) {
           openrouter,
           memoryManager,
           autoLearner,
+          skillLoader,
           onExit: async () => {
             await appInstance.shutdown();
             process.exit(0);

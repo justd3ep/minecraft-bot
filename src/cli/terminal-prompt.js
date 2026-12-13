@@ -17,6 +17,7 @@ class TerminalPrompt {
     openrouter,
     memoryManager,
     autoLearner,
+    skillLoader,
     onExit,
     input = process.stdin,
     output = process.stdout,
@@ -28,6 +29,7 @@ class TerminalPrompt {
     this.openrouter = openrouter;
     this.memoryManager = memoryManager;
     this.autoLearner = autoLearner;
+    this.skillLoader = skillLoader;
     this.onExit = onExit;
     this.input = input;
     this.output = output;
@@ -113,7 +115,7 @@ class TerminalPrompt {
     this.printLine('');
     this.printLine('=== Minecraft AI Terminal Prompt ===');
     this.printLine('Type any natural-language instruction (e.g. "collect 16 oak logs and return to base")');
-    this.printLine('Commands: /help  /status  /inv  /stop  /pause  /resume  /rerun  /learnings  /learn <rule>  /model  /usage  /say <msg>  /reconnect  /quit');
+    this.printLine('Commands: /help  /status  /inv  /stop  /pause  /resume  /rerun  /thoughts  /skills  /learnings  /learn <rule>  /model  /usage  /say <msg>  /reconnect  /quit');
     this.printLine('====================================');
   }
 
@@ -146,6 +148,32 @@ class TerminalPrompt {
 
     bind(this.taskManager, 'task_cancelled', (task) => {
       this.printLine(`[TASK CANCELLED] "${task.instruction}"`);
+    });
+
+    bind(this.taskManager, 'bot_thought', (entry) => {
+      const tag =
+        entry.kind === 'skill'
+          ? 'SKILL'
+          : entry.kind === 'playbook'
+            ? 'PLAYBOOK'
+            : entry.kind === 'decision'
+              ? 'PLAN'
+              : 'THOUGHT';
+      this.printLine(`[${tag}] ${entry.thought}`);
+    });
+
+    bind(this.autoLearner, 'learned', (entry) => {
+      const suffix = entry.reinforced ? ' (reinforced)' : '';
+      this.printLine(`[LEARNED][${entry.category}]${suffix} ${entry.text}`);
+    });
+
+    bind(this.autoLearner, 'task_reviewed', (review) => {
+      if (review.source === 'ai') {
+        this.printLine(`[AI REVIEW] ${review.summary} | Check: ${review.checkNote}`);
+      } else {
+        this.printLine(`[SUMMARY] ${review.summary}`);
+        this.printLine(`[CHECK] ${review.checkNote}`);
+      }
     });
 
     bind(this.connectionManager, 'bot_ready', ({ bot, isReconnect }) => {
@@ -187,6 +215,8 @@ class TerminalPrompt {
           '  /pause              Pause current task (resumable later)',
           '  /resume             Resume paused or unfinished tasks',
           '  /rerun              Rerun the last failed or completed command',
+          '  /thoughts           Show recent LLM reasoning and action decisions',
+          '  /skills [name]      List loaded Markdown skills (or /skills reload, /skills <name>)',
           '  /learnings          Show saved survival & shortcut lessons from learnings.md',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
           '  /model [id]         Show or switch the exact OpenRouter model ID',
@@ -279,6 +309,62 @@ class TerminalPrompt {
       return { handled: true, command: 'rerun', task: rerunTask || null };
     }
 
+    if (lower === '/thoughts' || lower === '/thought' || lower === '/thinking' || lower === 'thoughts') {
+      const thoughts =
+        typeof this.taskManager?.getRecentThoughts === 'function'
+          ? this.taskManager.getRecentThoughts(15)
+          : [];
+      if (thoughts.length === 0) {
+        this.printLine('No thoughts recorded yet. Give the bot an instruction to see live thoughts.');
+      } else {
+        this.printLine(`Recent Bot Thoughts (${thoughts.length}):`);
+        for (const t of thoughts) {
+          const timeStr = t.timestamp ? t.timestamp.slice(11, 19) : '';
+          const tag =
+            t.kind === 'skill'
+              ? 'SKILL'
+              : t.kind === 'playbook'
+                ? 'PLAYBOOK'
+                : t.kind === 'decision'
+                  ? 'PLAN'
+                  : 'THOUGHT';
+          this.printLine(`  [${timeStr}][${tag}] ${t.thought}`);
+        }
+      }
+      return { handled: true, command: 'thoughts' };
+    }
+
+    if (lower === '/skills' || lower === 'skills' || lower.startsWith('/skills ')) {
+      if (!this.skillLoader) {
+        this.printLine('SkillLoader is not enabled.');
+        return { handled: true, command: 'skills' };
+      }
+      const arg = line.replace(/^\/?skills\s*/i, '').trim();
+      if (arg.toLowerCase() === 'reload') {
+        const reloaded = this.skillLoader.reloadIfChanged(true);
+        this.printLine(`Reloaded ${reloaded.length} skill(s) from ${this.skillLoader.skillsDir}`);
+        return { handled: true, command: 'skills' };
+      }
+      if (arg) {
+        const skill = this.skillLoader.getSkill(arg);
+        if (!skill) {
+          this.printLine(`Skill "${arg}" not found. Run /skills to see loaded skills.`);
+        } else {
+          this.printLine(`Skill "${skill.name}" (${skill.relativePath}):`);
+          this.printLine(`  Triggers: ${skill.triggers.join(', ') || '(none)'}`);
+          this.printLine(skill.body);
+        }
+        return { handled: true, command: 'skills' };
+      }
+      const skills = this.skillLoader.listSkills();
+      this.printLine(`Skills directory: ${this.skillLoader.skillsDir} (${skills.length} loaded)`);
+      for (const s of skills) {
+        const state = s.enabled ? (s.always ? 'always' : 'auto') : 'disabled';
+        this.printLine(`  - ${s.name} [${state}] -> ${s.description || s.relativePath}`);
+      }
+      return { handled: true, command: 'skills' };
+    }
+
     if (lower === '/learnings' || lower === 'learnings') {
       if (!this.autoLearner) {
         this.printLine('AutoLearner is not enabled.');
@@ -288,7 +374,7 @@ class TerminalPrompt {
       this.printLine(`Playbook file: ${data.path}`);
       for (const [cat, entries] of Object.entries(data.sections)) {
         this.printLine(`  [${cat}] (${entries.length})`);
-        for (const item of entries.slice(0, 5)) {
+        for (const item of entries.slice(0, 10)) {
           this.printLine(`    - [${item.date}] ${item.text}${item.count > 1 ? ` (seen ${item.count}x)` : ''}`);
         }
       }

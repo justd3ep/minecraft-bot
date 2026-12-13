@@ -2,6 +2,49 @@
 
 const { buildCompactPromptState } = require('../bot/events');
 
+function summarizeToolResult(result) {
+  if (!result || typeof result !== 'object') return null;
+  const pickKeys = [
+    'collected',
+    'crafted',
+    'smelted',
+    'equipped',
+    'unequipped',
+    'droppedItem',
+    'droppedCount',
+    'dropped',
+    'deposited',
+    'withdrawn',
+    'chestPosition',
+    'template',
+    'blocksPlaced',
+    'target',
+    'outcome',
+    'ate',
+    'hunted',
+  ];
+  const out = {};
+  for (const k of pickKeys) {
+    if (result[k] !== undefined && result[k] !== null) {
+      out[k] = result[k];
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+function captureReviewSnapshot(bot, config) {
+  if (!bot || !bot.entity) return null;
+  const snap = buildCompactPromptState(bot, config);
+  if (!snap) return null;
+  return {
+    position: snap.position ? { ...snap.position } : null,
+    health: snap.health,
+    food: snap.food,
+    inventoryCounts: { ...(snap.inventoryCounts || {}) },
+    equipped: { ...(snap.equipped || {}) },
+  };
+}
+
 function sleep(ms, abortSignal = null) {
   return new Promise((resolve) => {
     if (abortSignal?.aborted) {
@@ -39,7 +82,7 @@ class TaskExecutor {
   /**
    * Run a task from its current state until completion, failure, pause, or cancellation.
    */
-  async executeTask(task, { getBot, abortController }) {
+  async executeTask(task, { getBot, abortController, onThought = null }) {
     const abortSignal = abortController.signal;
     const maxCycles = this.config.ai?.maxStepsPerTask || 25;
     const decisionDelayMs = this.config.ai?.decisionIntervalMs || 2500;
@@ -60,6 +103,9 @@ class TaskExecutor {
 
         const bot = getBot();
         const snapshot = bot ? buildCompactPromptState(bot, this.config) : null;
+        if (!task._startSnapshot && bot) {
+          task._startSnapshot = captureReviewSnapshot(bot, this.config);
+        }
         const memCtx = this.memoryManager
           ? this.memoryManager.getRelevantContext({
               query: task.instruction,
@@ -80,6 +126,11 @@ class TaskExecutor {
       // FSM State: EXECUTING
       task.status = 'running';
       emitState();
+
+      if (!task._startSnapshot) {
+        const startBot = getBot();
+        task._startSnapshot = captureReviewSnapshot(startBot, this.config);
+      }
 
       const conversationHistory = Array.isArray(task.progress?.conversationHistory)
         ? [...task.progress.conversationHistory]
@@ -115,6 +166,7 @@ class TaskExecutor {
             conversationHistory,
             recoveryHint,
             abortSignal,
+            onThought,
             onToolResult: ({ toolCall, result }) => {
               if (!Array.isArray(task._toolHistory)) {
                 task._toolHistory = [];
@@ -123,8 +175,11 @@ class TaskExecutor {
                 name: toolCall.name,
                 args: toolCall.arguments,
                 ok: result.ok,
+                errorCode: result.errorCode || null,
+                error: result.error ? String(result.error).slice(0, 140) : null,
+                summary: summarizeToolResult(result),
               });
-              if (task._toolHistory.length > 15) {
+              if (task._toolHistory.length > 25) {
                 task._toolHistory.shift();
               }
               if (this.planner?.autoLearner) {
@@ -223,6 +278,10 @@ class TaskExecutor {
 
         // LLM completed reasoning with no more tool calls
         if (cycleResult.status === 'completed' && !anyFailed) {
+          const endBot = getBot();
+          if (endBot) {
+            task._endSnapshot = captureReviewSnapshot(endBot, this.config);
+          }
           task.plan = (task.plan || []).map((step) => ({ ...step, status: 'done' }));
           task.currentStep = Math.max(0, task.plan.length - 1);
           task.status = 'completed';

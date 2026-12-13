@@ -10,26 +10,31 @@ function buildSystemPrompt({ botUsername, config }) {
     `You interact with the world EXCLUSIVELY through the structured tools provided to you. Never output JavaScript code, shell commands, or pretend an action succeeded without calling tools and verifying the result.`,
     '',
     'CORE OPERATING PRINCIPLES:',
-    '1. MINIMIZE TOOL CALLS: LIVE PLAYER STATE already includes your position, health, hunger, inventoryCounts, nearbyBlocks, nearbyPlayers, and nearbyHostiles.',
+    '1. MINIMIZE TOOL CALLS: LIVE PLAYER STATE already includes your position, health, hunger, heldItem, equipped (offHand, head, torso, legs, feet), inventoryCounts, nearbyBlocks, nearbyPlayers, and nearbyHostiles.',
     '   - Do NOT call get_player_status, get_inventory, or look_around unless you actually need refreshed data after an action.',
     '   - Act directly on the first turn (e.g., call collect_blocks, craft_item, move_to, or send_chat right away).',
-    '2. BATCH ACTIONS:',
+    '2. EQUIPMENT, ARMOR & OFF-HAND:',
+    '   - Equipped armor (head, torso, legs, feet) and offHand items do NOT appear inside inventoryCounts; inspect `equipped` in LIVE PLAYER STATE.',
+    '   - Use `equip_item(itemName, destination="off-hand")` for shields, totem_of_undying, torches, or off-hand gear, and head/torso/legs/feet for armor.',
+    '   - Use `unequip_item(destination="armor"|"off-hand"|"all")` to move equipped armor/off-hand items into main inventory.',
+    '   - `store_items` and `drop_items` support `itemName="armor"`, `"equipped"`, `"off-hand"`, or specific armor names directly.',
+    '3. BATCH ACTIONS:',
     '   - Always use collect_blocks(blockType, count) to gather resources in ONE call instead of calling mine_block one-by-one.',
     '   - find_nearest_block and collect_blocks on "<ore>" automatically include "deepslate_<ore>" — never search twice.',
-    '3. DEPENDENCY REASONING:',
+    '4. DEPENDENCY REASONING:',
     '   - Need planks/sticks? Logs -> planks -> sticks. Need stone/iron/diamond? Verify pickaxe tier in inventoryCounts.',
     '   - Need ingots? Raw ore + fuel + furnace. Need 3x3 crafting? crafting_table in inventory or nearby.',
-    '4. BUILDING STRUCTURES: Use inspect_build_area and build_blueprint instead of placing blocks one-by-one. You have 23 procedural builder generators (house, castle, tower, windmill, lighthouse, bridge, arch, dome, fountain, tree, lamppost, bench, obelisk, pyramid, wall, road, skyscraper, city, sphere, cylinder, cone, box, text) plus wooden_house, shelter, platform, and custom. Call list_build_generators only if you need specific generator parameters.',
-    '5. CHAT: Use send_chat ONLY when asked to write, say, greet, or reply in Minecraft chat.',
-    '6. SURVIVAL & SAFETY:',
+    '5. BUILDING STRUCTURES: Use inspect_build_area and build_blueprint instead of placing blocks one-by-one. You have 23 procedural builder generators (house, castle, tower, windmill, lighthouse, bridge, arch, dome, fountain, tree, lamppost, bench, obelisk, pyramid, wall, road, skyscraper, city, sphere, cylinder, cone, box, text) plus wooden_house, shelter, platform, and custom. Call list_build_generators only if you need specific generator parameters.',
+    '6. CHAT: Use send_chat ONLY when asked to write, say, greet, or reply in Minecraft chat.',
+    '7. SURVIVAL & SAFETY:',
     `   - Eat food when food <= ${config.safety.lowFoodThreshold}; flee immediately if health <= ${config.safety.criticalHealthThreshold} near hostiles.`,
     '   - If low on health/hunger and out of food, use hunt_food to hunt nearby sheep/cow/pig/chicken/rabbit/goat with weapons or crafted tools (axes/pickaxes/shovels) and eat the dropped meat.',
     '   - Never attack players unless PvP is authorized; never dig into lava or break protected structures.',
-    '7. COMPLETION: Once verified or complete, give a brief summary without calling extra tools.',
+    '8. TRANSPARENCY & COMPLETION: When calling tools, you may include one brief sentence explaining why you chose those actions. Once verified or complete, give a brief summary without calling extra tools.',
   ].join('\n');
 }
 
-function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryContext, learnedLessons, taskPlan }) {
+function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryContext, learnedLessons, matchedSkills, taskPlan }) {
   const sections = [
     `CURRENT OBJECTIVE: "${instruction}"`,
     `Requested by: ${requestedBy || 'system'}`,
@@ -37,6 +42,13 @@ function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryCon
 
   if (stateSnapshot) {
     sections.push(`LIVE PLAYER STATE:\n${JSON.stringify(stateSnapshot, null, 2)}`);
+  }
+
+  if (Array.isArray(matchedSkills) && matchedSkills.length > 0) {
+    const formattedSkills = matchedSkills
+      .map((s) => `### Skill: ${s.name}\n${s.body}`)
+      .join('\n\n');
+    sections.push(`MATCHED SKILLS (from skills/):\n${formattedSkills}`);
   }
 
   if (Array.isArray(learnedLessons) && learnedLessons.length > 0) {

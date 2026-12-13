@@ -23,6 +23,31 @@ class TaskManager extends EventEmitter {
     this.processing = false;
     this.lastTask = null;
     this.rerunTimer = null;
+    this.recentThoughts = [];
+  }
+
+  recordThought({ task = null, thought, kind = 'thought', round = null }) {
+    const clean = String(thought || '').replace(/\s+/g, ' ').trim();
+    if (!clean) return null;
+
+    const entry = {
+      timestamp: new Date().toISOString(),
+      taskId: task?.id || this.activeTask?.id || null,
+      instruction: task?.instruction || this.activeTask?.instruction || null,
+      kind,
+      round,
+      thought: clean.slice(0, 320),
+    };
+    this.recentThoughts.push(entry);
+    if (this.recentThoughts.length > 30) {
+      this.recentThoughts.shift();
+    }
+    this.emit('bot_thought', entry);
+    return entry;
+  }
+
+  getRecentThoughts(limit = 15) {
+    return this.recentThoughts.slice(-Math.max(1, limit));
   }
 
   enqueueTask({ instruction, requestedBy = 'system', priority = 5, rerunAttempt = 0, replaceCurrent = true }) {
@@ -245,6 +270,7 @@ class TaskManager extends EventEmitter {
         const finishedTask = await this.executor.executeTask(nextTask, {
           getBot: () => this.connectionManager?.getBot(),
           abortController: this.activeAbortController,
+          onThought: (info) => this.recordThought({ task: nextTask, ...info }),
         });
 
         this.activeTask = null;

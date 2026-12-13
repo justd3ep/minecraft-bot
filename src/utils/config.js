@@ -92,6 +92,8 @@ function buildConfig(overrides = {}) {
       requestsPerMinuteLimit: parseNumber(env.AI_REQUESTS_PER_MINUTE_LIMIT, 20, { min: 1, max: 120 }),
       llmDecompose: parseBool(env.AI_LLM_DECOMPOSE, false),
       autoLearnEnabled: parseBool(env.AUTO_LEARN_ENABLED, true),
+      autoLearnLlmReflect: parseBool(env.AUTO_LEARN_LLM_REFLECT, true),
+      skillsEnabled: parseBool(env.SKILLS_ENABLED, true),
       autoRerunOnError: parseBool(env.TASK_AUTO_RERUN_ON_ERROR, true),
       maxAutoReruns: parseNumber(env.TASK_MAX_AUTO_RERUNS, 2, { min: 0, max: 10 }),
       rerunDelayMs: parseNumber(env.TASK_RERUN_DELAY_MS, 3000, { min: 500, max: 30000 }),
@@ -137,6 +139,7 @@ function buildConfig(overrides = {}) {
     storage: {
       sqliteDbPath: path.resolve(process.cwd(), String(env.SQLITE_DB_PATH || './data/memory.db')),
       learningsMdPath: path.resolve(process.cwd(), String(env.LEARNINGS_MD_PATH || './data/learnings.md')),
+      skillsDir: path.resolve(process.cwd(), String(env.SKILLS_DIR || './skills')),
     },
     logging: {
       level: String(env.LOG_LEVEL || 'info').trim().toLowerCase(),

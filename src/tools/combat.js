@@ -51,18 +51,37 @@ async function equipBestWeaponAndShield(bot) {
     }
   }
 
-  let equippedShield = false;
-  const shield = items.find((i) => normalizeMinecraftName(i.name) === 'shield');
-  if (shield) {
+  const currentOffHand = bot.inventory?.slots?.[45] || null;
+  const currentOffHandName = currentOffHand ? normalizeMinecraftName(currentOffHand.name) : null;
+  const totemInInv = items.find((i) => normalizeMinecraftName(i.name) === 'totem_of_undying');
+  const shieldInInv = items.find((i) => normalizeMinecraftName(i.name) === 'shield');
+  const preferTotem = (bot.health ?? 20) <= 8;
+
+  let equippedShield = currentOffHandName === 'shield';
+  let offHand = currentOffHand ? currentOffHand.name : null;
+
+  if (preferTotem && totemInInv && currentOffHandName !== 'totem_of_undying') {
     try {
-      await bot.equip(shield, 'off-hand');
-      equippedShield = true;
+      await bot.equip(totemInInv, 'off-hand');
+      offHand = totemInInv.name;
+      equippedShield = false;
     } catch (_err) {
       // Off-hand equip optional
     }
+  } else if (currentOffHandName !== 'totem_of_undying' && currentOffHandName !== 'shield') {
+    const offHandCandidate = shieldInInv || totemInInv;
+    if (offHandCandidate) {
+      try {
+        await bot.equip(offHandCandidate, 'off-hand');
+        offHand = offHandCandidate.name;
+        equippedShield = normalizeMinecraftName(offHandCandidate.name) === 'shield';
+      } catch (_err) {
+        // Off-hand equip optional
+      }
+    }
   }
 
-  return { equippedWeapon, equippedShield };
+  return { equippedWeapon, equippedShield, offHand };
 }
 
 function createCombatTools({ config, memoryManager }) {
@@ -70,7 +89,7 @@ function createCombatTools({ config, memoryManager }) {
     {
       name: 'equip_weapon',
       category: 'combat',
-      description: 'Equip the strongest melee weapon or crafted tool (sword, axe, pickaxe, shovel) in hand and shield in off-hand.',
+      description: 'Equip the strongest melee weapon or crafted tool (sword, axe, pickaxe, shovel) in hand and shield or totem_of_undying in off-hand.',
       parameters: {
         type: 'object',
         properties: {},
@@ -78,11 +97,11 @@ function createCombatTools({ config, memoryManager }) {
       },
       async execute(_args, { bot }) {
         const gear = await equipBestWeaponAndShield(bot);
-        if (!gear.equippedWeapon && !gear.equippedShield) {
+        if (!gear.equippedWeapon && !gear.equippedShield && !gear.offHand) {
           return {
             ok: false,
             errorCode: 'NO_WEAPON_AVAILABLE',
-            error: 'No sword, axe, tool, or shield found in inventory.',
+            error: 'No sword, axe, tool, shield, or totem found in inventory.',
           };
         }
         return { ok: true, ...gear };

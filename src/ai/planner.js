@@ -7,11 +7,12 @@ const { buildSystemPrompt, buildContextPrompt, buildDecompositionPrompt } = requ
  * structured step checklists and drives bounded tool-calling cycles.
  */
 class Planner {
-  constructor({ openrouter, toolCaller, memoryManager, autoLearner, config, logger } = {}) {
+  constructor({ openrouter, toolCaller, memoryManager, autoLearner, skillLoader, config, logger } = {}) {
     this.openrouter = openrouter;
     this.toolCaller = toolCaller;
     this.memoryManager = memoryManager;
     this.autoLearner = autoLearner;
+    this.skillLoader = skillLoader || null;
     this.config = config;
     this.logger = logger;
   }
@@ -78,6 +79,7 @@ class Planner {
     recoveryHint = null,
     abortSignal = null,
     onToolResult = null,
+    onThought = null,
   }) {
     const systemPrompt = buildSystemPrompt({
       botUsername: this.config.minecraft.username,
@@ -96,9 +98,27 @@ class Planner {
       ? this.autoLearner.getRelevantLearnings(task.instruction, 5)
       : [];
 
+    const matchedSkills = this.skillLoader
+      ? this.skillLoader.getRelevantSkills(task.instruction, { maxSkills: 2, maxCharsPerSkill: 900 })
+      : [];
+
     const messages = Array.isArray(conversationHistory) ? [...conversationHistory] : [];
 
     if (messages.length === 0) {
+      if (typeof onThought === 'function' && matchedSkills.length > 0) {
+        await onThought({
+          thought: `Loaded ${matchedSkills.length} skill(s): ${matchedSkills.map((s) => s.name).join(', ')}`,
+          kind: 'skill',
+          round: 0,
+        });
+      }
+      if (typeof onThought === 'function' && learnedLessons.length > 0) {
+        await onThought({
+          thought: `Using ${learnedLessons.length} learned rule(s): ${learnedLessons.join(' | ')}`,
+          kind: 'playbook',
+          round: 0,
+        });
+      }
       messages.push({
         role: 'user',
         content: buildContextPrompt({
@@ -107,6 +127,7 @@ class Planner {
           stateSnapshot,
           memoryContext,
           learnedLessons,
+          matchedSkills,
           taskPlan: task.plan,
         }),
       });
@@ -114,7 +135,7 @@ class Planner {
       const updateLines = [
         `CYCLE UPDATE (step ${task.currentStep + 1}/${Math.max(1, task.plan.length)}):`,
         stateSnapshot
-          ? `Pos: ${JSON.stringify(stateSnapshot.position)}, HP: ${stateSnapshot.health}/20, Food: ${stateSnapshot.food}/20, Inventory: ${JSON.stringify(stateSnapshot.inventoryCounts || {})}`
+          ? `Pos: ${JSON.stringify(stateSnapshot.position)}, HP: ${stateSnapshot.health}/20, Food: ${stateSnapshot.food}/20, Equipped: ${JSON.stringify(stateSnapshot.equipped || {})}, Inventory: ${JSON.stringify(stateSnapshot.inventoryCounts || {})}`
           : '',
         recoveryHint ? `RECOVERY GUIDANCE: ${recoveryHint}` : 'Continue executing the objective or finish with a brief summary.',
       ].filter(Boolean);
@@ -138,6 +159,7 @@ class Planner {
       },
       maxToolCalls: this.config.ai.maxToolCallsPerCycle,
       onToolResult,
+      onThought,
     });
 
     return cycleResult;

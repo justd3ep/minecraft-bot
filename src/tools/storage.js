@@ -3,6 +3,23 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
+const {
+  ARMOR_DESTINATIONS,
+  getEquippedGearEntries,
+  resolveGroupDestinations,
+  summarizeInventory,
+} = require('./inventory');
+
+function isArmorItemName(name) {
+  return (
+    name.endsWith('_helmet') ||
+    name.endsWith('_chestplate') ||
+    name.endsWith('_leggings') ||
+    name.endsWith('_boots') ||
+    name === 'turtle_helmet' ||
+    name === 'elytra'
+  );
+}
 
 function summarizeChestWindow(container) {
   const counts = {};
@@ -89,13 +106,13 @@ function createStorageTools({ config, memoryManager }) {
     {
       name: 'store_items',
       category: 'storage',
-      description: 'Store specified items (or all non-protected excess items) from inventory into a chest.',
+      description: 'Store specified items (including equipped "armor", "equipped", "off-hand", or specific item names) or non-protected excess items into a chest.',
       parameters: {
         type: 'object',
         properties: {
           itemName: {
             type: 'string',
-            description: 'Specific item to store, or omit / pass "excess" to deposit non-protected surplus items.',
+            description: 'Specific item name, "armor", "equipped", "off-hand", or omit / pass "excess" to deposit non-protected surplus items.',
           },
           count: { type: 'integer', minimum: 1 },
           x: { type: 'integer' },
@@ -114,25 +131,64 @@ function createStorageTools({ config, memoryManager }) {
 
         const protectedSet = new Set((config.safety.protectedItems || []).map(normalizeMinecraftName));
         const target = itemName ? normalizeMinecraftName(itemName) : 'excess';
+        const groupDests = itemName ? resolveGroupDestinations(itemName) : null;
+        const armorGroupRequested =
+          Boolean(groupDests) &&
+          ARMOR_DESTINATIONS.every((d) => groupDests.includes(d));
+
+        // Mineflayer requires bot.currentWindow === null to call bot.unequip(),
+        // so unequip matching armor / off-hand slots BEFORE opening the chest.
+        const unequippedForStore = [];
+        const equipEntries = groupDests
+          ? getEquippedGearEntries(bot, groupDests)
+          : target !== 'excess'
+            ? getEquippedGearEntries(bot).filter((e) => e.name === target)
+            : [];
+
+        if (equipEntries.length > 0 && typeof bot.unequip === 'function') {
+          if (bot.currentWindow) {
+            bot.closeWindow(bot.currentWindow);
+          }
+          for (const entry of equipEntries) {
+            if (summarizeInventory(bot).emptySlots <= 0) {
+              return {
+                ok: false,
+                errorCode: 'INVENTORY_FULL',
+                error: 'Cannot unequip equipped gear before storing because inventory is full.',
+              };
+            }
+            await bot.unequip(entry.destination);
+            unequippedForStore.push(entry.name);
+            if (!groupDests && count && unequippedForStore.length >= count) break;
+          }
+        }
 
         const container = await bot.openContainer(blk);
         const deposited = {};
         try {
           const invItems = bot.inventory?.items() || [];
+          const storeNameSet = new Set(unequippedForStore);
+
           for (const item of invItems) {
             const name = normalizeMinecraftName(item.name);
             if (target === 'excess') {
               if (protectedSet.has(name)) continue;
+            } else if (groupDests) {
+              const matchesGroup = storeNameSet.has(name) || (armorGroupRequested && isArmorItemName(name));
+              if (!matchesGroup) continue;
             } else if (name !== target) {
               continue;
             }
 
-            const qty = count ? Math.min(item.count, count - (deposited[name] || 0)) : item.count;
+            const alreadyStored = groupDests
+              ? Object.values(deposited).reduce((a, b) => a + b, 0)
+              : deposited[name] || 0;
+            const qty = count ? Math.min(item.count, count - alreadyStored) : item.count;
             if (qty <= 0) continue;
 
             await container.deposit(item.type, null, qty);
             deposited[name] = (deposited[name] || 0) + qty;
-            if (count && (deposited[name] || 0) >= count) break;
+            if (count && (alreadyStored + qty) >= count) break;
           }
 
           const updated = summarizeChestWindow(container);
@@ -146,10 +202,18 @@ function createStorageTools({ config, memoryManager }) {
             });
           }
 
+          const hasDeposited = Object.keys(deposited).length > 0;
           return {
-            ok: Object.keys(deposited).length > 0,
+            ok: hasDeposited,
+            ...(hasDeposited
+              ? {}
+              : {
+                  errorCode: 'NOTHING_TO_STORE',
+                  error: `No matching items found to store for "${itemName || 'excess'}".`,
+                }),
             chestPosition: { x: blk.position.x, y: blk.position.y, z: blk.position.z },
             deposited,
+            unequipped: unequippedForStore,
           };
         } finally {
           container.close();

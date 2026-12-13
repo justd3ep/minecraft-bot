@@ -3,10 +3,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { ToolRegistry } = require('../src/tools/registry');
-const { summarizeInventory, countItem, getEquippedSlots } = require('../src/tools/inventory');
+const { summarizeInventory, countItem, getEquippedSlots, createInventoryTools } = require('../src/tools/inventory');
+const { createStorageTools } = require('../src/tools/storage');
+const { equipBestWeaponAndShield } = require('../src/tools/combat');
+const { buildCompactPromptState } = require('../src/bot/events');
 const { checkDropPermission, checkCombatPermission, isPlayerAuthorized } = require('../src/utils/safety');
 const { buildConfig } = require('../src/utils/config');
 const { stopPathfinder } = require('../src/bot/plugins');
+const { Vec3 } = require('vec3');
 
 test('ToolRegistry validates JSON Schema arguments, enforces timeouts, and rejects unknown tools', async () => {
   const cfg = buildConfig({ TOOL_EXECUTION_TIMEOUT_MS: '500' });
@@ -150,4 +154,130 @@ test('stopPathfinder uses setGoal(null) instead of stop() to avoid poisoning nex
   assert.equal(setGoalArg, null);
   assert.equal(stopCalled, false);
   assert.equal(controlsCleared, true);
+});
+
+test('unequip_item, drop_items, and store_items handle equipped armor slots (5..8) and off-hand (45)', async () => {
+  const cfg = buildConfig({ ALLOW_DROP_ITEMS: 'true' });
+  const registry = new ToolRegistry({ config: cfg });
+  registry.registerMany([
+    ...createInventoryTools({ config: cfg }),
+    ...createStorageTools({ config: cfg, memoryManager: null }),
+  ]);
+
+  const slots = new Array(46).fill(null);
+  const helm = { name: 'iron_helmet', type: 101, count: 1, slot: 5 };
+  const chest = { name: 'iron_chestplate', type: 102, count: 1, slot: 6 };
+  const shield = { name: 'shield', type: 103, count: 1, slot: 45 };
+  slots[5] = helm;
+  slots[6] = chest;
+  slots[45] = shield;
+
+  const invItems = [];
+  const tossedStacks = [];
+  const depositedItems = [];
+  const slotToIdx = { head: 5, torso: 6, legs: 7, feet: 8, 'off-hand': 45 };
+
+  const chestBlock = { name: 'chest', position: new Vec3(2, 64, 2) };
+  const mockBot = {
+    username: 'AI_Bot',
+    health: 20,
+    food: 20,
+    entity: { position: new Vec3(0, 64, 0) },
+    game: { dimension: 'overworld' },
+    currentWindow: null,
+    heldItem: null,
+    registry: { blocksByName: { chest: { id: 54 } } },
+    findBlock: () => chestBlock,
+    pathfinder: { goto: async () => {} },
+    players: {},
+    entities: {},
+    inventory: {
+      slots,
+      items: () => invItems,
+    },
+    unequip: async (dest) => {
+      assert.equal(mockBot.currentWindow, null, 'unequip must run before chest window is open');
+      const idx = slotToIdx[dest];
+      const item = slots[idx];
+      if (!item) return;
+      slots[idx] = null;
+      const movedSlot = 9 + invItems.length;
+      invItems.push({ ...item, slot: movedSlot });
+    },
+    tossStack: async (item) => {
+      tossedStacks.push(item.name);
+      slots[item.slot] = null;
+    },
+    openContainer: async () => {
+      mockBot.currentWindow = { id: 1 };
+      return {
+        containerItems: () => [],
+        deposit: async (type, _meta, count) => {
+          const idx = invItems.findIndex((i) => i.type === type);
+          assert.ok(idx >= 0, 'Item should be in main inventory before deposit');
+          depositedItems.push({ name: invItems[idx].name, count });
+          invItems.splice(idx, 1);
+        },
+        close: () => {
+          mockBot.currentWindow = null;
+        },
+      };
+    },
+  };
+
+  // Compact prompt state exposes equipped armor and offHand
+  const compact = buildCompactPromptState(mockBot, cfg);
+  assert.equal(compact.equipped.head, 'iron_helmet');
+  assert.equal(compact.equipped.torso, 'iron_chestplate');
+  assert.equal(compact.equipped.offHand, 'shield');
+
+  // Drop helmet directly from head gear slot via drop_items
+  const dropHelmRes = await registry.executeTool('drop_items', { itemName: 'iron_helmet' }, { bot: mockBot });
+  assert.equal(dropHelmRes.ok, true);
+  assert.equal(dropHelmRes.droppedCount, 1);
+  assert.deepEqual(tossedStacks, ['iron_helmet']);
+  assert.equal(slots[5], null);
+
+  // Store remaining equipped armor ('armor') -> auto-unequips torso BEFORE opening chest & deposits it
+  const storeArmorRes = await registry.executeTool('store_items', { itemName: 'armor' }, { bot: mockBot });
+  assert.equal(storeArmorRes.ok, true);
+  assert.equal(storeArmorRes.deposited.iron_chestplate, 1);
+  assert.equal(slots[6], null);
+
+  // Unequip off-hand shield via unequip_item
+  const unequipOffRes = await registry.executeTool('unequip_item', { destination: 'off-hand' }, { bot: mockBot });
+  assert.equal(unequipOffRes.ok, true);
+  assert.equal(unequipOffRes.unequipped[0].name, 'shield');
+  assert.equal(slots[45], null);
+  assert.equal(invItems.some((i) => i.name === 'shield'), true);
+});
+
+test('equipBestWeaponAndShield supports off-hand shield and swaps totem_of_undying at low health', async () => {
+  const slots = new Array(46).fill(null);
+  const sword = { name: 'iron_sword', count: 1, slot: 9 };
+  const shield = { name: 'shield', count: 1, slot: 10 };
+  const totem = { name: 'totem_of_undying', count: 1, slot: 11 };
+  const equippedCalls = [];
+  const mockBot = {
+    health: 20,
+    inventory: {
+      slots,
+      items: () => [sword, shield, totem],
+    },
+    equip: async (item, dest) => {
+      equippedCalls.push({ name: item.name, dest });
+      if (dest === 'off-hand') slots[45] = item;
+    },
+  };
+
+  const fullHpGear = await equipBestWeaponAndShield(mockBot);
+  assert.equal(fullHpGear.equippedWeapon, 'iron_sword');
+  assert.equal(fullHpGear.equippedShield, true);
+  assert.equal(fullHpGear.offHand, 'shield');
+
+  // At critical/low health (health <= 8), off-hand prefers totem_of_undying over shield
+  mockBot.health = 5;
+  const lowHpGear = await equipBestWeaponAndShield(mockBot);
+  assert.equal(lowHpGear.offHand, 'totem_of_undying');
+  assert.ok(equippedCalls.some((c) => c.name === 'totem_of_undying' && c.dest === 'off-hand'));
 });

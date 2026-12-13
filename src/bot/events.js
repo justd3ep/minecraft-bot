@@ -137,6 +137,36 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
   });
 }
 
+function readEquippedSlotsMap(bot) {
+  const slots = bot?.inventory?.slots;
+  if (!Array.isArray(slots)) {
+    return { hand: null, offHand: null, head: null, torso: null, legs: null, feet: null };
+  }
+  const slotObj = (idx) => {
+    const it = slots[idx];
+    return it ? { name: it.name, count: it.count } : null;
+  };
+  return {
+    hand: bot.heldItem ? { name: bot.heldItem.name, count: bot.heldItem.count } : null,
+    offHand: slotObj(45),
+    head: slotObj(5),
+    torso: slotObj(6),
+    legs: slotObj(7),
+    feet: slotObj(8),
+  };
+}
+
+function readCompactEquipped(bot) {
+  const eq = readEquippedSlotsMap(bot);
+  const compact = {};
+  for (const key of ['offHand', 'head', 'torso', 'legs', 'feet']) {
+    if (eq[key]) {
+      compact[key] = eq[key].count > 1 ? `${eq[key].name}x${eq[key].count}` : eq[key].name;
+    }
+  }
+  return compact;
+}
+
 function buildTelemetrySnapshot(bot, config) {
   if (!bot || !bot.entity) return null;
   const pos = bot.entity.position;
@@ -147,6 +177,7 @@ function buildTelemetrySnapshot(bot, config) {
     slot: item.slot,
   }));
   const held = bot.heldItem ? { name: bot.heldItem.name, count: bot.heldItem.count } : null;
+  const equipped = readEquippedSlotsMap(bot);
 
   return {
     connected: true,
@@ -165,6 +196,8 @@ function buildTelemetrySnapshot(bot, config) {
       z: Math.round(pos.z * 100) / 100,
     },
     heldItem: held,
+    offHand: equipped.offHand,
+    equipped,
     inventoryCount: items.length,
     inventorySlotsFree: 36 - items.length,
     inventory: items,
@@ -210,6 +243,7 @@ function buildCompactPromptState(bot, config) {
   }
 
   const survival = evaluateSurvivalState(bot, config);
+  const equipped = readCompactEquipped(bot);
   return {
     position: {
       x: Math.round(pos.x * 10) / 10,
@@ -221,6 +255,7 @@ function buildCompactPromptState(bot, config) {
     food: survival.food,
     isDay: bot.time ? bot.time.isDay : true,
     heldItem: bot.heldItem ? { name: bot.heldItem.name, count: bot.heldItem.count } : null,
+    equipped,
     inventoryCounts,
     nearbyBlocks,
     nearbyPlayers,

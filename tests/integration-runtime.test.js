@@ -33,6 +33,7 @@ const EXPECTED_TOOLS = [
   'craft_item',
   'smelt_item',
   'equip_item',
+  'unequip_item',
   'attack_entity',
   'hunt_food',
   'flee',

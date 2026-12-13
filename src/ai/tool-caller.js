@@ -25,6 +25,7 @@ class ToolCaller {
     maxToolCalls,
     categories = null,
     onToolResult = null,
+    onThought = null,
   }) {
     const limit = maxToolCalls ?? this.config?.ai?.maxToolCallsPerCycle ?? 8;
     const tools = this.registry.toOpenAITools(categories);
@@ -55,6 +56,30 @@ class ToolCaller {
       });
 
       workingMessages.push(completion.rawAssistantMessage);
+
+      const rawThought = String(completion.reasoning || completion.content || '').trim();
+      if (typeof onThought === 'function') {
+        if (rawThought) {
+          await onThought({
+            thought: rawThought,
+            kind: 'thought',
+            round: rounds,
+          });
+        } else if (Array.isArray(completion.toolCalls) && completion.toolCalls.length > 0) {
+          const summary = completion.toolCalls
+            .map((t) => {
+              const argsStr =
+                t.arguments && Object.keys(t.arguments).length > 0 ? JSON.stringify(t.arguments) : '';
+              return `${t.name}(${argsStr})`;
+            })
+            .join(' -> ');
+          await onThought({
+            thought: summary,
+            kind: 'decision',
+            round: rounds,
+          });
+        }
+      }
 
       if (!completion.toolCalls || completion.toolCalls.length === 0) {
         finalText = completion.content || '';
