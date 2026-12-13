@@ -37,6 +37,18 @@ const HOSTILE_MOB_TYPES = new Set([
   'breeze',
 ]);
 
+const FOOD_MOB_TYPES = new Set([
+  'sheep',
+  'cow',
+  'mooshroom',
+  'pig',
+  'chicken',
+  'rabbit',
+  'cod',
+  'salmon',
+  'goat',
+]);
+
 const UNBREAKABLE_OR_HAZARD_BLOCKS = new Set([
   'bedrock',
   'barrier',
@@ -157,6 +169,10 @@ function checkCombatPermission(entity, config, options = {}) {
     return { allowed: true, category: 'passive_or_neutral' };
   }
 
+  if (options.forFood && FOOD_MOB_TYPES.has(name) && config.safety.allowFoodHunting !== false) {
+    return { allowed: true, category: 'food_mob' };
+  }
+
   return {
     allowed: false,
     reason: `Refusing unnecessary combat against non-hostile entity "${name || entity.type}" without explicit authorization.`,
@@ -247,6 +263,7 @@ function evaluateSurvivalState(bot, config) {
 
 module.exports = {
   HOSTILE_MOB_TYPES,
+  FOOD_MOB_TYPES,
   UNBREAKABLE_OR_HAZARD_BLOCKS,
   isPlayerAuthorized,
   checkNavigationSafety,

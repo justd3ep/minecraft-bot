@@ -123,6 +123,7 @@ src/
 ├── memory/                  # SQLite schema & selective context retrieval
 ├── planning/                # Task manager, FSM executor, recovery, crafting & blueprints
 ├── server/                  # Express + Socket.IO dashboard server
+├── survival/                # Critical health, auto-eat, self-defense & food hunting
 ├── tools/                   # AJV-validated tool registry & Minecraft gameplay tools
 └── utils/                   # Config, Winston logger (redacted), validation, safety rules
 dashboard/                   # Optional React + Vite + Tailwind CSS UI

@@ -10,6 +10,7 @@ const { ToolCaller } = require('./ai/tool-caller');
 const { Planner } = require('./ai/planner');
 const { createDefaultToolRegistry } = require('./tools');
 const { RecoveryEngine } = require('./planning/recovery');
+const { SurvivalManager } = require('./survival/survival-manager');
 const { TaskExecutor } = require('./planning/executor');
 const { TaskManager } = require('./planning/task-manager');
 const { ChatHandler } = require('./chat/chat-handler');
@@ -85,6 +86,14 @@ async function createApplication(customConfig = null) {
     logger: logger.childModule('recovery'),
   });
 
+  const survivalManager = new SurvivalManager({
+    config,
+    registry,
+    memoryManager,
+    autoLearner,
+    logger: logger.childModule('survival'),
+  });
+
   const connectionManager = new BotConnectionManager({
     config,
     logger: logger.childModule('connection'),
@@ -146,15 +155,13 @@ async function createApplication(customConfig = null) {
 
     const bot = connectionManager.getBot();
     if (!bot || !bot.entity) return;
-    autoLearner.observeSurvivalEvent({
-      type: 'survival_emergency',
-      health: survival?.health ?? bot.health,
-      food: survival?.food ?? bot.food,
-      position: bot.entity.position,
-      attacker: survival?.nearbyHostiles?.[0]?.name || null,
-      actionTaken: 'fleeing and eating',
-    });
-    await recovery.executeLocalRecovery('emergency_survive', { bot, memoryManager });
+    await survivalManager.handleCriticalHealth(bot, survival);
+  });
+
+  connectionManager.on('bot_hurt', async ({ attacker }) => {
+    const bot = connectionManager.getBot();
+    if (!bot || !bot.entity) return;
+    await survivalManager.handleAttacked(bot, { attacker });
   });
 
   connectionManager.on('bot_death', ({ position }) => {

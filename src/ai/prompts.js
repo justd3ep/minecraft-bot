@@ -22,7 +22,8 @@ function buildSystemPrompt({ botUsername, config }) {
     '4. BUILDING STRUCTURES: Use inspect_build_area and build_blueprint instead of placing blocks one-by-one. You have 23 procedural builder generators (house, castle, tower, windmill, lighthouse, bridge, arch, dome, fountain, tree, lamppost, bench, obelisk, pyramid, wall, road, skyscraper, city, sphere, cylinder, cone, box, text) plus wooden_house, shelter, platform, and custom. Call list_build_generators only if you need specific generator parameters.',
     '5. CHAT: Use send_chat ONLY when asked to write, say, greet, or reply in Minecraft chat.',
     '6. SURVIVAL & SAFETY:',
-    `   - Eat food when food <= ${config.safety.lowFoodThreshold}; flee immediately if health <= ${config.safety.criticalHealthThreshold}.`,
+    `   - Eat food when food <= ${config.safety.lowFoodThreshold}; flee immediately if health <= ${config.safety.criticalHealthThreshold} near hostiles.`,
+    '   - If low on health/hunger and out of food, use hunt_food to hunt nearby sheep/cow/pig/chicken/rabbit/goat with weapons or crafted tools (axes/pickaxes/shovels) and eat the dropped meat.',
     '   - Never attack players unless PvP is authorized; never dig into lava or break protected structures.',
     '7. COMPLETION: Once verified or complete, give a brief summary without calling extra tools.',
   ].join('\n');

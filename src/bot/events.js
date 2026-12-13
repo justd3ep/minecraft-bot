@@ -238,7 +238,15 @@ function findBestFoodInInventory(bot) {
     return Boolean(foodsByName[item.name]);
   });
   if (edible.length === 0) return null;
-  edible.sort((a, b) => (foodsByName[b.name]?.foodPoints || 0) - (foodsByName[a.name]?.foodPoints || 0));
+
+  const scoreFood = (item) => {
+    const pts = foodsByName[item.name]?.foodPoints || 0;
+    const isCooked = item.name.startsWith('cooked_') || item.name === 'bread' || item.name === 'baked_potato';
+    const isRawChicken = item.name === 'chicken';
+    return pts + (isCooked ? 10 : 0) - (isRawChicken ? 20 : 0);
+  };
+
+  edible.sort((a, b) => scoreFood(b) - scoreFood(a));
   return edible[0];
 }
 

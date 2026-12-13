@@ -556,4 +556,5 @@ function createMiningTools({ config, memoryManager, logger }) {
 module.exports = {
   createMiningTools,
   getTargetDropItemName,
+  pickupDropsNear,
 };

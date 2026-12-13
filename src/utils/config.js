@@ -119,6 +119,7 @@ function buildConfig(overrides = {}) {
       lowFoodThreshold: parseNumber(env.LOW_FOOD_THRESHOLD, 14, { min: 1, max: 19 }),
       autoEatEnabled: parseBool(env.AUTO_EAT_ENABLED, true),
       autoDefendEnabled: parseBool(env.AUTO_DEFEND_ENABLED, true),
+      allowFoodHunting: parseBool(env.ALLOW_FOOD_HUNTING, true),
       protectedItems: parseList(env.PROTECTED_ITEMS, [
         'diamond',
         'diamond_pickaxe',

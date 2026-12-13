@@ -2,10 +2,11 @@
 
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
-const { checkCombatPermission, evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
+const { checkCombatPermission, evaluateSurvivalState, HOSTILE_MOB_TYPES, FOOD_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { findBestFoodInInventory } = require('../bot/events');
 const { stopPathfinder } = require('../bot/plugins');
+const { pickupDropsNear } = require('./mining');
 
 const WEAPON_PRIORITY = [
   'netherite_sword',
@@ -18,6 +19,23 @@ const WEAPON_PRIORITY = [
   'iron_axe',
   'stone_axe',
   'wooden_axe',
+  'trident',
+  'mace',
+  'netherite_pickaxe',
+  'diamond_pickaxe',
+  'iron_pickaxe',
+  'stone_pickaxe',
+  'wooden_pickaxe',
+  'netherite_shovel',
+  'diamond_shovel',
+  'iron_shovel',
+  'stone_shovel',
+  'wooden_shovel',
+  'netherite_hoe',
+  'diamond_hoe',
+  'iron_hoe',
+  'stone_hoe',
+  'wooden_hoe',
 ];
 
 async function equipBestWeaponAndShield(bot) {
@@ -52,7 +70,7 @@ function createCombatTools({ config, memoryManager }) {
     {
       name: 'equip_weapon',
       category: 'combat',
-      description: 'Equip the strongest melee weapon in hand and shield in off-hand if available.',
+      description: 'Equip the strongest melee weapon or crafted tool (sword, axe, pickaxe, shovel) in hand and shield in off-hand.',
       parameters: {
         type: 'object',
         properties: {},
@@ -64,7 +82,7 @@ function createCombatTools({ config, memoryManager }) {
           return {
             ok: false,
             errorCode: 'NO_WEAPON_AVAILABLE',
-            error: 'No sword, axe, or shield found in inventory.',
+            error: 'No sword, axe, tool, or shield found in inventory.',
           };
         }
         return { ok: true, ...gear };
@@ -113,29 +131,27 @@ function createCombatTools({ config, memoryManager }) {
     {
       name: 'attack_entity',
       category: 'combat',
-      description: 'Engage a hostile mob (or explicitly authorized entity) using mineflayer-pvp with automatic low-health abort.',
+      description: 'Engage a hostile mob, food mob (e.g. sheep, cow, pig, goat when hunting for food), or explicitly authorized entity using weapons or crafted tools.',
       parameters: {
         type: 'object',
         properties: {
           entityId: { type: 'integer', description: 'Specific entity ID if known.' },
-          entityName: { type: 'string', description: 'Entity type or player name (e.g. zombie, skeleton).' },
+          entityName: { type: 'string', description: 'Entity type or player name (e.g. zombie, skeleton, sheep, cow, goat).' },
+          forFood: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true when hunting food animals like sheep, cow, pig, chicken, rabbit, or goat.',
+          },
           explicitlyAuthorized: {
             type: 'boolean',
             default: false,
-            description: 'Must be true for PvP or passive mobs when authorized.',
+            description: 'Must be true for PvP or non-food passive mobs when authorized.',
           },
         },
         additionalProperties: false,
       },
-      async execute({ entityId, entityName, explicitlyAuthorized = false }, { bot, abortSignal }) {
+      async execute({ entityId, entityName, forFood = false, explicitlyAuthorized = false }, { bot, abortSignal }) {
         const survivalBefore = evaluateSurvivalState(bot, config);
-        if (survivalBefore.isCriticalHealth) {
-          return {
-            ok: false,
-            errorCode: 'CRITICAL_HEALTH',
-            error: `Health is critical (${survivalBefore.health}/20). Flee or eat before fighting.`,
-          };
-        }
 
         let target = null;
         if (entityId !== undefined) {
@@ -144,9 +160,10 @@ function createCombatTools({ config, memoryManager }) {
           const normName = entityName ? normalizeMinecraftName(entityName) : null;
           target = bot.nearestEntity((e) => {
             if (!e || e === bot.entity || !e.position) return false;
-            if (bot.entity.position.distanceTo(e.position) > 24) return false;
+            if (bot.entity.position.distanceTo(e.position) > 32) return false;
             const eName = normalizeMinecraftName(e.username || e.name || '');
             if (normName) return eName === normName;
+            if (forFood) return FOOD_MOB_TYPES.has(eName);
             return e.type === 'hostile' || HOSTILE_MOB_TYPES.has(eName);
           });
         }
@@ -155,18 +172,31 @@ function createCombatTools({ config, memoryManager }) {
           return {
             ok: false,
             errorCode: 'ENTITY_NOT_FOUND',
-            error: `No target entity "${entityName || entityId || 'hostile'}" within 24 blocks.`,
+            error: `No target entity "${entityName || entityId || (forFood ? 'food_mob' : 'hostile')}" within 32 blocks.`,
           };
         }
 
-        const perm = checkCombatPermission(target, config, { explicitlyAuthorized });
+        const targetName = normalizeMinecraftName(target.username || target.name || '');
+        const isFoodMob = FOOD_MOB_TYPES.has(targetName);
+        if (survivalBefore.isCriticalHealth && !isFoodMob) {
+          return {
+            ok: false,
+            errorCode: 'CRITICAL_HEALTH',
+            error: `Health is critical (${survivalBefore.health}/20). Flee or eat before fighting hostiles.`,
+          };
+        }
+
+        const perm = checkCombatPermission(target, config, {
+          explicitlyAuthorized,
+          forFood: forFood || (isFoodMob && survivalBefore.isLowFood),
+        });
         if (!perm.allowed) {
           return { ok: false, errorCode: 'COMBAT_NOT_PERMITTED', error: perm.reason };
         }
 
-        await equipBestWeaponAndShield(bot);
+        const gear = await equipBestWeaponAndShield(bot);
 
-        return new Promise((resolve) => {
+        const attackOutcome = await new Promise((resolve) => {
           let settled = false;
           const finish = (payload) => {
             if (settled) return;
@@ -182,6 +212,7 @@ function createCombatTools({ config, memoryManager }) {
             finish({
               ok: true,
               target: target.username || target.name || 'entity',
+              weaponUsed: gear.equippedWeapon || 'hand',
               outcome: 'stopped_or_defeated',
               healthRemaining: bot.health,
             });
@@ -194,7 +225,7 @@ function createCombatTools({ config, memoryManager }) {
 
           const guardTimer = setInterval(() => {
             const s = evaluateSurvivalState(bot, config);
-            if (s.isCriticalHealth) {
+            if (s.isCriticalHealth && !isFoodMob) {
               bot.pvp.forceStop();
               finish({
                 ok: false,
@@ -209,6 +240,7 @@ function createCombatTools({ config, memoryManager }) {
             finish({
               ok: true,
               target: target.username || target.name || 'entity',
+              weaponUsed: gear.equippedWeapon || 'hand',
               outcome: 'combat_timeout',
               healthRemaining: bot.health,
             });
@@ -221,6 +253,129 @@ function createCombatTools({ config, memoryManager }) {
           bot.on('stoppedAttacking', onStopped);
           bot.pvp.attack(target);
         });
+
+        if (attackOutcome.ok && isFoodMob) {
+          await pickupDropsNear(bot, target.position || bot.entity.position, 6);
+        }
+        return attackOutcome;
+      },
+    },
+    {
+      name: 'hunt_food',
+      category: 'combat',
+      description: 'Hunt nearby food mobs (sheep, cow, pig, chicken, rabbit, goat) using equipped weapons or crafted tools, collect dropped meat, and eat to restore hunger and health.',
+      parameters: {
+        type: 'object',
+        properties: {
+          mobType: {
+            type: 'string',
+            description: 'Optional preferred animal (e.g. sheep, cow, pig, chicken, goat).',
+          },
+          count: {
+            type: 'integer',
+            minimum: 1,
+            maximum: 5,
+            default: 1,
+          },
+          maxDistance: {
+            type: 'number',
+            minimum: 6,
+            maximum: 64,
+            default: 36,
+          },
+          eatAfter: {
+            type: 'boolean',
+            default: true,
+          },
+        },
+        additionalProperties: false,
+      },
+      async execute({ mobType, count = 1, maxDistance = 36, eatAfter = true }, { bot, abortSignal }) {
+        if (config.safety.allowFoodHunting === false) {
+          return {
+            ok: false,
+            errorCode: 'HUNTING_DISABLED',
+            error: 'Passive food hunting is disabled (ALLOW_FOOD_HUNTING=false).',
+          };
+        }
+
+        const preferred = mobType ? normalizeMinecraftName(mobType) : null;
+        const gear = await equipBestWeaponAndShield(bot);
+        const hunted = [];
+
+        for (let i = 0; i < count; i++) {
+          if (abortSignal?.aborted) break;
+
+          const target = bot.nearestEntity((e) => {
+            if (!e || e === bot.entity || !e.position) return false;
+            if (bot.entity.position.distanceTo(e.position) > maxDistance) return false;
+            const eName = normalizeMinecraftName(e.name || '');
+            if (preferred) return eName === preferred;
+            return FOOD_MOB_TYPES.has(eName);
+          });
+
+          if (!target) break;
+
+          const mobPos = target.position.clone();
+          const mobLabel = target.name || 'animal';
+
+          await new Promise((resolve) => {
+            let settled = false;
+            const done = () => {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              bot.removeListener('stoppedAttacking', done);
+              if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+              resolve();
+            };
+            const onAbort = () => {
+              bot.pvp.forceStop();
+              done();
+            };
+            const timer = setTimeout(() => {
+              bot.pvp.forceStop();
+              done();
+            }, 15000);
+            if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
+            bot.on('stoppedAttacking', done);
+            bot.pvp.attack(target);
+          });
+
+          await pickupDropsNear(bot, target.position || mobPos, 6);
+          hunted.push(mobLabel);
+        }
+
+        if (hunted.length === 0) {
+          return {
+            ok: false,
+            errorCode: 'NO_FOOD_MOBS_FOUND',
+            error: `No ${preferred || 'food animals (sheep, cow, pig, chicken, rabbit, goat)'} found within ${maxDistance} blocks.`,
+          };
+        }
+
+        let ateItem = null;
+        if (eatAfter && bot.food < 20) {
+          const foodItem = findBestFoodInInventory(bot);
+          if (foodItem) {
+            try {
+              await bot.equip(foodItem, 'hand');
+              await bot.consume();
+              ateItem = foodItem.name;
+            } catch (_err) {
+              // Eat attempt interrupted
+            }
+          }
+        }
+
+        return {
+          ok: true,
+          hunted,
+          weaponUsed: gear.equippedWeapon || 'hand',
+          ate: ateItem,
+          foodAfter: bot.food,
+          healthAfter: bot.health,
+        };
       },
     },
     {
