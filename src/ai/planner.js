@@ -1,7 +1,7 @@
 'use strict';
 
 const { buildSystemPrompt, buildContextPrompt, buildDecompositionPrompt } = require('./prompts');
-const { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue, isVerifiedBlueprint } = require('./objective');
+const { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue, isVerifiedBlueprint, isVerifiedSchematic } = require('./objective');
 const { recordAdditionTargets, verifyAdditions } = require('../planning/addition-verifier');
 
 /**
@@ -176,11 +176,17 @@ class Planner {
         // Runtime tool intent covers arbitrary object names without maintaining
         // a separate list of every structure a player could request.
         if (!getTaskStructureObjective(task)) {
-          if (event.toolCall.name === 'build_blueprint') task.progress.inferredConstruction = 'build';
-          if (event.toolCall.name === 'place_block' || (event.toolCall.name === 'edit_structure' &&
-              event.toolCall.arguments?.operations?.some(op => op.op !== 'clear'))) task.progress.inferredConstruction = 'modify';
+          if (['build_blueprint', 'build_schematic'].includes(event.toolCall.name)) {
+            task.progress.inferredConstruction = 'build';
+          } else if (
+            event.toolCall.name === 'place_block' ||
+            (event.toolCall.name === 'edit_structure' &&
+              event.toolCall.arguments?.operations?.some((op) => op.op !== 'clear'))
+          ) {
+            task.progress.inferredConstruction = 'modify';
+          }
         }
-        if (['edit_structure', 'add_upper_floor', 'build_blueprint', 'place_block', 'mine_block', 'excavate_pattern'].includes(event.toolCall.name)) {
+        if (['edit_structure', 'add_upper_floor', 'build_blueprint', 'build_schematic', 'place_block', 'mine_block', 'excavate_pattern'].includes(event.toolCall.name)) {
           task.progress.structureVerification = null;
           task.progress.buildVerification = null;
           task.progress.additionVerification = null;
@@ -195,8 +201,21 @@ class Planner {
             origin: event.result.origin,
           };
         }
-        if (['build_blueprint', 'edit_structure', 'add_upper_floor', 'place_block'].includes(event.toolCall.name) &&
-            (event.result.placed > 0 || event.result.placedCount > 0 || event.result.clearedCount > 0 || event.result.placedBlock)) {
+        if (event.toolCall.name === 'build_schematic' && isVerifiedSchematic(event.result)) {
+          const verifiedCount = event.result.verifiedCount ?? event.result.placed ?? 0;
+          task.progress.structureVerification = { isIntact: true, method: 'exact_schematic', planId: event.result.planId };
+          task.progress.buildVerification = {
+            method: 'exact_schematic',
+            planId: event.result.planId,
+            verifiedCount,
+            totalPlanned: verifiedCount,
+            origin: event.result.origin,
+          };
+        }
+        if (
+          ['build_blueprint', 'build_schematic', 'edit_structure', 'add_upper_floor', 'place_block'].includes(event.toolCall.name) &&
+          (event.result.placed > 0 || event.result.placedCount > 0 || event.result.clearedCount > 0 || event.result.placedBlock)
+        ) {
           task.progress.constructionChanged = true;
           task.progress.structureEditCount = (task.progress.structureEditCount || 0) + 1;
         }
@@ -228,7 +247,8 @@ class Planner {
         cycleResult.finalText = `${completionIssue} ${cycleResult.finalText || 'No construction result was returned.'}`;
       } else {
         task.progress.unverifiedStructureAnswers = task.progress.lastUnverifiedEditCount === editCount
-          ? (task.progress.unverifiedStructureAnswers || 0) + 1 : 1;
+          ? (task.progress.unverifiedStructureAnswers || 0) + 1
+          : 1;
         task.progress.lastUnverifiedEditCount = editCount;
         if (task.progress.unverifiedStructureAnswers >= 2) {
           cycleResult.status = 'blocked';
@@ -237,11 +257,14 @@ class Planner {
         } else {
           cycleResult.status = 'budget_exhausted';
           cycleResult.finalText = completionIssue;
-          cycleResult.messages.push({ role: 'user', content: getTaskStructureObjective(task) === 'modify'
-            ? 'The requested additions are not complete. Use the observed geometry and your chosen design to gather/craft missing materials and execute the next small blueprint or edit batch. Cover every requested component. Verify the new target blocks; a scan of the old structure is not evidence that additions exist. Adapt the design or report the exact blocker when necessary.'
-            : getTaskStructureObjective(task) === 'repair'
-            ? 'The repair is not complete. Movement, scans, and checklist success do not repair blocks. Use the last scan bounds, matching palette, and defect coordinates to gather/craft needed materials and execute edit_structure, then scan the SAME full bounds to verify. Do not restart discovery. If safe repair is blocked, state the exact blocker.'
-            : 'The build objective is not complete. Inspection, material gathering, and narration do not complete a house. Execute build_blueprint at the selected site and check totalPlanned, verifiedCount, and failedCount; alternatively verify actual structure edits with a full scan. If the site/design is ambiguous, report the exact missing detail.' });
+          cycleResult.messages.push({
+            role: 'user',
+            content: getTaskStructureObjective(task) === 'modify'
+              ? 'The requested additions are not complete. Use the observed geometry and your chosen design to gather/craft missing materials and execute the next small blueprint or edit batch. Cover every requested component. Verify the new target blocks; a scan of the old structure is not evidence that additions exist. Adapt the design or report the exact blocker when necessary.'
+              : getTaskStructureObjective(task) === 'repair'
+                ? 'The repair is not complete. Movement, scans, and checklist success do not repair blocks. Use the last scan bounds, matching palette, and defect coordinates to gather/craft needed materials and execute edit_structure, then scan the SAME full bounds to verify. Do not restart discovery. If safe repair is blocked, state the exact blocker.'
+                : 'The build objective is not complete. Inspection, material gathering, and narration do not complete a house. Execute build_schematic(planId) (via list_schematics -> find_flat_build_site -> inspect_schematic) or build_blueprint at the selected site and check totalPlanned, verifiedCount, remainingBlocks, and failedCount; alternatively verify actual structure edits with a full scan. If the site/design is ambiguous, report the exact missing detail.',
+          });
         }
       }
     } else if (!completionIssue && task.progress) {
@@ -309,11 +332,18 @@ class Planner {
         { title: 'Clear debris and patch missing walls/roof/floor via edit_structure', type: 'build' },
         { title: 'Re-scan structure to confirm repairs are complete', type: 'verify' }
       );
+    } else if (lower.includes('schematic')) {
+      steps.push(
+        { title: 'Find flat build site, list schematics, and inspect selected schematic', type: 'build' },
+        { title: 'Gather or craft missing schematic construction materials', type: 'gather' },
+        { title: 'Construct structure via build_schematic using inspected planId', type: 'build' },
+        { title: 'Verify completed build and save location', type: 'verify' }
+      );
     } else if (lower.includes('build') || lower.includes('house') || lower.includes('base') || lower.includes('shelter')) {
       steps.push(
-        { title: 'Calculate blueprint materials and inspect build area', type: 'build' },
+        { title: 'Calculate schematic or blueprint materials and inspect build area', type: 'build' },
         { title: 'Gather or craft missing construction materials', type: 'gather' },
-        { title: 'Construct structure via blueprint engine', type: 'build' },
+        { title: 'Construct structure via build_schematic or blueprint engine', type: 'build' },
         { title: 'Verify completed build and save location', type: 'verify' }
       );
     } else if (lower.includes('collect') || lower.includes('mine') || lower.includes('find') || lower.includes('get')) {

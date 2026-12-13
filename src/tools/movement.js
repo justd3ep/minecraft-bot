@@ -3,7 +3,33 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { checkNavigationSafety } = require('../utils/safety');
+const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
+
+const botExploreMemory = new WeakMap();
+
+function getExploreState(bot) {
+  if (!bot || typeof bot !== 'object') {
+    return { visited: [], lastHeading: null, lastOrigin: null };
+  }
+  let state = botExploreMemory.get(bot);
+  if (!state) {
+    state = { visited: [], lastHeading: null, lastOrigin: null };
+    botExploreMemory.set(bot, state);
+  }
+  return state;
+}
+
+function recordExplorePoint(state, x, z) {
+  if (!state) return;
+  const rx = Math.round(x);
+  const rz = Math.round(z);
+  const nearExisting = state.visited.some((p) => Math.hypot(p.x - rx, p.z - rz) < 16);
+  if (!nearExisting) {
+    state.visited.push({ x: rx, z: rz });
+    if (state.visited.length > 40) state.visited.shift();
+  }
+}
 
 async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal } = {}) {
   let lastPos = bot.entity.position.clone();
@@ -228,124 +254,411 @@ function createMovementTools({ config, memoryManager }) {
     {
       name: 'explore_area',
       category: 'movement',
-      description: 'Explore nearby terrain by moving to a safe offset to discover new trees, caves, or ores.',
+      timeoutMs: 120000,
+      description:
+        'Travel 100-120 blocks outward in safe ~35-block legs to discover biomes/resources without walking in circles or backtracking the way you just came; automatically re-searches for targetBlock along the way and upon arrival.',
       parameters: {
         type: 'object',
         properties: {
-          distance: { type: 'number', minimum: 8, maximum: 80, default: 28 },
+          distance: { type: 'number', minimum: 8, maximum: 200, default: 110 },
           direction: {
             type: 'string',
-            enum: ['random', 'north', 'south', 'east', 'west'],
+            enum: ['random', 'north', 'south', 'east', 'west', 'northeast', 'northwest', 'southeast', 'southwest'],
             default: 'random',
+          },
+          targetBlock: {
+            type: 'string',
+            description: 'Optional block/resource name to re-search on each leg and at arrival (e.g. spruce_log, iron_ore).',
+          },
+          searchRadius: {
+            type: 'integer',
+            minimum: 16,
+            maximum: 96,
+            default: 64,
+            description: 'Scan radius when checking for targetBlock after moving.',
+          },
+          avoidBacktrack: {
+            type: 'boolean',
+            default: true,
+            description: 'Prevent walking back over recently explored terrain or reversing the previous heading.',
           },
         },
         additionalProperties: false,
       },
-      async execute({ distance = 28, direction = 'random' }, { bot, abortSignal }) {
-        const start = bot.entity.position;
+      async execute(
+        { distance = 110, direction = 'random', targetBlock = null, searchRadius = 64, avoidBacktrack = true },
+        { bot, abortSignal }
+      ) {
+        const origin = bot.entity.position.clone();
+        const state = getExploreState(bot);
+        recordExplorePoint(state, origin.x, origin.z);
+
         const dirVectors = {
           north: new Vec3(0, 0, -1),
           south: new Vec3(0, 0, 1),
           east: new Vec3(1, 0, 0),
           west: new Vec3(-1, 0, 0),
+          northeast: new Vec3(1, 0, -1).normalize(),
+          northwest: new Vec3(-1, 0, -1).normalize(),
+          southeast: new Vec3(1, 0, 1).normalize(),
+          southwest: new Vec3(-1, 0, 1).normalize(),
         };
-        const baseAngle = dirVec
-          ? Math.atan2(dirVec.z, dirVec.x)
-          : Math.random() * Math.PI * 2;
-        const candidateAngles = direction === 'random'
-          ? [baseAngle, baseAngle + (Math.PI * 2) / 3, baseAngle - (Math.PI * 2) / 3]
-          : [baseAngle];
 
+        const scoreDirection = (name) => {
+          const v = dirVectors[name];
+          const midX = origin.x + v.x * (distance * 0.5);
+          const midZ = origin.z + v.z * (distance * 0.5);
+          const endX = origin.x + v.x * distance;
+          const endZ = origin.z + v.z * distance;
+
+          let score = 0;
+          if (state.lastHeading) {
+            const dot = v.x * state.lastHeading.vx + v.z * state.lastHeading.vz;
+            if (dot < -0.35) score -= 500; // Strongly forbid going back the way we just came
+            else if (Math.abs(dot) < 0.25) score += 25; // Fresh perpendicular turn
+            else if (dot >= 0.25) score += 35; // Keep pushing outward
+          }
+          if (state.lastOrigin) {
+            const dToLastOrigin = Math.hypot(endX - state.lastOrigin.x, endZ - state.lastOrigin.z);
+            if (dToLastOrigin < 60) score -= 450;
+          }
+          for (const wp of state.visited) {
+            const dMid = Math.hypot(midX - wp.x, midZ - wp.z);
+            const dEnd = Math.hypot(endX - wp.x, endZ - wp.z);
+            if (dMid < 48) score -= 120;
+            if (dEnd < 55) score -= 180;
+          }
+          return score;
+        };
+
+        const rankedDirections = Object.keys(dirVectors)
+          .map((name) => ({ name, vec: dirVectors[name], score: scoreDirection(name) }))
+          .sort((a, b) => b.score - a.score);
+
+        let chosenDirection = direction;
+        let redirectedFrom = null;
+
+        if (direction === 'random' || !dirVectors[direction]) {
+          chosenDirection = rankedDirections[0].name;
+        } else if (avoidBacktrack && state.lastHeading) {
+          const reqVec = dirVectors[direction];
+          const dot = reqVec.x * state.lastHeading.vx + reqVec.z * state.lastHeading.vz;
+          const endX = origin.x + reqVec.x * distance;
+          const endZ = origin.z + reqVec.z * distance;
+          const returnsToPreviousOrigin =
+            state.lastOrigin && Math.hypot(endX - state.lastOrigin.x, endZ - state.lastOrigin.z) < 60;
+          if (dot < -0.55 || returnsToPreviousOrigin) {
+            const fresh = rankedDirections.find((d) => d.name !== direction);
+            if (fresh) {
+              redirectedFrom = direction;
+              chosenDirection = fresh.name;
+            }
+          }
+        }
+
+        const chosenVec = dirVectors[chosenDirection];
+        const baseAngle = Math.atan2(chosenVec.z, chosenVec.x);
+
+        const scanForTarget = () => {
+          if (!targetBlock || typeof bot.findBlocks !== 'function' || !bot.registry?.blocksByName) {
+            return null;
+          }
+          const clean = normalizeMinecraftName(targetBlock);
+          const candidateNames = [clean];
+          if (clean.endsWith('_ore') && !clean.startsWith('deepslate_')) {
+            candidateNames.push(`deepslate_${clean}`);
+          }
+          const ids = candidateNames
+            .map((n) => bot.registry.blocksByName[n]?.id)
+            .filter((id) => id !== undefined);
+          if (ids.length === 0) return { targetBlock: clean, matches: [] };
+          const found = bot.findBlocks({ matching: ids, maxDistance: searchRadius, count: 10 }) || [];
+          const curPos = bot.entity.position;
+          const matches = found.map((p) => ({
+            name: bot.blockAt(p)?.name || clean,
+            x: p.x,
+            y: p.y,
+            z: p.z,
+            distance: Number(curPos.distanceTo(p).toFixed(2)),
+          }));
+          return { targetBlock: clean, matches };
+        };
+
+        const savedBase = memoryManager
+          ? memoryManager.getBaseLocation() || memoryManager.getLocation('fit_base')
+          : null;
+        const formatBaseSummary = (curPos) =>
+          savedBase
+            ? {
+                name: savedBase.name,
+                x: savedBase.x,
+                y: savedBase.y,
+                z: savedBase.z,
+                distanceFromHere: Number(curPos.distanceTo(new Vec3(savedBase.x, savedBase.y, savedBase.z)).toFixed(1)),
+              }
+            : null;
+
+        // Quick scan before hiking in case target already loaded in range
+        const initialScan = scanForTarget();
+        if (initialScan && initialScan.matches.length > 0) {
+          return {
+            ok: true,
+            direction: chosenDirection,
+            ...(redirectedFrom ? { redirectedFromDirection: redirectedFrom } : {}),
+            foundTarget: true,
+            targetBlock: initialScan.targetBlock,
+            nearestMatch: initialScan.matches[0],
+            matches: initialScan.matches,
+            distanceTraveled: 0,
+            savedBase: formatBaseSummary(origin),
+            newPosition: {
+              x: Math.round(origin.x * 100) / 100,
+              y: Math.round(origin.y * 100) / 100,
+              z: Math.round(origin.z * 100) / 100,
+            },
+          };
+        }
+
+        const legSize = 35;
+        const legCount = Math.max(1, Math.ceil(distance / legSize));
+        let remaining = distance;
+        let legsCompleted = 0;
         let lastErr = null;
         let blockedReason = null;
-        const attemptTimeout = Math.min(config.safety.toolExecutionTimeoutMs || 30000, 16000);
+        const attemptTimeout = Math.min(config.safety.toolExecutionTimeoutMs || 35000, 22000);
 
-        for (const angle of candidateAngles) {
+        for (let leg = 0; leg < legCount && remaining > 0; leg++) {
           if (abortSignal?.aborted) break;
-          const dx = Math.cos(angle);
-          const dz = Math.sin(angle);
-          const targetX = Math.round(start.x + dx * distance);
-          const targetZ = Math.round(start.z + dz * distance);
-          const safety = checkNavigationSafety(bot, new Vec3(targetX, start.y, targetZ), config);
-          if (!safety.allowed) {
-            blockedReason = safety.reason;
-            continue;
+          const stepDist = Math.min(legSize, remaining);
+          const legStart = bot.entity.position.clone();
+          const candidateAngles = [
+            baseAngle,
+            baseAngle + Math.PI / 4,
+            baseAngle - Math.PI / 4,
+          ];
+
+          let legMoved = false;
+          for (const angle of candidateAngles) {
+            if (abortSignal?.aborted) break;
+            const targetX = Math.round(legStart.x + Math.cos(angle) * stepDist);
+            const targetZ = Math.round(legStart.z + Math.sin(angle) * stepDist);
+            const safety = checkNavigationSafety(bot, new Vec3(targetX, legStart.y, targetZ), config);
+            if (!safety.allowed) {
+              blockedReason = safety.reason;
+              continue;
+            }
+            try {
+              await navigateWithRecovery(bot, new goals.GoalNearXZ(targetX, targetZ, 4), {
+                timeoutMs: attemptTimeout,
+                abortSignal,
+              });
+              legsCompleted += 1;
+              remaining -= stepDist;
+              legMoved = true;
+              recordExplorePoint(state, bot.entity.position.x, bot.entity.position.z);
+              break;
+            } catch (err) {
+              lastErr = err;
+              if (err.code === 'CANCELLED') throw err;
+            }
           }
-          try {
-            await navigateWithRecovery(bot, new goals.GoalNearXZ(targetX, targetZ, 3), {
-              timeoutMs: attemptTimeout,
-              abortSignal,
-            });
+
+          if (!legMoved) break;
+
+          const midScan = scanForTarget();
+          if (midScan && midScan.matches.length > 0) {
             const pos = bot.entity.position;
+            const netDx = pos.x - origin.x;
+            const netDz = pos.z - origin.z;
+            const netLen = Math.hypot(netDx, netDz);
+            if (netLen >= 8) {
+              state.lastOrigin = { x: origin.x, z: origin.z };
+              state.lastHeading = { vx: netDx / netLen, vz: netDz / netLen };
+            }
             return {
               ok: true,
-              direction,
+              direction: chosenDirection,
+              ...(redirectedFrom ? { redirectedFromDirection: redirectedFrom } : {}),
+              legsCompleted,
+              foundTarget: true,
+              targetBlock: midScan.targetBlock,
+              nearestMatch: midScan.matches[0],
+              matches: midScan.matches,
+              savedBase: formatBaseSummary(pos),
               newPosition: {
                 x: Math.round(pos.x * 100) / 100,
                 y: Math.round(pos.y * 100) / 100,
                 z: Math.round(pos.z * 100) / 100,
               },
-              distanceTraveled: Number(start.distanceTo(pos).toFixed(2)),
+              distanceTraveled: Number(origin.distanceTo(pos).toFixed(2)),
             };
-          } catch (err) {
-            lastErr = err;
-            if (err.code === 'CANCELLED') throw err;
           }
         }
 
-        if (lastErr) throw lastErr;
+        const pos = bot.entity.position;
+        const traveled = Number(origin.distanceTo(pos).toFixed(2));
+        if (legsCompleted === 0 && traveled < 4) {
+          if (lastErr) throw lastErr;
+          return {
+            ok: false,
+            errorCode: 'NAVIGATION_BLOCKED',
+            error: blockedReason || 'No safe exploration path available.',
+          };
+        }
+
+        const netDx = pos.x - origin.x;
+        const netDz = pos.z - origin.z;
+        const netLen = Math.hypot(netDx, netDz);
+        if (netLen >= 8) {
+          state.lastOrigin = { x: origin.x, z: origin.z };
+          state.lastHeading = { vx: netDx / netLen, vz: netDz / netLen };
+        }
+
+        const nextSuggestions = rankedDirections
+          .filter((d) => d.name !== chosenDirection && (!state.lastHeading || d.vec.x * state.lastHeading.vx + d.vec.z * state.lastHeading.vz >= -0.3))
+          .slice(0, 2)
+          .map((d) => d.name);
+
+        const finalScan = scanForTarget();
         return {
-          ok: false,
-          errorCode: 'NAVIGATION_BLOCKED',
-          error: blockedReason || 'No safe exploration path available.',
+          ok: true,
+          direction: chosenDirection,
+          ...(redirectedFrom ? { redirectedFromDirection: redirectedFrom } : {}),
+          legsCompleted,
+          suggestedNextDirections: nextSuggestions,
+          savedBase: formatBaseSummary(pos),
+          ...(finalScan
+            ? {
+                foundTarget: finalScan.matches.length > 0,
+                targetBlock: finalScan.targetBlock,
+                nearestMatch: finalScan.matches[0] || null,
+                matches: finalScan.matches,
+              }
+            : {}),
+          newPosition: {
+            x: Math.round(pos.x * 100) / 100,
+            y: Math.round(pos.y * 100) / 100,
+            z: Math.round(pos.z * 100) / 100,
+          },
+          distanceTraveled: traveled,
         };
       },
     },
     {
       name: 'return_to_base',
       category: 'movement',
-      description: 'Navigate back to the saved "base" coordinates stored in persistent memory.',
+      timeoutMs: 180000,
+      description:
+        'Navigate back in safe multi-leg waypoints to the saved base or chosen flat build site ("fit_base" / "base") stored in persistent memory, even after exploring 100-300+ blocks away.',
       parameters: {
         type: 'object',
         properties: {
           locationName: {
             type: 'string',
             default: 'base',
-            description: 'Optional saved location name (defaults to "base").',
+            description: 'Optional saved location name (defaults to "base", falling back to "fit_base").',
           },
         },
         additionalProperties: false,
       },
       async execute({ locationName = 'base' }, { bot, abortSignal }) {
-        const loc = memoryManager ? memoryManager.getLocation(locationName) : null;
+        let loc = memoryManager ? memoryManager.getLocation(locationName) : null;
+        if (!loc && memoryManager && String(locationName).toLowerCase() === 'base') {
+          loc = memoryManager.getLocation('fit_base') || memoryManager.getLocation('base_candidate');
+        }
         if (!loc) {
           return {
             ok: false,
             errorCode: 'LOCATION_NOT_SAVED',
-            error: `No saved location named "${locationName}" found in memory.`,
+            error: `No saved location named "${locationName}" (or "fit_base") found in memory.`,
           };
         }
 
         const target = new Vec3(loc.x, loc.y, loc.z);
-        const safety = checkNavigationSafety(bot, target, config);
-        if (!safety.allowed) {
-          return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
+        const startPos = bot.entity.position.clone();
+        const totalDist = startPos.distanceTo(target);
+        const maxTotalDist = Math.max(250, (config.safety.maxNavigationDistance || 250) * 4);
+        if (totalDist > maxTotalDist) {
+          return {
+            ok: false,
+            errorCode: 'NAVIGATION_BLOCKED',
+            error: `Saved base "${loc.name}" is ${totalDist.toFixed(1)} blocks away, exceeding max return range (${maxTotalDist}).`,
+          };
         }
 
-        await navigateWithRecovery(bot, new goals.GoalNear(loc.x, loc.y, loc.z, 2), {
-          timeoutMs: config.safety.toolExecutionTimeoutMs,
-          abortSignal,
-        });
+        // Travel back in safe ~40-block legs so long exploration trips never timeout or hit single-hop limit
+        const legSize = 40;
+        const perLegTimeout = Math.min(config.safety.toolExecutionTimeoutMs || 35000, 22000);
+        let legsCompleted = 0;
+
+        for (let leg = 0; leg < 20; leg++) {
+          if (abortSignal?.aborted) {
+            throw Object.assign(new Error('Navigation cancelled.'), { code: 'CANCELLED' });
+          }
+          const cur = bot.entity.position.clone();
+          const remDist = cur.distanceTo(target);
+          if (remDist <= 3) break;
+
+          if (remDist <= legSize) {
+            const safety = checkNavigationSafety(bot, target, config);
+            if (!safety.allowed) {
+              return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
+            }
+            await navigateWithRecovery(bot, new goals.GoalNear(loc.x, loc.y, loc.z, 2), {
+              timeoutMs: perLegTimeout,
+              abortSignal,
+            });
+            legsCompleted += 1;
+            break;
+          }
+
+          const dirX = (target.x - cur.x) / remDist;
+          const dirZ = (target.z - cur.z) / remDist;
+          const baseAng = Math.atan2(dirZ, dirX);
+          const tryAngles = [baseAng, baseAng + Math.PI / 4, baseAng - Math.PI / 4];
+
+          let moved = false;
+          let lastErr = null;
+          for (const ang of tryAngles) {
+            const wx = Math.round(cur.x + Math.cos(ang) * legSize);
+            const wz = Math.round(cur.z + Math.sin(ang) * legSize);
+            const wp = new Vec3(wx, cur.y, wz);
+            const safety = checkNavigationSafety(bot, wp, config);
+            if (!safety.allowed) continue;
+            try {
+              await navigateWithRecovery(bot, new goals.GoalNearXZ(wx, wz, 4), {
+                timeoutMs: perLegTimeout,
+                abortSignal,
+              });
+              moved = true;
+              legsCompleted += 1;
+              break;
+            } catch (err) {
+              lastErr = err;
+              if (err.code === 'CANCELLED') throw err;
+            }
+          }
+          if (!moved) {
+            if (lastErr) throw lastErr;
+            return {
+              ok: false,
+              errorCode: 'NAVIGATION_BLOCKED',
+              error: `Could not navigate back toward "${loc.name}" from (${Math.round(cur.x)}, ${Math.round(cur.y)}, ${Math.round(cur.z)}).`,
+            };
+          }
+        }
 
         const pos = bot.entity.position;
         return {
           ok: true,
           locationName: loc.name,
+          legsCompleted,
           arrivedAt: {
             x: Math.round(pos.x * 100) / 100,
             y: Math.round(pos.y * 100) / 100,
             z: Math.round(pos.z * 100) / 100,
           },
+          distanceRemaining: Number(pos.distanceTo(target).toFixed(2)),
         };
       },
     },

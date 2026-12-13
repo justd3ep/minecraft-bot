@@ -159,7 +159,7 @@ class ExperienceBrain extends EventEmitter {
     this.observeState(context.bot);
     const before = captureLearningState(context.bot);
     const safeArgs = this._clean(args || {});
-    const rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
+    const rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.filename || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
     const target = typeof rawTarget === 'string' || typeof rawTarget === 'number' ? String(rawTarget).slice(0, 120) : '';
     const token = { id: crypto.randomUUID(), name, args: safeArgs, target, before, task: context.task || this.getTask(),
       contextKey: contextFor(before, this.config.safety?.criticalHealthThreshold), actionKey: `${name}:${target}`,
@@ -376,7 +376,7 @@ class ExperienceBrain extends EventEmitter {
       context: row.context_key, example: row.instruction.slice(0, 160), skillPath: row.skill_path,
       exampleWorkflow: (JSON.parse(row.args_json).steps || []).slice(0, 8).map(step => ({ tool: step.tool, ok: step.ok,
         args: Object.fromEntries(Object.entries(step.args || {}).filter(([key]) =>
-          ['blockType', 'itemName', 'template', 'count', 'width', 'length', 'height', 'material', 'pattern', 'destination'].includes(key))) })),
+          ['blockType', 'itemName', 'filename', 'template', 'count', 'width', 'length', 'height', 'material', 'pattern', 'destination', 'mode'].includes(key))) })),
     }));
     const hazards = position ? this.db.prepare(`SELECT tool_name,cell_x,cell_z,health_lost,deaths FROM brain_hazards
       WHERE scope=? AND dimension=? AND cell_x BETWEEN ? AND ? AND cell_z BETWEEN ? AND ? AND (health_lost>0 OR deaths>0)

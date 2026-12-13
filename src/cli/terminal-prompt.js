@@ -140,6 +140,10 @@ class TerminalPrompt {
       this.printLine(`[TASK FAILED] "${task.instruction}" -> ${task.errorMessage || 'Unknown error'}`);
     });
 
+    bind(this.taskManager, 'task_paused', (task) => {
+      this.printLine(`[TASK PAUSED] "${task.instruction}" -> ${task.errorMessage || 'Paused'}`);
+    });
+
     bind(this.taskManager, 'task_rerunning', (info) => {
       this.printLine(
         `[AUTO-RERUN ${info.attempt}/${info.maxAttempts}] Rerunning "${info.instruction}" in ${Math.round(
@@ -168,7 +172,7 @@ class TerminalPrompt {
       const suffix = entry.reinforced ? ' (reinforced)' : '';
       this.printLine(`[LEARNED][${entry.category}]${suffix} ${entry.text}`);
     });
-    bind(this.experienceBrain, 'experience', entry => {
+    bind(this.experienceBrain, 'experience', (entry) => {
       if (entry.kind === 'workflow') return;
       this.printLine(`[BRAIN] ${entry.tool}: reward ${entry.reward >= 0 ? '+' : ''}${entry.reward}` +
         `${entry.diamonds ? ` | earned diamonds +${entry.diamonds}` : ''}${entry.healthLost ? ` | HP lost ${entry.healthLost}` : ''}${entry.deaths ? ' | DEATH' : ''}`);
@@ -215,7 +219,8 @@ class TerminalPrompt {
       this.printLine(
         [
           'Terminal Commands:',
-          '  <any instruction>   Give the AI a gameplay task (e.g. "mine 32 iron", "build a 8x8 wooden house")',
+          '  <any instruction>   Give the AI a gameplay task (or ask a question / chat naturally)',
+          '  /chat <message>     Chat conversationally with the AI without stopping the active task',
           '  /status             Show connection, position, health, hunger, and active task',
           '  /inv                Show bot inventory & equipped items',
           '  /stop               Cancel all tasks and halt movement/combat',
@@ -462,6 +467,27 @@ class TerminalPrompt {
       return { handled: true, command: 'model' };
     }
 
+    if (/^\/(chat|talk|ask)(?:\s|$)/i.test(line)) {
+      const msg = line.replace(/^\/(chat|talk|ask)\b/i, '').trim();
+      if (!msg) {
+        this.printLine('Usage: /chat <message to talk with AI companion>');
+      } else {
+        const res = await this.chatHandler.executeCommand({
+          instruction: msg,
+          requestedBy: 'terminal',
+          channel: 'terminal',
+          mode: 'chat',
+        });
+        const botName = this.connectionManager?.getBot?.()?.username || this.config?.minecraft?.username || 'AI_Bot';
+        if (res?.reply) {
+          this.printLine(`[CHAT] ${botName}: ${res.reply}`);
+        } else {
+          this.printLine(`[CHAT] (${res?.reason || 'no reply available'})`);
+        }
+      }
+      return { handled: true, command: 'chat' };
+    }
+
     if (lower.startsWith('/say ')) {
       const msg = line.slice(5).trim();
       if (!msg) {
@@ -489,15 +515,24 @@ class TerminalPrompt {
       return { handled: false, command: 'unknown' };
     }
 
-    // Natural-language gameplay objective -> immediately preempts any running task
-    if (!this.connectionManager?.isConnected()) {
-      this.printLine('Note: Bot is not currently spawned; command will start as soon as connected.');
-    }
-
+    // Route through ChatHandler: conversational turns reply without stopping active tasks;
+    // actionable gameplay objectives preempt & run in TaskManager.
     const res = await this.chatHandler.executeCommand({
       instruction: line,
       requestedBy: 'terminal',
     });
+
+    if (res?.mode === 'chat_reply') {
+      const botName = this.connectionManager?.getBot?.()?.username || this.config?.minecraft?.username || 'AI_Bot';
+      if (res.reply) {
+        this.printLine(`[CHAT] ${botName}: ${res.reply}`);
+      }
+      return { handled: true, command: 'chat', result: res };
+    }
+
+    if (!this.connectionManager?.isConnected()) {
+      this.printLine('Note: Bot is not currently spawned; command will start as soon as connected.');
+    }
 
     return { handled: true, command: 'objective', result: res };
   }

@@ -7,13 +7,19 @@ function getStructureObjective(instruction) {
   const actionClause = text.split(/\b(?:and|then)\b|[.;]/i).slice(1)
     .some(clause => /^\s*(?:please\s+)?(?:(?:start|begin|resume|continue|restart)\s+)?(?:fix|repair|patch|finish|restore|build|construct|rebuild|add|make|install|extend|expand|upgrade|put|place)/i.test(clause));
   if (/^(what|where|why|how|list|show|tell)\b/i.test(text) && !actionClause) return null;
-  const structureTarget = /\b(house|home|building|structure|shelter|roofs?|walls?|floors?|cottage|bridge|tower|castle|stairs?|staircase|storeys?|stories|ceiling|balcony|doors?|windows?|porch|ladder)\b/i.test(text);
+  const wholeTarget = /\b(house|home|building|structure|shelter|cottage|bridge|tower|castle|schematics?)\b/i;
+  const addonTarget = /\b(roofs?|walls?|floors?|stairs?|staircase|storeys?|stories|ceiling|balcony|doors?|windows?|porch|ladder|rooms?|wings?|extensions?)\b/i;
+  const structureTarget = wholeTarget.test(text) || addonTarget.test(text);
   const repairVerb = /\b(fix(?:es|ed|ing)?|repair(?:s|ed|ing)?|patch(?:es|ed|ing)?|finish(?:es|ed|ing)?|restor(?:e[sd]?|ing)|remodel(?:s|ed|ing)?)\b/i;
   if (repairVerb.test(text) && (structureTarget || /\b(?:fix(?:ing)?|repair(?:ing)?|patch(?:ing)?|restor(?:e|ing))\s+(this|that|it)\b/i.test(text))) return 'repair';
   if (/^(check|inspect|scan)\b/i.test(text) && !actionClause) return null;
-  if (structureTarget && /\b(add(?:ing)?|mak(?:e|ing)|install(?:ing)?|extend(?:ing)?|expand(?:ing)?|upgrad(?:e|ing)|put(?:ting)?|plac(?:e|ing))\b/i.test(text)) return 'modify';
+  const modifyOnlyVerb = /\b(add(?:ing)?|install(?:ing)?|extend(?:ing)?|expand(?:ing)?|upgrad(?:e|ing)|put(?:ting)?|plac(?:e|ing))\b/i;
+  const makingAddon = /\bmak(?:e|ing)\b/i.test(text) &&
+    (addonTarget.test(text) || /\b(?:another|extra|second|third|upper|upstairs|on\s+(?:this|the))\b/i.test(text));
+  if (structureTarget && (modifyOnlyVerb.test(text) || makingAddon)) return 'modify';
   if (/\b(build(?:ing)?|construct(?:ing|ion)?|rebuild(?:ing)?)\b/i.test(text) ||
-      /\b(resume|continue|restart|start)\b.*\b(house|home|shelter|cottage|structure|bridge|tower|castle)\b/i.test(text)) return 'build';
+      (/\bmak(?:e|ing)\b/i.test(text) && wholeTarget.test(text)) ||
+      /\b(resume|continue|restart|start)\b.*\b(house|home|shelter|cottage|structure|bridge|tower|castle|schematics?)\b/i.test(text)) return 'build';
   return null;
 }
 
@@ -29,7 +35,7 @@ function isGameplayObjective(instruction) {
   const text = String(instruction || '').trim();
   if (getStructureObjective(text)) return true;
   if (/^(what|where|why|how|list|show|tell|describe|explain)\b/i.test(text)) return false;
-  return /\b(fix(?:ing)?|repair(?:ing)?|patch|restore|finish|build(?:ing)?|construct|collect|gather|mine|mining|craft|smelt|add|make|create|install|extend|expand|upgrade|put|place|decorate|assemble|remove)\b/i.test(text);
+  return /\b(fix(?:ing)?|repair(?:ing)?|patch|restore|finish|build(?:ing)?|construct|collect|gather|mine|mining|craft|smelt|add|make|create|install|extend|expand|upgrade|put|place|decorate|assemble|remove|schematics?)\b/i.test(text);
 }
 
 function getStructureCompletionIssue(task) {
@@ -62,4 +68,17 @@ function isVerifiedBlueprint(result) {
     result.verifiedCount === result.totalPlanned && result.failedCount === 0;
 }
 
-module.exports = { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue, getRequestedAdditions, isGameplayObjective, isBuildObjective, isVerifiedBlueprint };
+function isVerifiedSchematic(result) {
+  return result?.ok === true && result.remainingBlocks === 0 && (result.conflictCount || 0) === 0;
+}
+
+module.exports = {
+  getStructureObjective,
+  getTaskStructureObjective,
+  getStructureCompletionIssue,
+  getRequestedAdditions,
+  isGameplayObjective,
+  isBuildObjective,
+  isVerifiedBlueprint,
+  isVerifiedSchematic,
+};

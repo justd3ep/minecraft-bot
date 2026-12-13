@@ -1,16 +1,14 @@
 ---
 name: builder-generators
-description: Use the 23 procedural wzhaoMS/minecraft-builder-skill generators cleanly in survival mode with site and material checks.
-triggers: [build, building, house, castle, tower, windmill, lighthouse, bridge, arch, dome, fountain, skyscraper, city, pyramid, wall, road, sphere, cylinder, cone, obelisk, bench, lamppost, tree, structure, schematic, blueprint, shelter, platform]
+description: Build houses and structures via local .schem schematics (list/inspect/build_schematic) or 23 procedural wzhaoMS generators cleanly in survival.
+triggers: [build, building, house, castle, tower, windmill, lighthouse, bridge, arch, dome, fountain, skyscraper, city, pyramid, wall, road, sphere, cylinder, cone, obelisk, bench, lamppost, tree, structure, schematic, schematics, blueprint, shelter, platform]
 always: false
 enabled: true
-priority: 2
+priority: 3
 ---
 
-# Builder Generators Guide
+# Schematic & Procedural Building Guide
 
-1. **Always inspect before building:** Call `inspect_build_area` at target `originX/Y/Z` (with `template`, `width`, `length`, `facing`) first to verify flat, hazard-free, non-protected ground AND exact `materials.missing` counts.
-2. **Gather or withdraw missing blocks:** Check `inventoryCounts` and nearby chests (`open_chest` / `retrieve_items`) or gather/craft missing logs, planks, cobblestone, and glass before calling `build_blueprint`. Keep `allowPartial=false` unless explicitly asked to build partially.
-3. **Never build block-by-block:** Always use `build_blueprint` instead of repeated `place_block` calls.
-4. **Available generators:** `house`, `castle`, `tower`, `skyscraper`, `city`, `bridge`, `arch`, `dome`, `fountain`, `tree`, `lamppost`, `bench`, `obelisk`, `pyramid`, `wall`, `road`, `sphere`, `cylinder`, `cone`, `box`, `text`, `windmill`, `lighthouse` (plus `wooden_house`, `shelter`, `platform`, `cottage`, `custom`).
-5. **Custom params:** Call `list_build_generators(generator)` only when unsure of specific generator options (`style`, `roofStyle`, `facing`).
+1. **Simple houses (default):** Unless schematics are requested, prefer `find_flat_build_site` -> `inspect_build_area` -> `build_blueprint` (`wooden_house`, `shelter`, `cottage`, or `house`, matching wood/stone you already have or can gather nearby).
+2. **Schematics:** Run `find_flat_build_site` + `list_schematics` -> `inspect_schematic(filename, originX, originY, originZ, mode)` -> gather `materials.missing` -> `build_schematic(planId)`. Use `mode="strict"` for `starter-cabin.schem` and `mode="survival_best_effort"` for `tropica-3.schem`; keep the same `planId` to resume.
+3. **Terrain & verify:** Clear minor blocking ground with `edit_structure(op="clear")` only if reported; check `remainingBlocks`, `verifiedCount`, and `failedCount`.

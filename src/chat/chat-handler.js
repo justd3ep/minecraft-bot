@@ -4,13 +4,30 @@ const EventEmitter = require('events');
 const { isPlayerAuthorized } = require('../utils/safety');
 const { summarizeInventory } = require('../tools/inventory');
 const { redactSecrets } = require('../utils/logger');
+const { CompanionChatResponder, classifyMessageIntent } = require('./companion-chat');
+
+function escapeRegExp(text) {
+  return String(text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 /**
  * Listens to Minecraft chat, validates player authorization, handles instant
- * utility commands, and enqueues natural-language tasks for the autonomous planner.
+ * utility commands, replies conversationally via AI chat without interrupting
+ * active tasks, and enqueues natural-language tasks for the autonomous planner.
  */
 class ChatHandler extends EventEmitter {
-  constructor({ config, logger, taskManager, registry, connectionManager, memoryManager } = {}) {
+  constructor({
+    config,
+    logger,
+    taskManager,
+    registry,
+    connectionManager,
+    memoryManager,
+    openrouter = null,
+    autoLearner = null,
+    experienceBrain = null,
+    companionChat = null,
+  } = {}) {
     super();
     this.config = config;
     this.logger = logger;
@@ -18,12 +35,27 @@ class ChatHandler extends EventEmitter {
     this.registry = registry;
     this.connectionManager = connectionManager;
     this.memoryManager = memoryManager;
+    this.openrouter = openrouter;
+    this.autoLearner = autoLearner;
+    this.experienceBrain = experienceBrain || memoryManager?.experienceBrain || null;
 
     this.lastChatSentAt = 0;
     this.chatQueue = [];
     this.sendingQueue = false;
     this.recentMessages = [];
     this._attachedBot = null;
+    this.companionChat =
+      companionChat ||
+      new CompanionChatResponder({
+        config,
+        logger,
+        openrouter: this.openrouter,
+        taskManager,
+        connectionManager,
+        memoryManager,
+        autoLearner: this.autoLearner,
+        experienceBrain: this.experienceBrain,
+      });
   }
 
   attachToBot(bot) {
@@ -102,22 +134,87 @@ class ChatHandler extends EventEmitter {
   }
 
   parseAddressedInstruction(rawMessage) {
-    const trimmed = String(rawMessage || '').trim();
-    if (!trimmed) return null;
+    const parsed = this.parseIncomingAddress(rawMessage, { channel: 'chat', includeFollowUp: false });
+    return parsed?.addressed ? parsed.text : null;
+  }
 
-    const botName = this.config.minecraft.username;
+  _mentionsOtherOnlinePlayer(rawMessage, speaker) {
+    const bot = this.connectionManager?.getBot?.();
+    const myName = (bot?.username || this.config.minecraft.username || '').toLowerCase();
+    const speakerLower = String(speaker || '').toLowerCase();
+    const players = Object.keys(bot?.players || {});
+    for (const name of players) {
+      const cleanName = String(name || '').trim();
+      if (!cleanName) continue;
+      const lowerName = cleanName.toLowerCase();
+      if (lowerName === myName || lowerName === speakerLower) continue;
+      if (new RegExp(`(^|[^a-z0-9_])${escapeRegExp(cleanName)}(?=$|[^a-z0-9_])`, 'i').test(rawMessage)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  parseIncomingAddress(rawMessage, { username = null, channel = 'chat', includeFollowUp = true } = {}) {
+    const trimmed = String(rawMessage || '').trim();
+    if (!trimmed) return { addressed: false, text: null, matchType: null, conversationalOnly: false };
+
+    if (channel === 'whisper') {
+      return { addressed: true, text: trimmed, matchType: 'whisper', conversationalOnly: false };
+    }
+
+    const botName = this.connectionManager?.getBot?.()?.username || this.config.minecraft.username;
     const prefix = this.config.chat.prefix || `@${botName}`;
-    const candidates = [prefix, `@${botName}`, botName].filter(Boolean);
+    const candidates = [...new Set([prefix, `@${botName}`, botName].filter(Boolean))];
 
     const lower = trimmed.toLowerCase();
     for (const p of candidates) {
       const pLower = p.toLowerCase();
       if (lower.startsWith(pLower)) {
-        const remainder = trimmed.slice(p.length).replace(/^[:,.\s]+/, '').trim();
-        return remainder || null;
+        const after = trimmed.slice(p.length);
+        if (/^(?:[:,\s.!?]|$)/.test(after)) {
+          const remainder = after.replace(/^[:,.\s]+/, '').trim();
+          return remainder
+            ? { addressed: true, text: remainder, matchType: 'prefix', conversationalOnly: false }
+            : { addressed: false, text: null, matchType: null, conversationalOnly: false };
+        }
       }
     }
-    return null;
+
+    // Natural mid-sentence or trailing mentions (e.g. "hey DimpyKhurana what's up?")
+    if (this.config.chat?.mentionAnywhere !== false && botName) {
+      const mentionRe = new RegExp(
+        `(?:^|[\\s,(["'])@?${escapeRegExp(botName)}(?=$|[\\s,.)\\]"':!?])`,
+        'i'
+      );
+      if (mentionRe.test(trimmed)) {
+        let stripped = trimmed
+          .replace(new RegExp(`(?:,\\s*|\\s+)?@?${escapeRegExp(botName)}\\b([!?.]*)$`, 'i'), '$1')
+          .replace(new RegExp(`@?${escapeRegExp(botName)}\\b[:,\\s]*`, 'i'), ' ')
+          .replace(/\s+([!?.,])/g, '$1')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (!stripped && /^(?:hi|hey|hello|yo|hiya|heya|sup|howdy)\b/i.test(trimmed)) {
+          stripped = 'hey';
+        }
+        if (stripped) {
+          return { addressed: true, text: stripped, matchType: 'mention', conversationalOnly: false };
+        }
+      }
+    }
+
+    // Active conversational follow-up window: allow same player to reply naturally without repeating @bot
+    if (
+      includeFollowUp &&
+      username &&
+      !trimmed.startsWith('/') &&
+      this.companionChat?.hasActiveDialogue?.({ speaker: username, channel }) &&
+      !this._mentionsOtherOnlinePlayer(trimmed, username)
+    ) {
+      return { addressed: true, text: trimmed, matchType: 'followup', conversationalOnly: true };
+    }
+
+    return { addressed: false, text: null, matchType: null, conversationalOnly: false };
   }
 
   async handleIncomingMessage({ username, message, channel = 'chat' }) {
@@ -130,40 +227,66 @@ class ChatHandler extends EventEmitter {
 
     this._recordMessage({ sender: username, message, channel, direction: 'incoming' });
 
-    // Whispers are directly addressed; public chat requires prefix/mention
-    const instruction =
-      channel === 'whisper'
-        ? String(message || '').trim()
-        : this.parseAddressedInstruction(message);
+    const addr = this.parseIncomingAddress(message, { username, channel });
 
-    if (!instruction) {
+    if (!addr.addressed || !addr.text) {
       return { ignored: true, reason: 'not_addressed' };
     }
 
     if (!isPlayerAuthorized(username, this.config)) {
-      this.logger.warn(`Unauthorized chat command from "${username}": "${instruction}"`);
+      this.logger.warn(`Unauthorized chat command from "${username}": "${addr.text}"`);
       this.sendChat(`Sorry ${username}, you are not authorized to command me.`);
       return { handled: false, reason: 'unauthorized' };
     }
 
-    return this.executeCommand({ instruction, requestedBy: username });
+    if (addr.conversationalOnly) {
+      const intentInfo = classifyMessageIntent(addr.text);
+      if (intentInfo.intent !== 'chat') {
+        return { ignored: true, reason: 'not_addressed' };
+      }
+    }
+
+    return this.executeCommand({ instruction: addr.text, requestedBy: username, channel });
   }
 
-  async executeCommand({ instruction, requestedBy = 'dashboard' }) {
+  async executeCommand({ instruction, requestedBy = 'dashboard', channel = null, mode = 'auto' }) {
     const clean = String(instruction || '').trim();
     if (!clean) return { handled: false, reason: 'empty' };
 
     const lower = clean.toLowerCase();
     const bot = this.connectionManager?.getBot();
+    const botName = bot?.username || this.config.minecraft.username || 'AI_Bot';
 
     if (this.memoryManager && requestedBy !== 'dashboard' && requestedBy !== 'system') {
       this.memoryManager.upsertPlayer({ username: requestedBy });
     }
 
     const isRemoteOperator = ['dashboard', 'system', 'terminal'].includes(requestedBy);
+    const effectiveChannel = channel || (isRemoteOperator ? requestedBy : 'chat');
     const replyInGame = (msg) => {
       if (!isRemoteOperator) {
+        if (effectiveChannel === 'whisper' && typeof bot?.whisper === 'function') {
+          try {
+            bot.whisper(requestedBy, msg);
+            this._recordMessage({
+              sender: botName,
+              message: msg,
+              channel: 'whisper',
+              direction: 'outgoing',
+            });
+            return;
+          } catch (_err) {
+            // Fall through to standard chat
+          }
+        }
         this.sendChat(msg);
+      } else {
+        this._recordMessage({
+          sender: botName,
+          message: msg,
+          channel: effectiveChannel,
+          direction: 'outgoing',
+        });
       }
     };
 
@@ -289,12 +412,39 @@ class ChatHandler extends EventEmitter {
 
     if (lower === 'help') {
       replyInGame(
-        `Commands: ${this.config.chat.prefix} <goal> | stop | status | inventory | follow me | come to me | return to base`
+        `Commands: ${this.config.chat.prefix} <goal or chat> | stop | status | inventory | follow me | come to me | return to base`
       );
       return { handled: true, mode: 'instant', command: 'help' };
     }
 
-    // 2. Natural-language objective -> immediately preempts any running task
+    // 2. Conversational AI chat -> reply naturally without interrupting any running task
+    const canConverse =
+      mode === 'chat' ||
+      (mode !== 'task' && this.companionChat?.isConversationalFeatureEnabled?.());
+    if (canConverse) {
+      const intentInfo = classifyMessageIntent(clean, { mode });
+      if (intentInfo.intent === 'chat') {
+        const chatResult = await this.companionChat.generateReply({
+          speaker: requestedBy,
+          channel: effectiveChannel,
+          message: clean,
+          mode,
+          bypassCooldown: isRemoteOperator || mode === 'chat',
+        });
+        if (chatResult.ok && chatResult.reply) {
+          replyInGame(chatResult.reply);
+        }
+        return {
+          handled: true,
+          mode: 'chat_reply',
+          reply: chatResult.reply || '',
+          source: chatResult.source || 'none',
+          reason: chatResult.reason || null,
+        };
+      }
+    }
+
+    // 3. Natural-language objective -> immediately preempts any running task
     const task = this.taskManager.enqueueTask({
       instruction: clean,
       requestedBy,

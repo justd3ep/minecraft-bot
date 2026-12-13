@@ -135,10 +135,11 @@ class DashboardServer {
 
     this.app.post('/api/chat', async (req, res) => {
       try {
-        const { message } = req.body || {};
+        const { message, mode } = req.body || {};
         if (!message || typeof message !== 'string') {
           return res.status(400).json({ ok: false, error: 'message is required.' });
         }
+        const safeMode = ['auto', 'chat', 'task'].includes(mode) ? mode : 'auto';
         this.chatHandler._recordMessage({
           sender: 'DashboardUser',
           message,
@@ -148,6 +149,8 @@ class DashboardServer {
         const result = await this.chatHandler.executeCommand({
           instruction: message,
           requestedBy: 'dashboard',
+          channel: 'dashboard',
+          mode: safeMode,
         });
         res.json({ ok: true, result });
       } catch (err) {

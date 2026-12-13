@@ -85,7 +85,7 @@ class OpenRouterClient {
       baseUrl: String(
         raw.baseUrl || (name === 'nous' ? 'https://inference-api.nousresearch.com/v1' : 'https://openrouter.ai/api/v1')
       ).replace(/\/+$/, ''),
-      timeoutMs: raw.timeoutMs || this.config.openrouter?.timeoutMs || 45000,
+      timeoutMs: raw.timeoutMs || this.config.openrouter?.timeoutMs || 90000,
       maxTokens: raw.maxTokens ?? this.config.openrouter?.maxTokens ?? 1500,
       temperature: raw.temperature ?? this.config.openrouter?.temperature ?? 0.2,
       reasoningEffort: raw.reasoningEffort ?? 'low',
@@ -297,14 +297,23 @@ class OpenRouterClient {
         !secondaryOnCooldown;
 
       if (canFallback) {
+        const persistentFailover =
+          err.code === 'INSUFFICIENT_CREDITS' ||
+          err.code === 'INVALID_API_KEY' ||
+          Boolean(err.details?.isDailyLimit) ||
+          primaryName === 'nous';
         if (this.logger) {
           this.logger.warn(
-            `${primaryCfg.label} failed (${err.code}: ${err.message}); directly switching active API to ${secondaryCfg.label} (model="${secondaryCfg.model}")`
+            persistentFailover
+              ? `${primaryCfg.label} failed (${err.code}: ${err.message}); directly switching active API to ${secondaryCfg.label} (model="${secondaryCfg.model}")`
+              : `${primaryCfg.label} did not respond after retries (${err.code}: ${err.message}); using ${secondaryCfg.label} (model="${secondaryCfg.model}") for this request`
           );
         }
 
-        // Persist provider switch so subsequent steps don't re-hit the failed API
-        this.setProvider(secondaryName);
+        if (persistentFailover) {
+          // Persist provider switch so subsequent steps don't re-hit an exhausted/invalid API
+          this.setProvider(secondaryName);
+        }
 
         try {
           return await this._executeForProvider(secondaryCfg, {
@@ -319,16 +328,17 @@ class OpenRouterClient {
           });
         } catch (secErr) {
           this._recordProviderCooldown(secondaryName, secErr);
-          // If secondary hit a temporary rate limit while primary is still on daily/long cooldown, wait & retry secondary once
+          // Only wait the cooldown before retrying when the rate-limited provider is Nous API (API 2)
           if (
+            secondaryName === 'nous' &&
             secErr.code === 'RATE_LIMITED' &&
             !secErr.details?.isDailyLimit &&
             !abortSignal?.aborted
           ) {
-            const waitMs = Math.max(1000, Number(secErr.details?.retryAfterMs) || 20000);
+            const waitMs = Math.max(1000, Number(secErr.details?.retryAfterMs) || 60000);
             if (this.logger) {
               this.logger.warn(
-                `${secondaryCfg.label} temporarily rate limited; waiting ${Math.round(waitMs / 1000)}s before retrying ${secondaryCfg.label}...`
+                `${secondaryCfg.label} temporarily rate limited; waiting ${Math.round(waitMs / 1000)}s cooldown before retrying ${secondaryCfg.label}...`
               );
             }
             await sleep(waitMs, abortSignal);
@@ -347,9 +357,10 @@ class OpenRouterClient {
         }
       }
 
-      // Secondary is unavailable or on cooldown (e.g., OpenRouter daily quota exhausted):
-      // Wait out temporary rate-limit cooldown on current provider instead of ping-ponging or failing immediately.
+      // If API 2 (Nous) hit a temporary rate limit while API 1 is unavailable/on cooldown,
+      // wait out the 1-minute cooldown on Nous instead of ping-ponging or failing immediately.
       if (
+        primaryName === 'nous' &&
         this.config.ai?.llmFallbackEnabled &&
         !provider &&
         !model &&
@@ -357,10 +368,10 @@ class OpenRouterClient {
         err.code === 'RATE_LIMITED' &&
         !err.details?.isDailyLimit
       ) {
-        const waitMs = Math.max(1000, Number(err.details?.retryAfterMs) || 20000);
+        const waitMs = Math.max(1000, Number(err.details?.retryAfterMs) || 60000);
         if (this.logger) {
           this.logger.warn(
-            `${primaryCfg.label} rate limited (2nd API on cooldown); waiting ${Math.round(waitMs / 1000)}s before retrying ${primaryCfg.label}...`
+            `${primaryCfg.label} rate limited (API 1 unavailable); waiting ${Math.round(waitMs / 1000)}s cooldown before retrying ${primaryCfg.label}...`
           );
         }
         await sleep(waitMs, abortSignal);
@@ -389,13 +400,39 @@ class OpenRouterClient {
     if (err.code === 'INSUFFICIENT_CREDITS' || err.code === 'INVALID_API_KEY' || err.details?.isDailyLimit) {
       cooldownMs = 30 * 60 * 1000; // 30 minutes for daily limits / exhausted credits / bad key
     } else if (err.code === 'RATE_LIMITED') {
-      cooldownMs = Math.max(1000, Number(err.details?.retryAfterMs) || 20000);
+      // Only API 2 (Nous) needs rate-limit cooldown tracking; API 1 (OpenRouter) never sits on a 1-min cooldown
+      cooldownMs = providerName === 'nous' ? Math.max(1000, Number(err.details?.retryAfterMs) || 60000) : 0;
     } else if (['PROVIDER_ERROR', 'TIMEOUT', 'NETWORK_ERROR', 'SERVER_ERROR'].includes(err.code)) {
       cooldownMs = 15000;
     }
     if (cooldownMs > 0) {
       this._providerCooldownUntil[providerName] = Date.now() + cooldownMs;
     }
+  }
+
+  _sanitizeOutboundMessages(messages) {
+    return (messages || []).map((msg) => {
+      if (!msg || msg.role !== 'assistant' || !Array.isArray(msg.tool_calls) || msg.tool_calls.length === 0) {
+        return msg;
+      }
+      const cleanToolCalls = msg.tool_calls.map((tc) => {
+        if (!tc?.function) return tc;
+        const parsed = parseToolArguments(tc.function.arguments);
+        if (parsed.ok) {
+          return typeof tc.function.arguments === 'string'
+            ? tc
+            : { ...tc, function: { ...tc.function, arguments: JSON.stringify(parsed.value) } };
+        }
+        return {
+          ...tc,
+          function: {
+            ...tc.function,
+            arguments: '{}',
+          },
+        };
+      });
+      return { ...msg, tool_calls: cleanToolCalls };
+    });
   }
 
   async _executeForProvider(
@@ -419,7 +456,7 @@ class OpenRouterClient {
 
     const body = {
       model: activeModel,
-      messages,
+      messages: this._sanitizeOutboundMessages(messages),
       max_tokens: maxTokens ?? providerCfg.maxTokens,
       temperature: temperature ?? providerCfg.temperature,
     };
@@ -461,13 +498,9 @@ class OpenRouterClient {
           throw err;
         }
 
-        // If a healthy 2nd API fallback is ready (or primary hit a daily quota limit), fail fast so chatCompletion can switch/wait cleanly
-        const altName = providerCfg.name === 'nous' ? 'openrouter' : 'nous';
-        const altCfg = this.getProviderConfig(altName);
-        const altHealthy = (this._providerCooldownUntil[altName] || 0) <= Date.now();
-        const hasFallbackReady =
-          Boolean(this.config.ai?.llmFallbackEnabled) && Boolean(altCfg.apiKey) && Boolean(altCfg.model) && altHealthy;
-        if (err.code === 'RATE_LIMITED' && (err.details?.isDailyLimit || hasFallbackReady || this.config.ai?.llmFallbackEnabled)) {
+        // Fail fast only on daily quota limits or when API 2 (Nous) hits rate limit;
+        // for transient API 1 (OpenRouter) 429/timeout/network errors, wait and retry API 1 first before switching to API 2.
+        if (err.code === 'RATE_LIMITED' && (err.details?.isDailyLimit || providerCfg.name === 'nous')) {
           throw err;
         }
 
@@ -489,7 +522,7 @@ class OpenRouterClient {
 
   async _sendSingleRequest(providerCfg, body, activeModel, abortSignal = null) {
     const url = `${providerCfg.baseUrl}/chat/completions`;
-    const timeoutMs = providerCfg.timeoutMs || 45000;
+    const timeoutMs = providerCfg.timeoutMs || 90000;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const onParentAbort = () => controller.abort();
@@ -612,7 +645,10 @@ class OpenRouterClient {
     if (status === 429) {
       const retryHeader = headers && typeof headers.get === 'function' ? headers.get('retry-after') : null;
       const retrySec = retryHeader ? Number(retryHeader) : NaN;
-      const retryAfterMs = Number.isFinite(retrySec) ? Math.min(60000, Math.max(1000, retrySec * 1000)) : 20000;
+      const defaultCooldown = /nous/i.test(providerLabel) ? 60000 : 3000;
+      const retryAfterMs = Number.isFinite(retrySec)
+        ? Math.min(120000, Math.max(1000, retrySec * 1000))
+        : defaultCooldown;
       const isDailyLimit = /free-models-per-day|per-day|daily/i.test(apiMessage);
       return new OpenRouterError(`${providerLabel} rate limit exceeded: ${apiMessage}`, {
         code: 'RATE_LIMITED',
@@ -625,7 +661,9 @@ class OpenRouterClient {
     // Invalid tool history cannot recover by resending the same payload.
     if ([400, 422].includes(status) && /arguments.*(?:valid JSON|invalid)|invalid_request_error|invalid_request\b/i.test(apiMessage)) {
       return new OpenRouterError(`${providerLabel} rejected tool arguments (${status}): ${apiMessage}`, {
-        code: 'BAD_REQUEST', status, retryable: false,
+        code: 'BAD_REQUEST',
+        status,
+        retryable: false,
       });
     }
 

@@ -23,7 +23,13 @@ function response(name, args = {}, id = 'call') {
 }
 
 function setup(next, ai = {}) {
-  const config = buildConfig({ OPENROUTER_API_KEY: 'test', OPENROUTER_MODEL: 'test' });
+  const config = buildConfig({
+    OPENROUTER_API_KEY: 'test',
+    OPENROUTER_MODEL: 'test',
+    OPENROUTER_MAX_TOKENS: '1500',
+    OPENROUTER_REASONING_EFFORT: 'low',
+    AI_MAX_DECISION_TOKENS: '4096',
+  });
   Object.assign(config.ai, ai);
   const registry = new ToolRegistry({ config });
   const client = new OpenRouterClient(config, { fetchImpl: async (_, opts) => next(JSON.parse(opts.body)) });

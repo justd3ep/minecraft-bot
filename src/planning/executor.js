@@ -25,6 +25,7 @@ function summarizeToolResult(result) {
     'totalPlanned',
     'verifiedCount',
     'failedCount',
+    'remainingBlocks',
     'complete',
     'target',
     'outcome',
@@ -54,20 +55,31 @@ function captureReviewSnapshot(bot, config) {
 }
 
 function unresolvedToolFailures(executedTools) {
-  const canonical = value => Array.isArray(value) ? value.map(canonical)
-    : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
-  const argsKey = value => JSON.stringify(canonical(value || {}));
-  const resolvedLater = (index, name, args) => executedTools.slice(index + 1).some(next =>
-    next.name === name && next.result?.ok && argsKey(next.args) === argsKey(args));
+  const canonical = (value) =>
+    Array.isArray(value)
+      ? value.map(canonical)
+      : value && typeof value === 'object'
+        ? Object.fromEntries(Object.keys(value).sort().map((k) => [k, canonical(value[k])]))
+        : value;
+  const argsKey = (value) => JSON.stringify(canonical(value || {}));
+  const resolvedLater = (index, name, args) =>
+    executedTools.slice(index + 1).some((next) =>
+      next.name === name && next.result?.ok && argsKey(next.args) === argsKey(args)
+    );
   return executedTools.filter((tool, index) => {
     if (tool.ignoredByChecklist || tool.result?.ok !== false) return false;
     if (resolvedLater(index, tool.name, tool.args)) return false;
     if (tool.name === 'run_checklist' && tool.result.stepResults) {
-      const failures = tool.result.stepResults.filter(step => step.ok === false);
-      if (failures.length && failures.every(step => {
-        const planned = tool.args?.steps?.[step.step - 1];
-        return planned && resolvedLater(index, step.tool, planned.args);
-      })) return false;
+      const failures = tool.result.stepResults.filter((step) => step.ok === false);
+      if (
+        failures.length &&
+        failures.every((step) => {
+          const planned = tool.args?.steps?.[step.step - 1];
+          return planned && resolvedLater(index, step.tool, planned.args);
+        })
+      ) {
+        return false;
+      }
     }
     return true;
   });
@@ -281,7 +293,7 @@ class TaskExecutor {
           return task;
         }
 
-        // Check if any non-skipped tool failed in this cycle -> trigger recovery guidance
+        // Check if any non-skipped unresolved tool failed in this cycle -> trigger recovery guidance
         const unresolvedFailures = unresolvedToolFailures(cycleResult.executedTools);
         const anyFailed = unresolvedFailures.length > 0;
         if (anyFailed) {

@@ -23,13 +23,20 @@ test('OpenRouter uses configurable low reasoning effort and reports output trunc
   for (const effort of ['low', 'minimal', 'default']) {
     let body;
     const cfg = makeTestConfig({ OPENROUTER_REASONING_EFFORT: effort });
-    const client = new OpenRouterClient(cfg, { fetchImpl: async (_, opts) => {
-      body = JSON.parse(opts.body);
-      return { ok: true, status: 200, text: async () => JSON.stringify({
-        choices: [{ finish_reason: 'length', message: { role: 'assistant', content: '', reasoning: 'Thinking' } }],
-        usage: { completion_tokens: 1500, completion_tokens_details: { reasoning_tokens: 1499 } },
-      }) };
-    } });
+    const client = new OpenRouterClient(cfg, {
+      fetchImpl: async (_, opts) => {
+        body = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 200,
+          text: async () =>
+            JSON.stringify({
+              choices: [{ finish_reason: 'length', message: { role: 'assistant', content: '', reasoning: 'Thinking' } }],
+              usage: { completion_tokens: 1500, completion_tokens_details: { reasoning_tokens: 1499 } },
+            }),
+        };
+      },
+    });
     const result = await client.chatCompletion({ messages: [{ role: 'user', content: 'repair house' }] });
     assert.deepEqual(body.reasoning, effort === 'default' ? undefined : { effort });
     assert.equal(result.finishReason, 'length');
@@ -41,13 +48,29 @@ test('OpenRouter uses configurable low reasoning effort and reports output trunc
 test('reasoning context is replayable and per-request minimal effort leaves the configured default intact', async () => {
   let body;
   const config = makeTestConfig();
-  const client = new OpenRouterClient(config, { fetchImpl: async (_, opts) => {
-    body = JSON.parse(opts.body);
-    return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{
-      message: { role: 'assistant', content: '', reasoning: 'Continue the same design from these coordinates.' }, finish_reason: 'length',
-    }] }) };
-  } });
-  const result = await client.chatCompletion({ messages: [{ role: 'user', content: 'Build' }], reasoningEffort: 'minimal', maxTokens: 3000 });
+  const client = new OpenRouterClient(config, {
+    fetchImpl: async (_, opts) => {
+      body = JSON.parse(opts.body);
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            choices: [
+              {
+                message: { role: 'assistant', content: '', reasoning: 'Continue the same design from these coordinates.' },
+                finish_reason: 'length',
+              },
+            ],
+          }),
+      };
+    },
+  });
+  const result = await client.chatCompletion({
+    messages: [{ role: 'user', content: 'Build' }],
+    reasoningEffort: 'minimal',
+    maxTokens: 3000,
+  });
   assert.deepEqual(body.reasoning, { effort: 'minimal' });
   assert.equal(body.max_tokens, 3000);
   assert.equal(config.openrouter.reasoningEffort, 'low');
@@ -140,16 +163,31 @@ test('OpenRouterClient flags malformed tool JSON arguments without crashing', as
 test('invalid JSON provider errors stop after one request, including with fallback enabled', async () => {
   const cfg = makeTestConfig({ LLM_FALLBACK_ENABLED: 'true', NOUS_API_KEY: 'test-nous', NOUS_MODEL: 'test-model' });
   let requests = 0;
-  const client = new OpenRouterClient(cfg, { fetchImpl: async () => {
-    requests += 1;
-    return { ok: false, status: 400, headers: new Map(), text: async () => JSON.stringify({
-      error: { message: 'Provider returned error', metadata: { raw: JSON.stringify({
-        error: { message: '`arguments` must be valid JSON', type: 'invalid_request_error' },
-      }) } },
-    }) };
-  } });
-  await assert.rejects(() => client.chatCompletion({ messages: [{ role: 'user', content: 'repair house' }] }),
-    err => err.code === 'BAD_REQUEST' && !err.retryable);
+  const client = new OpenRouterClient(cfg, {
+    fetchImpl: async () => {
+      requests += 1;
+      return {
+        ok: false,
+        status: 400,
+        headers: new Map(),
+        text: async () =>
+          JSON.stringify({
+            error: {
+              message: 'Provider returned error',
+              metadata: {
+                raw: JSON.stringify({
+                  error: { message: '`arguments` must be valid JSON', type: 'invalid_request_error' },
+                }),
+              },
+            },
+          }),
+      };
+    },
+  });
+  await assert.rejects(
+    () => client.chatCompletion({ messages: [{ role: 'user', content: 'repair house' }] }),
+    (err) => err.code === 'BAD_REQUEST' && !err.retryable
+  );
   assert.equal(requests, 1);
   assert.equal(client.getUsageStats().session.requests, 1);
 });
@@ -462,15 +500,26 @@ test('OpenRouterClient stops provider ping-ponging on daily limit and waits cool
     },
   });
 
-  // Verify default retry-after backoff is 20s when provider omits Retry-After header
-  const defaultRateErr = client._classifyHttpError(
+  // Verify API 2 (Nous) defaults to 1-min (60000ms) cooldown, while API 1 (OpenRouter) does not
+  const nousRateErr = client._classifyHttpError(
     429,
     new Map(),
-    JSON.stringify({ error: { message: "Hold up for a bit, you've exceeded the rate limit on your API key." } }),
+    { error: { message: "Hold up for a bit, you've exceeded the rate limit on your API key." } },
     'Nous API'
   );
-  assert.equal(defaultRateErr.code, 'RATE_LIMITED');
-  assert.equal(defaultRateErr.details.retryAfterMs, 20000);
+  assert.equal(nousRateErr.code, 'RATE_LIMITED');
+  assert.equal(nousRateErr.details.retryAfterMs, 60000);
+
+  const openRouterRateErr = client._classifyHttpError(
+    429,
+    new Map(),
+    { error: { message: 'Temporary rate limit' } },
+    'OpenRouter'
+  );
+  assert.equal(openRouterRateErr.code, 'RATE_LIMITED');
+  assert.equal(openRouterRateErr.details.retryAfterMs, 3000);
+  client._recordProviderCooldown('openrouter', openRouterRateErr);
+  assert.equal(client._providerCooldownUntil.openrouter, 0, 'API 1 non-daily 429 must not set cooldown');
 
   // Call 1: OpenRouter hits daily limit -> switches directly to Nous and succeeds
   const firstRes = await client.chatCompletion({
@@ -489,4 +538,166 @@ test('OpenRouterClient stops provider ping-ponging on daily limit and waits cool
   const nousSecond = callLog.filter((entry) => entry.target.includes('nousresearch.com'))[1];
   const waitMs = nousSecond.at - nousFirst.at;
   assert.ok(waitMs >= 900, `Expected cooldown wait >=900ms before retrying Nous, got ${waitMs}ms`);
+});
+
+test('OpenRouterClient normalizes malformed tool JSON in assistant history so Nous never 400s on next round', async () => {
+  const cfg = makeTestConfig({
+    LLM_PROVIDER: 'nous',
+    NOUS_API_KEY: 'sk-nous-test',
+    NOUS_MODEL: 'upstage/solar-mini-4-5:free',
+    NOUS_MIN_REQUEST_INTERVAL_MS: '0',
+  });
+
+  const sentBodies = [];
+  const client = new OpenRouterClient(cfg, {
+    fetchImpl: async (_url, opts) => {
+      sentBodies.push(JSON.parse(opts.body));
+      if (sentBodies.length === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          text: async () =>
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: {
+                    role: 'assistant',
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc_trunc',
+                        type: 'function',
+                        function: {
+                          name: 'run_checklist',
+                          arguments: '{"goal": "Repair house", "steps": [{"tool": "edit_struc',
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        text: async () =>
+          JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Retried cleanly' } }],
+          }),
+      };
+    },
+  });
+
+  const round1 = await client.chatCompletion({ messages: [{ role: 'user', content: 'fix house' }] });
+  assert.equal(round1.toolCalls[0].parseError !== null, true);
+  // Stored assistant message must have valid JSON '{}' instead of broken truncated JSON
+  assert.equal(round1.rawAssistantMessage.tool_calls[0].function.arguments, '{}');
+
+  // Even if caller passes corrupted historical tool_calls arguments directly, outbound body sanitizes them
+  await client.chatCompletion({
+    messages: [
+      { role: 'user', content: 'fix house' },
+      {
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          { id: 'tc_bad', type: 'function', function: { name: 'run_checklist', arguments: '{"broken": ' } },
+        ],
+      },
+      { role: 'tool', tool_call_id: 'tc_bad', content: '{"ok":false}' },
+    ],
+  });
+
+  const sentAssistant = sentBodies[1].messages.find((m) => m.role === 'assistant');
+  assert.equal(sentAssistant.tool_calls[0].function.arguments, '{}');
+});
+
+test('OpenRouterClient waits and retries API 1 before switching to API 2 on transient errors', async () => {
+  const cfg = makeTestConfig({
+    LLM_PROVIDER: 'openrouter',
+    LLM_FALLBACK_ENABLED: 'true',
+    OPENROUTER_MAX_RETRIES: '2',
+    OPENROUTER_TIMEOUT_MS: '5000',
+    NOUS_API_KEY: 'sk-nous-test',
+    NOUS_MODEL: 'upstage/solar-mini-4-5:free',
+    NOUS_MIN_REQUEST_INTERVAL_MS: '0',
+  });
+
+  // Case 1: API 1 returns a transient 429 once (not daily limit), then responds -> stays on API 1 without touching API 2
+  const calls1 = [];
+  const client1 = new OpenRouterClient(cfg, {
+    fetchImpl: async (url) => {
+      calls1.push(url);
+      if (calls1.length === 1) {
+        return {
+          ok: false,
+          status: 429,
+          headers: { get: () => '0.05' },
+          text: async () => JSON.stringify({ error: { message: 'Temporary rate limit, retry shortly' } }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map(),
+        text: async () =>
+          JSON.stringify({
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'API 1 recovered' } }],
+          }),
+      };
+    },
+  });
+
+  const res1 = await client1.chatCompletion({ messages: [{ role: 'user', content: 'ping' }] });
+  assert.equal(res1.content, 'API 1 recovered');
+  assert.equal(calls1.length, 2);
+  assert.ok(calls1.every((u) => u.startsWith('https://openrouter.ai')), 'Should wait and retry API 1 without switching to API 2');
+  assert.equal(client1.getProvider(), 'openrouter');
+
+  // Case 2: API 1 fails all retries with server error -> falls back to API 2 for that turn, keeping API 1 active for next turn
+  const calls2 = [];
+  const client2 = new OpenRouterClient(
+    makeTestConfig({
+      LLM_PROVIDER: 'openrouter',
+      LLM_FALLBACK_ENABLED: 'true',
+      OPENROUTER_MAX_RETRIES: '1',
+      NOUS_API_KEY: 'sk-nous-test',
+      NOUS_MODEL: 'upstage/solar-mini-4-5:free',
+      NOUS_MIN_REQUEST_INTERVAL_MS: '0',
+    }),
+    {
+      fetchImpl: async (url) => {
+        calls2.push(url);
+        if (url.startsWith('https://openrouter.ai')) {
+          return {
+            ok: false,
+            status: 429,
+            headers: { get: () => '0.02' },
+            text: async () => JSON.stringify({ error: { message: 'Temporary congestion' } }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          text: async () =>
+            JSON.stringify({
+              choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'Rescued by API 2' } }],
+            }),
+        };
+      },
+    }
+  );
+
+  const res2 = await client2.chatCompletion({ messages: [{ role: 'user', content: 'ping' }] });
+  assert.equal(res2.content, 'Rescued by API 2');
+  // 2 attempts on OpenRouter (attempt 0 + retry 1) before falling back to Nous
+  assert.equal(calls2.filter((u) => u.startsWith('https://openrouter.ai')).length, 2);
+  assert.equal(calls2.filter((u) => u.includes('nousresearch.com')).length, 1);
+  assert.equal(client2.getProvider(), 'openrouter', 'Transient API 1 fallback should keep API 1 as primary');
 });

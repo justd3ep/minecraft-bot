@@ -129,10 +129,18 @@ class ToolRegistry {
       };
     }
 
-    if (this.brain?.enabled && (this.brain.dead || context.bot?.health <= (this.config?.safety?.criticalHealthThreshold ?? 5)) &&
-        ['mine_block', 'collect_blocks', 'excavate_pattern', 'place_block', 'edit_structure', 'build_blueprint', 'add_upper_floor'].includes(name)) {
-      return { ok: false, tool: name, errorCode: 'SURVIVAL_EMERGENCY',
-        error: 'Critical health: flee, eat, or defend before resuming resource collection/construction.' };
+    if (
+      this.brain?.enabled &&
+      (this.brain.dead || context.bot?.health <= (this.config?.safety?.criticalHealthThreshold ?? 5)) &&
+      ['mine_block', 'collect_blocks', 'excavate_pattern', 'place_block', 'edit_structure', 'build_blueprint', 'build_schematic', 'add_upper_floor'].includes(name)
+    ) {
+      return {
+        ok: false,
+        tool: name,
+        errorCode: 'SURVIVAL_EMERGENCY',
+        error: 'Critical health: flee, eat, or defend before resuming resource collection/construction.',
+        elapsedMs: Date.now() - startTime,
+      };
     }
 
     const parsed = parseToolArguments(rawArgs);

@@ -21,7 +21,15 @@ function apiResponse({ name, args = {}, content = '', reasoning, reasoningDetail
 }
 
 function setup(instruction, next, overrides = {}) {
-  const config = buildConfig({ OPENROUTER_API_KEY: 'test', OPENROUTER_MODEL: 'test', AI_DECISION_INTERVAL_MS: '0', ...overrides });
+  const config = buildConfig({
+    OPENROUTER_API_KEY: 'test',
+    OPENROUTER_MODEL: 'test',
+    OPENROUTER_MAX_TOKENS: '1500',
+    OPENROUTER_REASONING_EFFORT: 'low',
+    AI_MAX_DECISION_TOKENS: '4096',
+    AI_DECISION_INTERVAL_MS: '0',
+    ...overrides,
+  });
   const world = new Map(), items = [];
   const counts = { placed: 0, gathered: 0 };
   const bot = { version: '1.20.4', health: 20, food: 20, game: { dimension: 'overworld' },

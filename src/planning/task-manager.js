@@ -134,6 +134,7 @@ class TaskManager extends EventEmitter {
     const added = [];
 
     for (const task of resumable) {
+      if (task.progress?.waitingForRepairDesign) continue;
       const alreadyQueued =
         (this.activeTask && this.activeTask.id === task.id) ||
         this.queue.some((t) => t.id === task.id);
@@ -299,6 +300,8 @@ class TaskManager extends EventEmitter {
   }
 
   _maybeAutoRerun(failedTask) {
+    // A fresh build task loses its original footprint and can expand destructive work.
+    if (/\b(build|building|house|repair|roof|walls?|flatten|structure|schematic)\b/i.test(failedTask.instruction || '')) return;
     const autoRerun = this.config?.ai?.autoRerunOnError ?? true;
     const maxReruns = this.config?.ai?.maxAutoReruns ?? 2;
     const delayMs = this.config?.ai?.rerunDelayMs ?? 3000;

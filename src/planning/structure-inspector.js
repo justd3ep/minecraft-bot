@@ -177,17 +177,33 @@ function parseCoordKey(key) {
  * Automatically locate and cluster the nearest man-made structure around a point,
  * excluding wild isolated trees and natural ground terrain.
  */
-function detectStructureBounds(bot, { centerX, centerY, centerZ, searchRadius = 14,
-  minX: requestedMinX, maxX: requestedMaxX, minY: requestedMinY, maxY: requestedMaxY,
-  minZ: requestedMinZ, maxZ: requestedMaxZ } = {}) {
+function detectStructureBounds(bot, {
+  centerX,
+  centerY,
+  centerZ,
+  searchRadius = 14,
+  minX: requestedMinX,
+  maxX: requestedMaxX,
+  minY: requestedMinY,
+  maxY: requestedMaxY,
+  minZ: requestedMinZ,
+  maxZ: requestedMaxZ,
+} = {}) {
   if (!bot || !bot.entity) {
     return { ok: false, errorCode: 'BOT_NOT_SPAWNED', error: 'Bot is not spawned.' };
   }
 
   const pos = bot.entity.position.floored();
-  const axisCenter = (center, min, max, fallback) => Number.isFinite(center) ? Math.floor(center)
-    : Number.isFinite(min) && Number.isFinite(max) ? Math.floor((min + max) / 2)
-    : Number.isFinite(min) ? min : Number.isFinite(max) ? max : fallback;
+  const axisCenter = (center, min, max, fallback) =>
+    Number.isFinite(center)
+      ? Math.floor(center)
+      : Number.isFinite(min) && Number.isFinite(max)
+        ? Math.floor((min + max) / 2)
+        : Number.isFinite(min)
+          ? min
+          : Number.isFinite(max)
+            ? max
+            : fallback;
   const cx = axisCenter(centerX, requestedMinX, requestedMaxX, pos.x);
   const cy = axisCenter(centerY, requestedMinY, requestedMaxY, pos.y);
   const cz = axisCenter(centerZ, requestedMinZ, requestedMaxZ, pos.z);
@@ -198,9 +214,19 @@ function detectStructureBounds(bot, { centerX, centerY, centerZ, searchRadius = 
   const maxScanX = requestedMaxX ?? cx + r;
   const minScanZ = requestedMinZ ?? cz - r;
   const maxScanZ = requestedMaxZ ?? cz + r;
-  if (minScanX > maxScanX || minScanZ > maxScanZ || minScanY > maxScanY ||
-      maxScanX - minScanX > 48 || maxScanZ - minScanZ > 48 || maxScanY - minScanY > 32) {
-    return { ok: false, errorCode: 'INVALID_STRUCTURE_BOUNDS', error: 'Detection bounds are reversed or too large. Provide ordered bounds near the target structure.' };
+  if (
+    minScanX > maxScanX ||
+    minScanZ > maxScanZ ||
+    minScanY > maxScanY ||
+    maxScanX - minScanX > 48 ||
+    maxScanZ - minScanZ > 48 ||
+    maxScanY - minScanY > 32
+  ) {
+    return {
+      ok: false,
+      errorCode: 'INVALID_STRUCTURE_BOUNDS',
+      error: 'Detection bounds are reversed or too large. Provide ordered bounds near the target structure.',
+    };
   }
 
   const strongMap = new Map();
@@ -805,11 +831,11 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
       totalMissingRoof,
       debrisCount: interiorOrDoorwayDebris.length,
       issues,
-      missingPerimeterCoordinates: missingPerimeterSamples.slice(0, 8).map(sample => {
+      missingPerimeterCoordinates: missingPerimeterSamples.slice(0, 8).map((sample) => {
         const [x, y, z, side] = sample.split(',');
         return { x: Number(x), y: Number(y), z: Number(z), side };
       }),
-      missingRoofCoordinates: missingRoofSamples.slice(0, 8).map(sample => {
+      missingRoofCoordinates: missingRoofSamples.slice(0, 8).map((sample) => {
         const [x, y, z] = sample.split(',');
         return { x: Number(x), y: Number(y), z: Number(z) };
       }),
@@ -848,6 +874,7 @@ function expandEditOperations(bot, operations) {
       const onlySet = Array.isArray(opSpec.onlyBlocks) && opSpec.onlyBlocks.length > 0
         ? new Set(opSpec.onlyBlocks.map(normalizeMinecraftName))
         : null;
+      const isPointClear = Number.isInteger(opSpec.x) && opSpec.minX === undefined;
 
       for (let y = minY; y <= maxY; y++) {
         for (let z = minZ; z <= maxZ; z++) {
@@ -855,7 +882,8 @@ function expandEditOperations(bot, operations) {
             const blk = bot.blockAt(new Vec3(x, y, z));
             if (!blk) continue;
             const name = normalizeMinecraftName(blk.name);
-            if (isPassableOrAir(name)) continue;
+            if (!name || ['air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava'].includes(name)) continue;
+            if (!onlySet && !isPointClear && isPassableOrAir(name)) continue;
             if (onlySet && !onlySet.has(name)) continue;
             if (!onlySet && isUtilityOrStationBlock(name)) continue;
             clearMap.set(coordKey(x, y, z), { x, y, z, expectedName: name });
@@ -894,8 +922,13 @@ function expandEditOperations(bot, operations) {
       }
       for (let i = 0; i < steps; i++) {
         for (let rise = 0; rise <= i; rise++) {
-          const target = { x: x + direction[0] * i, y: y + rise, z: z + direction[1] * i,
-            block, replaceExisting: Boolean(opSpec.replaceExisting) };
+          const target = {
+            x: x + direction[0] * i,
+            y: y + rise,
+            z: z + direction[1] * i,
+            block,
+            replaceExisting: Boolean(opSpec.replaceExisting),
+          };
           placeMap.set(coordKey(target.x, target.y, target.z), target);
         }
       }
@@ -1037,17 +1070,17 @@ async function executeStructureEdits(
     }
     const pos = new Vec3(target.x, target.y, target.z);
     const blk = bot.blockAt(pos);
-    if (!blk || isPassableOrAir(blk.name)) {
+    const blkName = normalizeMinecraftName(blk?.name);
+    if (!blk || !blkName || ['air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava'].includes(blkName)) {
       clearSkipped += 1;
       continue;
     }
-    const blkName = normalizeMinecraftName(blk.name);
     if (isUtilityOrStationBlock(blkName) && !authorizedStructureBreak) {
       clearFailed.push({ x: target.x, y: target.y, z: target.z, reason: `Protected station "${blkName}"` });
       continue;
     }
 
-    const isNaturalDebris = TERRAIN_DEBRIS_BLOCKS.has(blkName);
+    const isNaturalDebris = TERRAIN_DEBRIS_BLOCKS.has(blkName) || PASSABLE_REPLACEABLE.has(blkName);
     const perm = checkBlockBreakPermission(bot, blk, config, memoryManager, {
       authorizedStructureBreak: authorizedStructureBreak || isNaturalDebris,
     });
@@ -1073,6 +1106,7 @@ async function executeStructureEdits(
     }
 
     try {
+      if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', clearedCount };
       await equipBestToolForBlock(bot, blk);
       await bot.dig(blk);
       clearedCount += 1;
@@ -1227,6 +1261,7 @@ async function executeStructureEdits(
       }
 
       try {
+        if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', clearedCount, placedCount };
         await bot.equip(item, 'hand');
         await bot.placeBlock(ref.referenceBlock, ref.faceVector);
         const actual = bot.blockAt(targetPos);

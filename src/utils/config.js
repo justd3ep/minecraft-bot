@@ -77,7 +77,7 @@ function buildConfig(overrides = {}) {
         ? String(env.OPENROUTER_MODEL || '').trim()
         : 'openai/gpt-4o-mini',
       baseUrl: String(env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, ''),
-      timeoutMs: parseNumber(env.OPENROUTER_TIMEOUT_MS, 45000, { min: 5000, max: 180000 }),
+      timeoutMs: parseNumber(env.OPENROUTER_TIMEOUT_MS, 90000, { min: 5000, max: 180000 }),
       maxTokens: parseNumber(env.OPENROUTER_MAX_TOKENS, 1500, { min: 128, max: 16384 }),
       temperature: parseNumber(env.OPENROUTER_TEMPERATURE, 0.2, { min: 0, max: 2 }),
       reasoningEffort: ['default', 'minimal', 'low', 'medium', 'high'].includes(String(env.OPENROUTER_REASONING_EFFORT || 'low').trim())
@@ -100,7 +100,7 @@ function buildConfig(overrides = {}) {
       baseUrl: String(env.NOUS_BASE_URL || 'https://inference-api.nousresearch.com/v1').replace(/\/+$/, ''),
       timeoutMs: parseNumber(
         env.NOUS_TIMEOUT_MS,
-        parseNumber(env.OPENROUTER_TIMEOUT_MS, 45000, { min: 5000, max: 180000 }),
+        parseNumber(env.OPENROUTER_TIMEOUT_MS, 90000, { min: 5000, max: 180000 }),
         { min: 5000, max: 180000 }
       ),
       maxTokens: parseNumber(
@@ -150,11 +150,18 @@ function buildConfig(overrides = {}) {
       announceTasks: parseBool(env.CHAT_ANNOUNCE_TASKS, false),
       cooldownMs: parseNumber(env.CHAT_COOLDOWN_MS, 1500, { min: 0, max: 30000 }),
       maxMessageLength: parseNumber(env.CHAT_MAX_MESSAGE_LENGTH, 180, { min: 40, max: 256 }),
+      conversationEnabled: parseBool(env.CHAT_CONVERSATION_ENABLED, true),
+      mentionAnywhere: parseBool(env.CHAT_MENTION_ANYWHERE, true),
+      followUpWindowMs: parseNumber(env.CHAT_FOLLOWUP_WINDOW_MS, 45000, { min: 0, max: 300000 }),
+      replyCooldownMs: parseNumber(env.CHAT_REPLY_COOLDOWN_MS, 2500, { min: 0, max: 60000 }),
+      replyMaxTokens: parseNumber(env.CHAT_REPLY_MAX_TOKENS, 240, { min: 64, max: 1024 }),
+      replyTemperature: parseNumber(env.CHAT_REPLY_TEMPERATURE, 0.65, { min: 0, max: 1.5 }),
+      conversationHistoryTurns: parseNumber(env.CHAT_CONVERSATION_TURNS, 10, { min: 2, max: 30 }),
     },
     safety: {
       maxNavigationDistance: parseNumber(env.MAX_NAVIGATION_DISTANCE, 250, { min: 10, max: 2000 }),
       maxMiningDurationMs: parseNumber(env.MAX_MINING_DURATION_MS, 90000, { min: 5000, max: 600000 }),
-      maxBuildBlocks: parseNumber(env.MAX_BUILD_BLOCKS, 2500, { min: 1, max: 10000 }),
+      maxBuildBlocks: parseNumber(env.MAX_BUILD_BLOCKS, 4000, { min: 1, max: 10000 }),
       toolExecutionTimeoutMs: parseNumber(env.TOOL_EXECUTION_TIMEOUT_MS, 45000, { min: 2000, max: 300000 }),
       allowBlockBreaking: parseBool(env.ALLOW_BLOCK_BREAKING, true),
       allowPlayerStructureBreaking: parseBool(env.ALLOW_PLAYER_STRUCTURE_BREAKING, false),

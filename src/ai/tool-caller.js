@@ -3,8 +3,24 @@
 const { getTaskStructureObjective, isGameplayObjective } = require('./objective');
 
 const OBSERVATION_TOOLS = new Set([
-  'get_inventory', 'get_player_status', 'get_task_status', 'recall_memory',
-  'list_build_generators', 'inspect_build_area', 'plan_crafting_dependencies',
+  'get_inventory',
+  'get_player_status',
+  'get_task_status',
+  'recall_memory',
+  'list_build_generators',
+  'inspect_build_area',
+  'plan_crafting_dependencies',
+  'list_schematics',
+  'inspect_schematic',
+  'find_flat_build_site',
+]);
+
+// Initial one-time setup discovery lookups shouldn't burn scan/repair loop budget unless repeated
+const ONE_SHOT_SETUP_TOOLS = new Set([
+  'list_build_generators',
+  'plan_crafting_dependencies',
+  'list_schematics',
+  'find_flat_build_site',
 ]);
 
 /**
@@ -41,7 +57,7 @@ class ToolCaller {
     const progress = toolContext?.task
       ? (toolContext.task.progress ||= {})
       : {};
-    const efficiency = progress.efficiency ||= { requests: 0, observations: 0, failures: {} };
+    const efficiency = progress.efficiency ||= { requests: 0, observations: 0, failures: {}, setupSeen: {} };
     const requestLimit = this.config?.ai?.maxRequestsPerTask ?? 40;
     const observationLimit = this.config?.ai?.maxObservationCalls ?? 6;
     const structureObjective = getTaskStructureObjective(toolContext?.task);
@@ -59,11 +75,16 @@ class ToolCaller {
     const trackResult = (name, args, result) => {
       if (name === 'run_checklist') return; // Substeps are counted individually.
       if (isObservation(name)) {
-        efficiency.observations += 1;
+        if (ONE_SHOT_SETUP_TOOLS.has(name) && result?.ok && !efficiency.setupSeen?.[name]) {
+          efficiency.setupSeen = { ...(efficiency.setupSeen || {}), [name]: true };
+        } else {
+          efficiency.observations += 1;
+        }
       } else if (result?.ok && this.registry.get?.(name)?.category !== 'system' &&
                  !(structureObjective && this.registry.get?.(name)?.category === 'movement')) {
         efficiency.actionCalls = (efficiency.actionCalls || 0) + 1;
         efficiency.observations = 0;
+        efficiency.setupSeen = {};
         efficiency.failures = {};
       }
       if (result?.ok === false) {
@@ -98,8 +119,10 @@ class ToolCaller {
         return blocked('TASK_REQUEST_LIMIT', `Stopped at the task limit of ${requestLimit} AI requests. Objective remains incomplete.`);
       }
       if (actionObjective && efficiency.observations >= 3) {
-        workingMessages.push({ role: 'user', content:
-          'You have enough inspection results. Use the latest scan bounds, damageReport coordinates, palette, and supplied inventory to execute a concrete repair/gather/craft checklist now. Preserve intentional openings and roof shape. Do not repeat scans or status checks before taking action. If the target or safe repair is unclear, explain the exact blocker and stop.' });
+        workingMessages.push({
+          role: 'user',
+          content: 'You have enough inspection results. Act now using the supplied state/schematic/scan results: gather/craft missing materials or execute build_schematic(planId) / build_blueprint / edit_structure / add_upper_floor. Do not repeat scans, inspect_blocks, or status checks before taking action.',
+        });
       }
 
       rounds += 1;
@@ -149,9 +172,15 @@ class ToolCaller {
         // Never execute even apparently valid calls from a truncated plan: its
         // arguments or remaining batch may be incomplete. Keep tool history valid.
         for (const tc of completion.toolCalls || []) {
-          workingMessages.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify({
-            ok: false, errorCode: 'OUTPUT_TRUNCATED', error: 'Not executed: the model response was cut off. Reissue a complete, smaller batch.',
-          }) });
+          workingMessages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            content: JSON.stringify({
+              ok: false,
+              errorCode: 'OUTPUT_TRUNCATED',
+              error: 'Not executed: the model response was cut off. Reissue a complete, smaller batch.',
+            }),
+          });
         }
         const currentOutputTokens = Math.min(efficiency.outputTokens || baseOutputTokens, maxOutputTokens);
         if ((efficiency.outputRecoveries || 0) >= maxOutputRecoveries || currentOutputTokens >= maxOutputTokens) {
@@ -161,15 +190,18 @@ class ToolCaller {
         efficiency.outputTokens = Math.min(maxOutputTokens, Math.max(currentOutputTokens * 2, currentOutputTokens + 512));
         efficiency.outputRecoveryEffort = 'minimal';
         this.logger?.warn(`AI output was truncated; retrying with minimal reasoning and a ${efficiency.outputTokens}-token limit (${efficiency.outputRecoveries}/${maxOutputRecoveries}).`);
-        workingMessages.push({ role: 'user', content:
-          'Your response was cut off before a complete decision. Continue from the preserved reasoning and existing tool results; do not restart inspection or redesign from scratch. Return the next small, complete tool batch. Use a suitable generator or a custom blueprint/edit batch for the requested design, gather/craft missing materials, then verify. Do not try to describe or construct the entire design in one response.' });
+        workingMessages.push({
+          role: 'user',
+          content: 'Your response was cut off before a complete decision. Continue from the preserved reasoning and existing tool results; do not restart inspection or redesign from scratch. Return the next small, complete tool batch. Use build_schematic, build_blueprint, edit_structure, or gather/craft tools for the requested design, then verify.',
+        });
         continue;
       }
 
       if (!completion.toolCalls || completion.toolCalls.length === 0) {
         finalText = completion.content || '';
         const hasRelevantAction = structureObjective ? progress.structureEditCount > 0 : efficiency.actionCalls > 0;
-        const verifiedStructure = structureObjective === 'modify' ? progress.additionVerification?.complete
+        const verifiedStructure = structureObjective === 'modify'
+          ? progress.additionVerification?.complete
           : progress.buildVerification || progress.structureVerification?.isIntact;
         if (actionObjective && !hasRelevantAction && !verifiedStructure) {
           if (efficiency.actionNudged) {
@@ -179,8 +211,10 @@ class ToolCaller {
             return blocked('NO_PROGRESS', `No gameplay action was executed after a corrective retry. ${detail}`);
           }
           efficiency.actionNudged = true;
-          workingMessages.push({ role: 'user', content:
-            'No objective-relevant action has been executed. Choose the next concrete tool yourself: prepare materials, execute a procedural/custom blueprint, or batch the required edits. Use the supplied world state and prior results. Movement, scans, and checklist wrappers do not complete construction. Do not repeat discovery or invent coordinates. If blocked, state the exact missing prerequisite.' });
+          workingMessages.push({
+            role: 'user',
+            content: 'No objective-relevant action has been executed. Choose the next concrete tool now: prepare materials or execute build_schematic / build_blueprint / edit_structure / add_upper_floor using the supplied state and prior results. Movement, scans, and checklist wrappers alone do not complete construction. If blocked, state the exact missing prerequisite.',
+          });
           continue;
         }
         return {
@@ -234,8 +268,11 @@ class ToolCaller {
           const enrichedContext = {
             ...toolContext,
             executeTool: async (subName, subArgs, subCtx = toolContext) => {
-              if (blockedReason || (actionObjective && efficiency.observations >= observationLimit && isObservation(subName))) {
-                return { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason || 'Inspection limit reached. Take a concrete action or report the blocker.' };
+              if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(subName)) {
+                blockedReason = `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`;
+              }
+              if (blockedReason) {
+                return { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason };
               }
               return this.registry.executeTool(subName, subArgs, subCtx);
             },
@@ -252,8 +289,11 @@ class ToolCaller {
               }
             },
           };
-          if (blockedReason || (actionObjective && efficiency.observations >= observationLimit && isObservation(tc.name))) {
-            result = { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason || 'Inspection limit reached. Take a concrete action or report the blocker.' };
+          if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(tc.name)) {
+            blockedReason = `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`;
+          }
+          if (blockedReason) {
+            result = { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason };
           } else {
             result = await this.registry.executeTool(tc.name, tc.arguments, enrichedContext);
           }

@@ -14,6 +14,8 @@ data/*.db-shm
 data/*.db-wal
 data/*.sqlite
 data/learnings.md
+data/autobuild-analysis/
+data/brain-skills/
 logs/*.log
 logs/*.log.*
 

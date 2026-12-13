@@ -5,6 +5,64 @@ const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
 const { SKILL_GENERATOR_NAMES, generateSkillBlueprint } = require('../builder/skill-adapter');
+const { matchesBlock, parseProperties } = require('../builder/schematic-library');
+const { orderBuildBlocks, sleep: buildSleep, placeWithState, snapshotBlock, clickWithinReach } = require('../builder/autobuild-policy');
+
+const REPLACEABLE_FOLIAGE = new Set([
+  'short_grass',
+  'tall_grass',
+  'short_dry_grass',
+  'tall_dry_grass',
+  'grass',
+  'fern',
+  'large_fern',
+  'dandelion',
+  'poppy',
+  'blue_orchid',
+  'allium',
+  'azure_bluet',
+  'oxeye_daisy',
+  'cornflower',
+  'lily_of_the_valley',
+  'pink_petals',
+  'wildflowers',
+  'sunflower',
+  'lilac',
+  'rose_bush',
+  'peony',
+  'bush',
+  'firefly_bush',
+  'dead_bush',
+  'brown_mushroom',
+  'red_mushroom',
+  'moss_carpet',
+  'glow_lichen',
+  'snow',
+  'vine',
+  'leaf_litter',
+  'cactus_flower',
+]);
+
+const FOLIAGE_HAZARDS = new Set([
+  'lava',
+  'flowing_lava',
+  'water',
+  'flowing_water',
+  'fire',
+  'soul_fire',
+  'magma_block',
+  'campfire',
+  'soul_campfire',
+  'sweet_berry_bush',
+  'cobweb',
+]);
+
+function isReplaceableGroundCover(block) {
+  if (!block) return false;
+  const clean = normalizeMinecraftName(block.name);
+  if (REPLACEABLE_FOLIAGE.has(clean)) return true;
+  return block.boundingBox === 'empty' && !['air', 'cave_air', 'void_air'].includes(clean) && !FOLIAGE_HAZARDS.has(clean);
+}
 
 /**
  * Generates coordinate-based structural blueprints and executes construction
@@ -231,7 +289,7 @@ class BlueprintEngine {
       if (entry.skipPlacement) continue;
       const itemName = entry.item === undefined ? base : normalizeMinecraftName(entry.item || '');
       if (!itemName) continue;
-      counts[itemName] = (counts[itemName] || 0) + 1;
+      counts[itemName] = (counts[itemName] || 0) + (entry.itemCount || 1);
     }
     return {
       totalBlocks,
@@ -296,7 +354,7 @@ class BlueprintEngine {
           if (!blk) continue;
           if (['lava', 'flowing_lava', 'water', 'flowing_water', 'fire', 'soul_fire'].includes(blk.name)) {
             hazardCount += 1;
-          } else if (blk.boundingBox !== 'empty') {
+          } else if (blk.boundingBox !== 'empty' && !isReplaceableGroundCover(blk)) {
             obstructionCount += 1;
           }
         }
@@ -318,7 +376,30 @@ class BlueprintEngine {
   /**
    * Execute a blueprint block-by-block in bottom-up order.
    */
-  static async executeBlueprint(bot, origin, blueprint, { config, memoryManager, logger, abortSignal } = {}) {
+  static async executeBlueprint(
+    bot, origin, blueprint, options = {}
+  ) {
+    const previous = bot.pathfinder?.movements;
+    if (previous && bot.pathfinder.setMovements) {
+      const buildMovements = Object.assign(Object.create(Object.getPrototypeOf(previous)), previous, {
+        canDig: false, allow1by1towers: false, allowParkour: false, scaffoldingBlocks: [],
+      });
+      bot.pathfinder.setMovements(buildMovements);
+    }
+    try {
+      return await BlueprintEngine._executeBlueprint(bot, origin, blueprint, options);
+    } finally {
+      stopPathfinder(bot);
+      if (previous && bot.pathfinder.setMovements) bot.pathfinder.setMovements(previous);
+    }
+  }
+
+  static async _executeBlueprint(
+    bot,
+    origin,
+    blueprint,
+    { config, memoryManager, logger, abortSignal, survivalBestEffort = false, maxPlacements = Infinity } = {}
+  ) {
     const start = new Vec3(Math.floor(origin.x), Math.floor(origin.y), Math.floor(origin.z));
     const maxBlocks = config?.safety?.maxBuildBlocks || 400;
 
@@ -331,23 +412,40 @@ class BlueprintEngine {
     }
 
     // Sort by placement phase (solid structural blocks before doors/torches/signs), then bottom-to-top
-    const ordered = [...blueprint.blocks]
-      .filter((step) => !step.skipPlacement)
-      .sort((a, b) => {
-        const phaseDiff = (a.phase ?? 0) - (b.phase ?? 0);
-        if (phaseDiff !== 0) return phaseDiff;
-        if (a.dy !== b.dy) return a.dy - b.dy;
-        const aUtil = ['crafting_table', 'furnace', 'chest', 'torch', 'oak_door'].includes(a.block) ? 1 : 0;
-        const bUtil = ['crafting_table', 'furnace', 'chest', 'torch', 'oak_door'].includes(b.block) ? 1 : 0;
-        if (aUtil !== bUtil) return aUtil - bUtil;
-        return a.dx - b.dx || a.dz - b.dz;
-      });
+    const ordered = orderBuildBlocks(blueprint.blocks.filter(step => !step.skipPlacement));
 
     let placed = 0;
     let alreadyCorrect = 0;
     const failed = [];
+    const changes = [];
+    let pauseReason = null;
+    let attempts = 0;
+    let lastPlacementAt = 0;
+    const delayMs = config?.safety?.buildPlacementDelayMs ?? 0;
+    const deadline = Date.now() + (config?.safety?.buildBatchDurationMs ?? 150000);
 
-    for (const step of ordered) {
+    // In strict mode, refuse designs with stateful blocks rather than altering orientations.
+    if (!survivalBestEffort) {
+      const unsupported = ordered.filter(step =>
+        Object.keys(step.properties || parseProperties(step.rawBlockState)).length > 0 &&
+        !matchesBlock(bot.blockAt(start.offset(step.dx, step.dy, step.dz)), step));
+      if (unsupported.length) return { ok: false, errorCode: 'UNSUPPORTED_BLOCK_STATES',
+        error: 'This survival builder cannot reliably place the required block states. No blocks changed; use a full-block schematic or paste this design using WorldEdit.',
+        unsupported: [...new Set(unsupported.map(s => s.block))] };
+    }
+
+    // Place supported cells first, revisiting overhangs once their neighbours exist.
+    const pending = [...ordered];
+    while (pending.length) {
+      if (placed >= maxPlacements || Date.now() >= deadline) { pauseReason = 'BATCH_LIMIT'; break; }
+      const readyIndex = pending.findIndex(candidate => {
+        const pos = start.offset(candidate.dx, candidate.dy, candidate.dz);
+        return (
+          matchesBlock(bot.blockAt(pos), candidate, { ignoreProperties: survivalBestEffort }) ||
+          Boolean(findReferenceBlock(bot, pos, candidate.properties))
+        );
+      });
+      const [step] = pending.splice(readyIndex < 0 ? 0 : readyIndex, 1);
       if (abortSignal?.aborted) {
         stopPathfinder(bot);
         return {
@@ -363,35 +461,41 @@ class BlueprintEngine {
       const targetPos = start.offset(step.dx, step.dy, step.dz);
       const existing = bot.blockAt(targetPos);
 
-      if (existing && normalizeMinecraftName(existing.name) === step.block) {
+      if (matchesBlock(existing, step, { ignoreProperties: survivalBestEffort })) {
         alreadyCorrect += 1;
         continue;
       }
+      if (!existing) { failed.push({ pos: targetPos, block: step.block, reason: 'Chunk not loaded' }); pauseReason = 'CHUNK_NOT_LOADED'; break; }
 
-      // Skip replacing non-air solid blocks if they are already blocking (unless replaceable grass/snow/water)
+      // Skip replacing non-air solid blocks if they are already blocking (unless replaceable foliage/snow/water/air)
       if (
         existing &&
         existing.boundingBox !== 'empty' &&
-        !['short_grass', 'tall_grass', 'grass', 'fern', 'snow', 'water', 'air'].includes(existing.name)
+        !isReplaceableGroundCover(existing) &&
+        !['water', 'air', 'cave_air', 'void_air'].includes(existing.name)
       ) {
         failed.push({ pos: targetPos, block: step.block, reason: `Occupied by ${existing.name}` });
-        continue;
+        pauseReason = 'POSITION_OCCUPIED'; break;
       }
 
       const itemKey = step.item || step.block;
       const item = findBlockItemInInventory(bot, itemKey);
       if (!item) {
         failed.push({ pos: targetPos, block: itemKey, reason: `Missing ${itemKey} in inventory` });
-        continue;
+        pauseReason = 'MISSING_BUILD_MATERIALS'; break;
       }
 
-      // Move within placement range (3.5 blocks) with bounded timeout
+      const properties = step.properties || parseProperties(step.rawBlockState);
+      const preRef = findReferenceBlock(bot, targetPos, properties);
+      const withinPreReach = preRef ? clickWithinReach(bot, preRef.referenceBlock, preRef.faceVector) : false;
+
+      // Move within placement range (and eye-to-click reach) with bounded timeout
       const dist = bot.entity.position.distanceTo(targetPos);
-      if (dist > 4.2 || dist < 1.3) {
+      if (bot.pathfinder?.goto && (dist > 4.2 || dist < 1.3 || !withinPreReach)) {
         let navTimer = null;
         try {
           await Promise.race([
-            bot.pathfinder.goto(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 3)),
+            bot.pathfinder.goto(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2)),
             new Promise((_, reject) => {
               navTimer = setTimeout(() => reject(new Error('Build step nav timed out')), 5000);
             }),
@@ -406,6 +510,7 @@ class BlueprintEngine {
       // If bot is standing inside the target block, step away first
       const botFeet = bot.entity.position.floored();
       if (
+        bot.pathfinder?.goto &&
         botFeet.x === targetPos.x &&
         (botFeet.y === targetPos.y || botFeet.y + 1 === targetPos.y) &&
         botFeet.z === targetPos.z
@@ -425,18 +530,56 @@ class BlueprintEngine {
         }
       }
 
-      const ref = findReferenceBlock(bot, targetPos);
+      const ref = findReferenceBlock(bot, targetPos, properties);
       if (!ref) {
         failed.push({ pos: targetPos, block: step.block, reason: 'No adjacent solid reference block' });
         continue;
       }
+      if (!clickWithinReach(bot, ref.referenceBlock, ref.faceVector)) {
+        failed.push({ pos: targetPos, block: step.block, reason: 'Out of reach after navigation; no placement sent' });
+        pauseReason = 'BUILD_UNREACHABLE'; break;
+      }
 
       try {
+        if (abortSignal?.aborted) {
+          stopPathfinder(bot);
+          return { ok: false, errorCode: 'CANCELLED', placed, alreadyCorrect };
+        }
+        await buildSleep(Math.max(0, lastPlacementAt + delayMs - Date.now()), abortSignal);
+        if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', placed, alreadyCorrect, changes };
+        // Live servers reject block placement onto non-replaceable plants/flowers or tall grass; clear foliage first.
+        const currentExisting = bot.blockAt(targetPos);
+        if (
+          currentExisting &&
+          isReplaceableGroundCover(currentExisting) &&
+          typeof bot.dig === 'function' &&
+          config?.safety?.allowBlockBreaking !== false
+        ) {
+          try {
+            await bot.dig(currentExisting);
+          } catch (_digErr) {
+            // Continue; placeBlock may still overwrite thin snow/short grass
+          }
+        }
         await bot.equip(item, 'hand');
-        await bot.placeBlock(ref.referenceBlock, ref.faceVector);
-        placed += 1;
+        const before = snapshotBlock(bot.blockAt(targetPos));
+        for (let retry = 0; retry < 2; retry++) {
+          if (abortSignal?.aborted) break;
+          attempts++;
+          let placementError;
+          try { await placeWithState(bot, ref.referenceBlock, ref.faceVector, step, properties); }
+          catch (err) { placementError = err; }
+          lastPlacementAt = Date.now();
+          const actual = bot.blockAt(targetPos);
+          if (actual && actual.name !== before?.name) changes.push({ position: { x: targetPos.x, y: targetPos.y, z: targetPos.z }, before, after: snapshotBlock(actual) });
+          if (matchesBlock(actual, step, { ignoreProperties: survivalBestEffort })) { placed++; break; }
+          if (actual && !['air', 'cave_air', 'void_air'].includes(actual.name)) throw new Error('Placed state differs from schematic; paused without replacing it');
+          if (retry === 1) throw placementError || new Error('Server did not confirm the requested block');
+          await buildSleep(Math.max(delayMs, 100), abortSignal);
+        }
       } catch (err) {
         failed.push({ pos: targetPos, block: step.block, reason: err.message });
+        pauseReason = 'PLACEMENT_NOT_VERIFIED'; break;
       }
     }
 
@@ -445,12 +588,7 @@ class BlueprintEngine {
     for (const step of ordered) {
       const targetPos = start.offset(step.dx, step.dy, step.dz);
       const blk = bot.blockAt(targetPos);
-      if (
-        blk &&
-        (blk.name === step.block ||
-          (step.item && blk.name === step.item) ||
-          (step.meta === 'door' && blk.name.includes('door')))
-      ) {
+      if (matchesBlock(blk, step, { ignoreProperties: survivalBestEffort })) {
         verifiedCount += 1;
       }
     }
@@ -469,14 +607,22 @@ class BlueprintEngine {
       }
     }
 
-    const complete = ordered.length > 0 && failed.length === 0 && verifiedCount === ordered.length;
+    const complete = failed.length === 0 && verifiedCount === ordered.length;
+    const inProgress = !failed.length && pauseReason === 'BATCH_LIMIT';
     return {
-      ok: complete,
+      ok: complete || inProgress,
       complete,
-      ...(!complete ? {
-        errorCode: 'BUILD_INCOMPLETE',
-        error: `Build incomplete: ${verifiedCount}/${ordered.length} blocks verified; ${failed.length} placement failures.`,
-      } : {}),
+      status: complete ? 'complete' : inProgress ? 'in_progress' : 'paused',
+      pauseReason,
+      attempts,
+      changes,
+      remainingBlocks: ordered.length - verifiedCount,
+      ...(!complete && !inProgress
+        ? {
+            errorCode: 'BUILD_INCOMPLETE',
+            error: `Build incomplete: ${verifiedCount}/${ordered.length} blocks verified; ${failed.length} placement failures${pauseReason ? ` (${pauseReason})` : ''}.`,
+          }
+        : {}),
       blueprint: blueprint.name,
       origin: { x: start.x, y: start.y, z: start.z },
       totalPlanned: ordered.length,
@@ -497,15 +643,25 @@ function findBlockItemInInventory(bot, blockName) {
   return null;
 }
 
-function findReferenceBlock(bot, targetPos) {
-  const offsets = [
-    new Vec3(0, -1, 0), // Place on top of block below (most natural)
-    new Vec3(1, 0, 0),
-    new Vec3(-1, 0, 0),
-    new Vec3(0, 0, 1),
-    new Vec3(0, 0, -1),
-    new Vec3(0, 1, 0),
-  ];
+function findReferenceBlock(bot, targetPos, properties = null) {
+  const preferTop = properties?.half === 'top' || properties?.type === 'top';
+  const offsets = preferTop
+    ? [
+        new Vec3(0, 1, 0),
+        new Vec3(1, 0, 0),
+        new Vec3(-1, 0, 0),
+        new Vec3(0, 0, 1),
+        new Vec3(0, 0, -1),
+        new Vec3(0, -1, 0),
+      ]
+    : [
+        new Vec3(0, -1, 0), // Place on top of block below (most natural)
+        new Vec3(1, 0, 0),
+        new Vec3(-1, 0, 0),
+        new Vec3(0, 0, 1),
+        new Vec3(0, 0, -1),
+        new Vec3(0, 1, 0),
+      ];
 
   for (const dir of offsets) {
     const neighborPos = targetPos.plus(dir);
@@ -535,4 +691,6 @@ function _computeBounds(blocks) {
 
 module.exports = {
   BlueprintEngine,
+  REPLACEABLE_FOLIAGE,
+  isReplaceableGroundCover,
 };

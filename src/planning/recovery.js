@@ -42,8 +42,10 @@ class RecoveryEngine {
         error.code === 'PROVIDER_ERROR')
     ) {
       const count = (retryCounts[error.code] || 0) + 1;
-      const defaultBackoff = error.code === 'RATE_LIMITED' ? 20000 : 2000 * count;
-      const backoffMs = Math.min(30000, Math.max(defaultBackoff, Number(error.details?.retryAfterMs) || 0));
+      const isNousRateLimit = error.code === 'RATE_LIMITED' && /nous/i.test(String(error.message || ''));
+      const defaultBackoff = isNousRateLimit ? 60000 : (error.code === 'RATE_LIMITED' ? 3000 * count : 2000 * count);
+      const maxCap = isNousRateLimit ? 65000 : 15000;
+      const backoffMs = Math.min(maxCap, Math.max(defaultBackoff, Number(error.details?.retryAfterMs) || 0));
       return {
         recoverable: count <= 3,
         action: count <= 3 ? 'backoff_retry' : 'abort',
@@ -93,7 +95,7 @@ class RecoveryEngine {
           recoverable: true,
           action: 'replan',
           errorCode: code,
-          hint: `${lastFail.result.error}. Use explore_area in a different direction or dig safely downward (staircase) if searching underground ores.`,
+          hint: `${lastFail.result.error}. Use explore_area(direction="north"|"east"|"south"|"west", distance=110, targetBlock="<block>") to hike 100-120 blocks and automatically re-search, or dig safely downward if searching underground ores.`,
         };
 
       case 'INVENTORY_FULL':

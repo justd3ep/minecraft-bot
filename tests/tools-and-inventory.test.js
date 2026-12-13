@@ -20,6 +20,7 @@ const { createCraftingTools } = require('../src/tools/crafting');
 const { createCombatTools } = require('../src/tools/combat');
 const { createPerceptionTools } = require('../src/tools/perception');
 const { createBuildingTools } = require('../src/tools/building');
+const { createMovementTools } = require('../src/tools/movement');
 const { Planner } = require('../src/ai/planner');
 const { ToolCaller } = require('../src/ai/tool-caller');
 const { SkillLoader } = require('../src/skills/skill-loader');
@@ -934,6 +935,148 @@ test('scan_structure detects damaged walls, partial roof, and doorway debris; ed
   assert.ok(repairPlan.some((s) => s.title.includes('edit_structure')));
 });
 
+test('explore_area travels 100-120 blocks in directional legs and re-searches for target resources', async () => {
+  const cfg = buildConfig({ MAX_NAVIGATION_DISTANCE: '250', TOOL_EXECUTION_TIMEOUT_MS: '10000' });
+  const registry = new ToolRegistry({ config: cfg });
+  registry.registerMany(createMovementTools({ config: cfg, memoryManager: null }));
+
+  const EventEmitter = require('events');
+  const sprucePos = new Vec3(115, 64, 0);
+  const listeners = new EventEmitter();
+
+  const walkBot = {
+    registry: {
+      blocksByName: {
+        spruce_log: { id: 42 },
+      },
+    },
+    entity: { position: new Vec3(0, 64, 0) },
+    on: (ev, fn) => listeners.on(ev, fn),
+    removeListener: (ev, fn) => listeners.removeListener(ev, fn),
+    setControlState: () => {},
+    blockAt: (p) => ({
+      name: p.equals(sprucePos) ? 'spruce_log' : 'air',
+      position: p.floored(),
+    }),
+    findBlocks: ({ maxDistance }) => {
+      const d = walkBot.entity.position.distanceTo(sprucePos);
+      return d <= maxDistance ? [sprucePos] : [];
+    },
+    pathfinder: {
+      isMoving: () => false,
+      setGoal: (goal) => {
+        if (!goal) return;
+        walkBot.entity.position = new Vec3(goal.x, walkBot.entity.position.y, goal.z);
+        setImmediate(() => listeners.emit('goal_reached'));
+      },
+    },
+  };
+
+  // 1. Directional 110-block hike searching for spruce_log
+  const res = await registry.executeTool(
+    'explore_area',
+    { direction: 'east', distance: 110, targetBlock: 'spruce_log', searchRadius: 48 },
+    { bot: walkBot }
+  );
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.direction, 'east');
+  assert.equal(res.foundTarget, true);
+  assert.equal(res.targetBlock, 'spruce_log');
+  assert.equal(res.nearestMatch.x, 115);
+  assert.ok(res.legsCompleted >= 2, `Expected >=2 legs to reach spruce_log 115 blocks away, got ${res.legsCompleted}`);
+  assert.ok(res.distanceTraveled >= 70);
+
+  // 2. Full 110-block directional walk without targetBlock
+  walkBot.entity.position = new Vec3(0, 64, 0);
+  const hikeRes = await registry.executeTool(
+    'explore_area',
+    { direction: 'north', distance: 110 },
+    { bot: walkBot }
+  );
+  assert.equal(hikeRes.ok, true);
+  assert.equal(hikeRes.legsCompleted, 4); // 35 + 35 + 35 + 5 = 110
+  assert.ok(hikeRes.distanceTraveled >= 109 && hikeRes.distanceTraveled <= 111);
+});
+
+test('explore_area avoids walking back in circles and return_to_base returns across >250 blocks to chosen fit_base', async () => {
+  const cfg = buildConfig({ MAX_NAVIGATION_DISTANCE: '250', TOOL_EXECUTION_TIMEOUT_MS: '10000' });
+  const mem = new MemoryManager(':memory:');
+  const registry = new ToolRegistry({ config: cfg });
+  registry.registerMany([
+    ...createMovementTools({ config: cfg, memoryManager: mem }),
+    ...createBuildingTools({ config: cfg, memoryManager: mem }),
+  ]);
+
+  const EventEmitter = require('events');
+  const listeners = new EventEmitter();
+  const bot = {
+    registry: { blocksByName: {} },
+    game: { dimension: 'overworld' },
+    entity: { position: new Vec3(0, 65, 0) },
+    on: (ev, fn) => listeners.on(ev, fn),
+    removeListener: (ev, fn) => listeners.removeListener(ev, fn),
+    setControlState: () => {},
+    blockAt: (p) => {
+      const y = Math.floor(p.y);
+      const isGround = y <= 64;
+      return {
+        name: isGround ? 'grass_block' : 'air',
+        position: p.floored(),
+        boundingBox: isGround ? 'block' : 'empty',
+      };
+    },
+    pathfinder: {
+      isMoving: () => false,
+      setGoal: (goal) => {
+        if (!goal) return;
+        bot.entity.position = new Vec3(goal.x, goal.y ?? bot.entity.position.y, goal.z);
+        setImmediate(() => listeners.emit('goal_reached'));
+      },
+    },
+  };
+
+  // 1. Choose a flat base site -> saved as fit_base & base
+  const siteRes = await registry.executeTool(
+    'find_flat_build_site',
+    { width: 8, length: 8, radius: 12 },
+    { bot }
+  );
+  assert.equal(siteRes.ok, true);
+  assert.ok(mem.getLocation('fit_base'));
+  assert.ok(mem.getBaseLocation());
+  const chosenBase = mem.getBaseLocation();
+
+  // 2. Explore WEST 110 blocks, then WEST again 110 blocks, then try EAST (straight back the way we came!)
+  const leg1 = await registry.executeTool('explore_area', { direction: 'west', distance: 110 }, { bot });
+  assert.equal(leg1.ok, true);
+  assert.equal(leg1.direction, 'west');
+
+  const leg2 = await registry.executeTool('explore_area', { direction: 'west', distance: 180 }, { bot });
+  assert.equal(leg2.ok, true);
+  assert.equal(leg2.direction, 'west');
+
+  // Now ~290 blocks west of base: requesting EAST (backtracking 180 deg) must redirect to a fresh unexplored direction
+  const leg3 = await registry.executeTool('explore_area', { direction: 'east', distance: 110 }, { bot });
+  assert.equal(leg3.ok, true);
+  assert.equal(leg3.redirectedFromDirection, 'east');
+  assert.notEqual(leg3.direction, 'east');
+
+  // Also calling random must NOT reverse leg3 or head east back over the searched trail
+  const leg4 = await registry.executeTool('explore_area', { direction: 'random', distance: 110 }, { bot });
+  assert.equal(leg4.ok, true);
+  const opposites = { north: 'south', south: 'north', east: 'west', west: 'east', northeast: 'southwest', southwest: 'northeast', northwest: 'southeast', southeast: 'northwest' };
+  assert.notEqual(leg4.direction, opposites[leg3.direction], 'random must not reverse previous exploration leg');
+  assert.notEqual(leg4.direction, 'east', 'random must not head back east toward searched trail');
+  const prevDistFromBase = Math.hypot(bot.entity.position.x - chosenBase.x, bot.entity.position.z - chosenBase.z);
+  assert.ok(prevDistFromBase > 250, `Expected bot >250 blocks from base before return, got ${prevDistFromBase.toFixed(1)}`);
+
+  // 3. return_to_base navigates across >250 blocks back to the chosen fit base in safe legs
+  const homeRes = await registry.executeTool('return_to_base', {}, { bot });
+  assert.equal(homeRes.ok, true, JSON.stringify(homeRes));
+  assert.ok(homeRes.legsCompleted >= 5, `Expected multi-leg return for >250 blocks, got ${homeRes.legsCompleted}`);
+  assert.ok(homeRes.distanceRemaining <= 3, `Expected arrival at base, remaining=${homeRes.distanceRemaining}`);
+});
+
 test('collect_blocks clears >3 obstructing deepslate blocks and harvests blocking target diamond ores without skipping', async () => {
   const cfg = buildConfig({ ALLOW_BLOCK_BREAKING: 'true', MAX_MINING_DURATION_MS: '15000' });
   const registry = new ToolRegistry({ config: cfg });
@@ -983,7 +1126,6 @@ test('collect_blocks clears >3 obstructing deepslate blocks and harvests blockin
     },
     world: {
       raycast: (_eye, _dir, _maxDist) => {
-        // Return earliest remaining blocker in front of (4, 1, 0), otherwise (4, 1, 0) itself
         const ordered = [...deepslateChain, new Vec3(3, 1, 0), new Vec3(4, 1, 0)];
         for (const p of ordered) {
           const blk = blocks.get(keyOf(p.x, p.y, p.z));

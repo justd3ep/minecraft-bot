@@ -187,10 +187,19 @@ class AutoLearner extends EventEmitter {
           text = text.slice(0, countMatch.index).trim();
         }
 
-        // Old versions learned navigation/inspection as successful repairs.
+        // Old versions learned navigation/inspection as successful repairs, or obsolete pre-merge errors.
+        if (currentCategory === 'failures' && /(?:EXACT_BUILD_PLAN_REQUIRED|REPAIR_NEEDS_DESIGN|Box fills and bulk clearing are disabled)/i.test(text)) {
+          continue;
+        }
         const shortcut = text.match(/^For "([^"]+)": fastest path was (.*)$/i);
-        if (currentCategory === 'shortcuts' && shortcut && getStructureObjective(shortcut[1]) &&
-            !/\b(edit_structure|add_upper_floor|build_blueprint|place_block)\(/.test(shortcut[2])) continue;
+        if (
+          currentCategory === 'shortcuts' &&
+          shortcut &&
+          getStructureObjective(shortcut[1]) &&
+          !/\b(edit_structure|add_upper_floor|build_blueprint|build_schematic|place_block)\(/.test(shortcut[2])
+        ) {
+          continue;
+        }
 
         nextSections[currentCategory].push({
           key: normalizeEntryKey(text),
@@ -432,7 +441,8 @@ class AutoLearner extends EventEmitter {
 
     // 1. Learn fast winning workflow (filtered against noise / incomplete chest-open runs)
     if (
-      review.verified.startsWith('verified') && review.actionTools.length > 0 &&
+      review.verified.startsWith('verified') &&
+      review.actionTools.length > 0 &&
       !(
         review.actionTools.length === 1 &&
         review.actionTools[0].name === 'open_chest' &&
@@ -605,6 +615,10 @@ class AutoLearner extends EventEmitter {
       'inspect_build_area',
       'list_build_generators',
       'plan_crafting_dependencies',
+      'list_schematics',
+      'inspect_schematic',
+      'find_flat_build_site',
+      'inspect_blocks',
     ]);
 
     const actionTools = history.filter((t) => {

@@ -77,11 +77,17 @@ async function createApplication(customConfig = null) {
     getTaskManager: () => taskManager,
     getChatHandler: () => chatHandler,
   });
-  const experienceBrain = new ExperienceBrain({ memoryManager, config,
-    logger: logger.childModule('experience-brain'), getTask: () => taskManager?.activeTask || null });
+  const experienceBrain = new ExperienceBrain({
+    memoryManager,
+    config,
+    logger: logger.childModule('experience-brain'),
+    getTask: () => taskManager?.activeTask || null,
+  });
   registry.brain = experienceBrain;
   memoryManager.experienceBrain = experienceBrain;
-  if (experienceBrain.enabled) logger.info('Experience brain enabled: SQLite + CPU Q-learning; diamonds +10, health loss -100/HP, death -10000.');
+  if (experienceBrain.enabled) {
+    logger.info('Experience brain enabled: SQLite + CPU Q-learning; diamonds +10, health loss -100/HP, death -10000.');
+  }
 
   const toolCaller = new ToolCaller({
     openrouter,
@@ -152,15 +158,19 @@ async function createApplication(customConfig = null) {
     registry,
     connectionManager,
     memoryManager,
+    openrouter,
+    autoLearner,
+    experienceBrain,
   });
   chatHandler.bindTaskUpdates();
 
   let emergencyCooldownUntil = 0;
   const reflexExperiences = new Map();
-  connectionManager.on('reflex_action', event => experienceBrain._safe(() => {
+  connectionManager.on('reflex_action', (event) => experienceBrain._safe(() => {
     const bot = connectionManager.getBot();
-    if (event.phase === 'start') reflexExperiences.set(event.id, experienceBrain.beginAction(event.tool, event.args, { bot }));
-    else {
+    if (event.phase === 'start') {
+      reflexExperiences.set(event.id, experienceBrain.beginAction(event.tool, event.args, { bot }));
+    } else {
       experienceBrain.finishAction(reflexExperiences.get(event.id), event.result, { bot });
       reflexExperiences.delete(event.id);
     }
@@ -217,7 +227,10 @@ async function createApplication(customConfig = null) {
     autoLearner.observeTaskFailure(task);
     experienceBrain._safe(() => experienceBrain.recordTaskOutcome(task));
   });
-  taskManager.on('task_cancelled', task => experienceBrain._safe(() => experienceBrain.recordTaskOutcome(task)));
+
+  taskManager.on('task_cancelled', (task) => {
+    experienceBrain._safe(() => experienceBrain.recordTaskOutcome(task));
+  });
 
   const args = process.argv.slice(2);
   const disableDashboardFlag = args.includes('--no-dashboard') || args.includes('--cli');

@@ -8,6 +8,7 @@ const { createMiningTools } = require('./mining');
 const { createCraftingTools } = require('./crafting');
 const { createCombatTools } = require('./combat');
 const { createBuildingTools } = require('./building');
+const { createSchematicTools } = require('./schematics');
 const { createStorageTools } = require('./storage');
 const { createSystemTools } = require('./system');
 
@@ -25,6 +26,7 @@ function createDefaultToolRegistry({ config, logger, memoryManager, autoLearner,
     ...createCraftingTools({ memoryManager }),
     ...createCombatTools({ config, memoryManager }),
     ...createBuildingTools({ config, memoryManager, logger }),
+    ...createSchematicTools({ config, memoryManager, logger }),
     ...createStorageTools({ config, memoryManager }),
     ...createSystemTools({
       config,

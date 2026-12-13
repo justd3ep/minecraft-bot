@@ -190,6 +190,22 @@ function createPerceptionTools({ config, memoryManager }) {
       },
     },
     {
+      name: 'inspect_blocks',
+      category: 'perception',
+      description: 'Inspect up to 32 exact block coordinates in ONE call. Prefer this over multiple inspect_block calls for walls, columns or confirmed repair targets.',
+      parameters: { type: 'object', properties: { positions: { type: 'array', minItems: 1, maxItems: 32,
+        items: { type: 'object', properties: { x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } }, required: ['x', 'y', 'z'], additionalProperties: false } } }, required: ['positions'], additionalProperties: false },
+      async execute({ positions }, { bot }) {
+        const blocks = positions.map(position => {
+          const pos = new Vec3(position.x, position.y, position.z);
+          const block = bot.blockAt(pos);
+          return { position, loaded: Boolean(block), name: block?.name || null, properties: block?.getProperties?.() || {},
+            protected: memoryManager?.isProtectedPosition(pos)?.protected || false };
+        });
+        return { ok: true, blocks, unloadedCount: blocks.filter(b => !b.loaded).length };
+      },
+    },
+    {
       name: 'scan_structure',
       category: 'perception',
       description:
@@ -249,15 +265,19 @@ function createPerceptionTools({ config, memoryManager }) {
 
         for (const [min, max, limit] of [['minX', 'maxX', 24], ['minY', 'maxY', 16], ['minZ', 'maxZ', 24]]) {
           if (bounds[min] > bounds[max] || bounds[max] - bounds[min] + 1 > limit) {
-            return { ok: false, errorCode: 'INVALID_STRUCTURE_BOUNDS',
-              error: `Invalid ${min}/${max}: supply ordered bounds spanning at most ${limit} blocks.`, bounds };
+            return {
+              ok: false,
+              errorCode: 'INVALID_STRUCTURE_BOUNDS',
+              error: `Invalid ${min}/${max}: supply ordered bounds spanning at most ${limit} blocks.`,
+              bounds,
+            };
           }
         }
         const result = scanStructureRegion(bot, bounds, { maxLayers: args.maxLayers ?? 8 });
         return {
           ...result,
-          boundsSource: hasExplicitBounds ? 'explicit' : Object.keys(args).some(key => /^(min|max)[XYZ]$/.test(key)) ? 'mixed' : 'detected',
-          inferredBounds: Object.keys(bounds).filter(key => args[key] === undefined),
+          boundsSource: hasExplicitBounds ? 'explicit' : Object.keys(args).some((key) => /^(min|max)[XYZ]$/.test(key)) ? 'mixed' : 'detected',
+          inferredBounds: Object.keys(bounds).filter((key) => args[key] === undefined),
           rescanArgs: { minX: bounds.minX, maxX: bounds.maxX, minY: bounds.minY, maxY: bounds.maxY, minZ: bounds.minZ, maxZ: bounds.maxZ },
         };
       },

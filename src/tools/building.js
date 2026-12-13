@@ -4,7 +4,8 @@ const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { BlueprintEngine } = require('../planning/blueprint-engine');
-const { executeStructureEdits } = require('../planning/structure-inspector');
+const { executeStructureEdits, isStrongArchitecturalBlock } = require('../planning/structure-inspector');
+const { loadSchematic } = require('../builder/schematic-library');
 const { SKILL_GENERATOR_NAMES, listSkillGenerators } = require('../builder/skill-adapter');
 const { summarizeInventory } = require('./inventory');
 const { planUpperFloor } = require('../planning/upper-floor-planner');
@@ -38,12 +39,18 @@ function createBuildingTools({ config, memoryManager, logger }) {
       timeoutMs: 180000,
       description: 'Locally plan and construct straight stairs to an existing flat roof as an upper floor, preserving fixtures, a stair opening, and headroom. Preflights materials before any edits. Supply the full confirmed house bounds.',
       parameters: {
-        type: 'object', properties: Object.fromEntries(['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'].map(k => [k, { type: 'integer' }])),
-        required: ['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'], additionalProperties: false,
+        type: 'object',
+        properties: Object.fromEntries(['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'].map((k) => [k, { type: 'integer' }])),
+        required: ['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'],
+        additionalProperties: false,
       },
       async execute(bounds, { bot, task, abortSignal }) {
         if (task && getStructureObjective(task.instruction) !== 'modify') {
-          return { ok: false, errorCode: 'ADDITION_NOT_REQUESTED', error: 'The active task does not request modifications to an existing structure.' };
+          return {
+            ok: false,
+            errorCode: 'ADDITION_NOT_REQUESTED',
+            error: 'The active task does not request modifications to an existing structure.',
+          };
         }
         const plan = planUpperFloor(bot, bounds, { maxBlocks: config?.safety?.maxBuildBlocks || 400 });
         if (!plan.ok) return plan;
@@ -51,12 +58,23 @@ function createBuildingTools({ config, memoryManager, logger }) {
         targetTask.progress ||= {};
         targetTask.progress.additionBaseY = plan.baseY;
         targetTask.progress.additionTargets = plan.targets;
-        const result = await executeStructureEdits(bot, { operations: plan.operations, authorizedStructureBreak: true },
-          { config, memoryManager, logger, abortSignal });
+        const result = await executeStructureEdits(
+          bot,
+          { operations: plan.operations, authorizedStructureBreak: true },
+          { config, memoryManager, logger, abortSignal }
+        );
         const verification = verifyAdditions(targetTask, bot);
-        return { ...result, ok: result.ok && verification.complete,
-          ...(!verification.complete && result.ok ? { errorCode: 'STRUCTURE_EDIT_INCOMPLETE', error: 'Upper floor target blocks or stair access could not be verified.' } : {}),
-          floorY: plan.floorY, steps: plan.steps, direction: plan.direction, verification };
+        return {
+          ...result,
+          ok: result.ok && verification.complete,
+          ...(!verification.complete && result.ok
+            ? { errorCode: 'STRUCTURE_EDIT_INCOMPLETE', error: 'Upper floor target blocks or stair access could not be verified.' }
+            : {}),
+          floorY: plan.floorY,
+          steps: plan.steps,
+          direction: plan.direction,
+          verification,
+        };
       },
     },
     {
@@ -134,9 +152,12 @@ function createBuildingTools({ config, memoryManager, logger }) {
 
         const placed = bot.blockAt(targetPos);
         return {
-          ...(placed?.name === targetName ? { placedBlock: placed.name } : {
-            errorCode: 'PLACEMENT_NOT_VERIFIED', error: `Expected ${targetName} at (${x}, ${y}, ${z}); placement was not verified.`,
-          }),
+          ...(placed?.name === targetName
+            ? { placedBlock: placed.name }
+            : {
+                errorCode: 'PLACEMENT_NOT_VERIFIED',
+                error: `Expected ${targetName} at (${x}, ${y}, ${z}); placement was not verified.`,
+              }),
           ok: placed?.name === targetName,
           position: { x, y, z },
         };
@@ -166,7 +187,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
                 },
                 block: {
                   type: 'string',
-                  description: 'Minecraft block name to place (required for walls, roof, floor, fill_air, place).',
+                  description: 'Minecraft block name to place (required for walls, roof, floor, fill_air, place, stairs).',
                 },
                 pillarMaterial: {
                   type: 'string',
@@ -385,9 +406,14 @@ function createBuildingTools({ config, memoryManager, logger }) {
         if (task) {
           task.progress ||= {};
           task.progress.latestBlueprintTargets = blueprint.blocks.length <= (config?.safety?.maxBuildBlocks || 400)
-            ? blueprint.blocks.filter(b => !b.skipPlacement).map(b => ({
-                x: origin.x + b.dx, y: origin.y + b.dy, z: origin.z + b.dz, block: b.block, ...(b.item ? { item: b.item } : {}),
-              })) : [];
+            ? blueprint.blocks.filter((b) => !b.skipPlacement).map((b) => ({
+                x: origin.x + b.dx,
+                y: origin.y + b.dy,
+                z: origin.z + b.dz,
+                block: b.block,
+                ...(b.item ? { item: b.item } : {}),
+              }))
+            : [];
         }
         const inv = summarizeInventory(bot).counts;
         const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv);
@@ -440,6 +466,244 @@ function createBuildingTools({ config, memoryManager, logger }) {
         }
 
         return result;
+      },
+    },
+    {
+      name: 'find_flat_build_site',
+      category: 'building',
+      description:
+        'Find the best flat, hazard-free, non-protected (originX, originY, originZ) footprint nearby for a schematic or structure without overlapping existing buildings.',
+      parameters: {
+        type: 'object',
+        properties: {
+          filename: {
+            type: 'string',
+            description: 'Optional local .schem filename (e.g. tropica-3.schem) to auto-read width/length/height.',
+          },
+          width: { type: 'integer', minimum: 2, maximum: 64, default: 10 },
+          length: { type: 'integer', minimum: 2, maximum: 64, default: 10 },
+          height: { type: 'integer', minimum: 1, maximum: 64, default: 8 },
+          centerX: { type: 'integer' },
+          centerY: { type: 'integer' },
+          centerZ: { type: 'integer' },
+          radius: { type: 'integer', minimum: 6, maximum: 48, default: 28 },
+          saveAsBase: {
+            type: 'boolean',
+            default: true,
+            description: 'Save the chosen flat site in memory as "fit_base" and "base" so return_to_base brings the bot back here.',
+          },
+        },
+        additionalProperties: false,
+      },
+      async execute(args, { bot }) {
+        let width = args.width || 10;
+        let length = args.length || 10;
+        let height = args.height || 8;
+        if (args.filename) {
+          const loaded = await loadSchematic(args.filename, bot.version || '1.21.11');
+          width = loaded.dimensions.width;
+          length = loaded.dimensions.length;
+          height = loaded.dimensions.height;
+        }
+
+        const pos = bot.entity.position.floored();
+        const cx = Number.isFinite(args.centerX) ? Math.floor(args.centerX) : pos.x;
+        const cy = Number.isFinite(args.centerY) ? Math.floor(args.centerY) : pos.y;
+        const cz = Number.isFinite(args.centerZ) ? Math.floor(args.centerZ) : pos.z;
+        const r = Math.max(6, Math.min(48, Math.floor(args.radius || 28)));
+
+        const HAZARDS = new Set(['lava', 'flowing_lava', 'water', 'flowing_water', 'fire', 'soul_fire']);
+        const PASSABLE = new Set([
+          'air',
+          'cave_air',
+          'void_air',
+          'short_grass',
+          'tall_grass',
+          'short_dry_grass',
+          'tall_dry_grass',
+          'grass',
+          'fern',
+          'large_fern',
+          'dandelion',
+          'poppy',
+          'blue_orchid',
+          'allium',
+          'azure_bluet',
+          'oxeye_daisy',
+          'cornflower',
+          'lily_of_the_valley',
+          'pink_petals',
+          'wildflowers',
+          'sunflower',
+          'lilac',
+          'rose_bush',
+          'peony',
+          'bush',
+          'firefly_bush',
+          'dead_bush',
+          'moss_carpet',
+          'snow',
+          'vine',
+          'leaf_litter',
+        ]);
+        const isCanopy = (n) => n.endsWith('_leaves') || n === 'bee_nest' || n === 'beehive';
+
+        // Cache surface Y & flags in radius + plot extents so evaluating candidate windows is O(1) per cell
+        const minX = cx - r - Math.floor(width / 2);
+        const maxX = cx + r + width;
+        const minZ = cz - r - Math.floor(length / 2);
+        const maxZ = cz + r + length;
+        const colCache = new Map();
+
+        for (let x = minX; x <= maxX; x++) {
+          for (let z = minZ; z <= maxZ; z++) {
+            let surfaceY = null;
+            let topLeafY = null;
+            let hazard = false;
+            let arch = false;
+            for (let y = Math.min(319, cy + 8); y >= Math.max(-63, cy - 8); y--) {
+              const blk = bot.blockAt(new Vec3(x, y, z));
+              if (!blk) continue;
+              const name = normalizeMinecraftName(blk.name);
+              if (HAZARDS.has(name)) {
+                hazard = true;
+                break;
+              }
+              if (isCanopy(name)) {
+                if (topLeafY === null) topLeafY = y;
+                continue;
+              }
+              if (!PASSABLE.has(name) && blk.boundingBox !== 'empty') {
+                surfaceY = y;
+                if (isStrongArchitecturalBlock(name)) arch = true;
+                break;
+              }
+            }
+            colCache.set(`${x},${z}`, { surfaceY, topLeafY, hazard, arch });
+          }
+        }
+
+        const step = width >= 14 || length >= 14 ? 3 : 1;
+        const candidates = [];
+
+        for (let ox = cx - r; ox <= cx + r; ox += step) {
+          for (let oz = cz - r; oz <= cz + r; oz += step) {
+            let hazards = 0;
+            let archOverlap = 0;
+            let unloaded = 0;
+            let protectedOverlap = false;
+            const yFreq = new Map();
+
+            for (let dx = 0; dx < width; dx++) {
+              for (let dz = 0; dz < length; dz++) {
+                const col = colCache.get(`${ox + dx},${oz + dz}`);
+                if (!col || col.surfaceY === null) {
+                  unloaded += 1;
+                  continue;
+                }
+                if (col.hazard) hazards += 1;
+                if (col.arch) archOverlap += 1;
+                yFreq.set(col.surfaceY, (yFreq.get(col.surfaceY) || 0) + 1);
+                if (!protectedOverlap && memoryManager && (dx % 4 === 0 || dz % 4 === 0)) {
+                  if (memoryManager.isProtectedPosition(new Vec3(ox + dx, col.surfaceY + 1, oz + dz)).protected) {
+                    protectedOverlap = true;
+                  }
+                }
+              }
+            }
+
+            if (hazards > 0 || archOverlap > 0 || protectedOverlap || unloaded > width * length * 0.25) {
+              continue;
+            }
+
+            // Pick dominant surface Y -> candidate originY sits cleanly on surfaceY + 1
+            let dominantSurfaceY = cy - 1;
+            let bestCount = -1;
+            for (const [sy, cnt] of yFreq.entries()) {
+              if (cnt > bestCount) {
+                bestCount = cnt;
+                dominantSurfaceY = sy;
+              }
+            }
+            const originY = dominantSurfaceY + 1;
+
+            let airBelowCount = 0;
+            let bumpCount = 0;
+            let canopyCount = 0;
+            for (let dx = 0; dx < width; dx++) {
+              for (let dz = 0; dz < length; dz++) {
+                const col = colCache.get(`${ox + dx},${oz + dz}`);
+                if (!col || col.surfaceY === null) {
+                  airBelowCount += 1;
+                  continue;
+                }
+                if (col.surfaceY < dominantSurfaceY) airBelowCount += dominantSurfaceY - col.surfaceY;
+                else if (col.surfaceY > dominantSurfaceY) bumpCount += col.surfaceY - dominantSurfaceY;
+                if (col.topLeafY !== null && col.topLeafY >= originY && col.topLeafY < originY + height) {
+                  canopyCount += 1;
+                }
+              }
+            }
+
+            const dist = Math.round(Math.hypot(ox + width / 2 - cx, oz + length / 2 - cz) * 10) / 10;
+            const directBonus = airBelowCount === 0 && bumpCount === 0 && canopyCount === 0 ? -1000 : 0;
+            const score = directBonus + airBelowCount * 12 + bumpCount * 4 + canopyCount * 15 + dist * 0.5;
+            candidates.push({
+              originX: ox,
+              originY,
+              originZ: oz,
+              airBelowCount,
+              terrainBumpBlocks: bumpCount,
+              distanceFromCenter: dist,
+              flatEnoughDirect: airBelowCount === 0 && bumpCount === 0,
+              score,
+            });
+          }
+        }
+
+        candidates.sort((a, b) => a.score - b.score);
+        if (candidates.length === 0) {
+          return {
+            ok: false,
+            errorCode: 'NO_FLAT_SITE_FOUND',
+            error: `No ${width}x${length} hazard-free, non-overlapping site found within ${r} blocks of (${cx}, ${cy}, ${cz}).`,
+          };
+        }
+
+        const top = candidates.slice(0, 3).map(({ score: _score, ...rest }) => rest);
+        const best = top[0];
+        let savedBaseLocation = null;
+        if (memoryManager && best) {
+          const dim = bot.game?.dimension || 'overworld';
+          const notes = `Chosen flat ${width}x${length} build/base site (airBelow=${best.airBelowCount}, bumps=${best.terrainBumpBlocks})`;
+          savedBaseLocation = memoryManager.saveLocation({
+            name: 'fit_base',
+            category: 'base',
+            dimension: dim,
+            x: best.originX,
+            y: best.originY,
+            z: best.originZ,
+            notes,
+          });
+          if (args.saveAsBase !== false) {
+            savedBaseLocation = memoryManager.saveLocation({
+              name: 'base',
+              category: 'base',
+              dimension: dim,
+              x: best.originX,
+              y: best.originY,
+              z: best.originZ,
+              notes,
+            });
+          }
+        }
+        return {
+          ok: true,
+          dimensions: { width, height, length },
+          bestSite: best,
+          savedBaseLocation,
+          alternatives: top.slice(1),
+        };
       },
     },
   ];
