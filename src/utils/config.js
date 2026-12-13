@@ -105,6 +105,12 @@ function buildConfig(overrides = {}) {
       announceTasks: parseBool(env.CHAT_ANNOUNCE_TASKS, false),
       cooldownMs: parseNumber(env.CHAT_COOLDOWN_MS, 1500, { min: 0, max: 30000 }),
       maxMessageLength: parseNumber(env.CHAT_MAX_MESSAGE_LENGTH, 180, { min: 40, max: 256 }),
+      autoReply: parseBool(env.CHAT_AUTO_REPLY, true),
+      autoReplyCooldownMs: parseNumber(env.CHAT_AUTO_REPLY_COOLDOWN_MS, 5000, { min: 500, max: 120000 }),
+      autoAcceptTpa: parseBool(env.AUTO_ACCEPT_TPA, true),
+      autoAcceptTpaOnlyAuthorized: parseBool(env.AUTO_ACCEPT_TPA_ONLY_AUTHORIZED, false),
+      autoTpRequests: parseBool(env.CHAT_AUTO_TP_REQUESTS, true),
+      autoTpOnlyAuthorized: parseBool(env.CHAT_AUTO_TP_ONLY_AUTHORIZED, false),
     },
     safety: {
       maxNavigationDistance: parseNumber(env.MAX_NAVIGATION_DISTANCE, 250, { min: 10, max: 2000 }),

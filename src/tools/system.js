@@ -198,6 +198,85 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
         };
       },
     },
+    {
+      name: 'get_recent_chat',
+      category: 'perception',
+      description: 'Read recent Minecraft server chat, whispers, and system/TPA messages.',
+      requiresBot: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          limit: { type: 'integer', minimum: 1, maximum: 50, default: 15 },
+          channel: {
+            type: 'string',
+            enum: ['all', 'chat', 'whisper', 'system'],
+            default: 'all',
+          },
+        },
+        additionalProperties: false,
+      },
+      async execute({ limit = 15, channel = 'all' }) {
+        const ch = typeof getChatHandler === 'function' ? getChatHandler() : null;
+        if (!ch || typeof ch.getRecentMessages !== 'function') {
+          return { ok: true, count: 0, messages: [], pendingTpa: null };
+        }
+        const all = ch.getRecentMessages(50);
+        const filtered =
+          channel === 'all' ? all : all.filter((m) => m.channel === channel);
+        const slice = filtered.slice(-limit);
+        return {
+          ok: true,
+          count: slice.length,
+          pendingTpa: ch.pendingTpa || null,
+          messages: slice,
+        };
+      },
+    },
+    {
+      name: 'teleport_action',
+      category: 'system',
+      description: 'Handle teleport or TPA requests safely: accept (/tpaccept), deny (/tpdeny), request tpa (/tpa <player>), tpahere (/tpahere <player>), or tp (/tp <player> with automatic /tpa fallback).',
+      parameters: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['accept', 'deny', 'tpa', 'tpahere', 'tp'],
+            description: 'Teleport action to perform.',
+          },
+          targetPlayer: {
+            type: 'string',
+            pattern: '^[A-Za-z0-9_]{1,16}$',
+            description: 'Target Minecraft player username (required for tpa, tpahere, tp).',
+          },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+      async execute({ action, targetPlayer }, { bot }) {
+        if (['tpa', 'tpahere', 'tp'].includes(action) && !targetPlayer) {
+          return {
+            ok: false,
+            errorCode: 'MISSING_TARGET_PLAYER',
+            error: `targetPlayer is required for teleport action "${action}".`,
+          };
+        }
+
+        const ch = typeof getChatHandler === 'function' ? getChatHandler() : null;
+        if (ch && typeof ch.executeTeleportAction === 'function') {
+          return ch.executeTeleportAction({ action, targetPlayer, bot });
+        }
+
+        const cmd =
+          action === 'accept'
+            ? '/tpaccept'
+            : action === 'deny'
+              ? '/tpdeny'
+              : `/${action} ${targetPlayer}`;
+        bot.chat(cmd);
+        return { ok: true, action, commandSent: cmd };
+      },
+    },
   ];
 }
 

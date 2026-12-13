@@ -328,6 +328,86 @@ test('ChatHandler bindTaskUpdates never leaks terminal prompts to Minecraft chat
   assert.equal(sentChats.length, 0);
 });
 
+test('ChatHandler autonomously accepts TPA requests, falls back /tp -> /tpa, and replies to unprefixed chat without cancelling active tasks', async () => {
+  const cfg = buildConfig({
+    MC_USERNAME: 'suzuu',
+    CHAT_COOLDOWN_MS: '0',
+    CHAT_AUTO_REPLY: 'true',
+    CHAT_AUTO_REPLY_COOLDOWN_MS: '500',
+    AUTO_ACCEPT_TPA: 'true',
+    CHAT_AUTO_TP_REQUESTS: 'true',
+  });
+
+  const sentRaw = [];
+  let cancelCalled = false;
+  const fakeBot = new EventEmitter();
+  fakeBot.username = 'suzuu';
+  fakeBot.health = 18;
+  fakeBot.food = 19;
+  fakeBot.entity = { position: new Vec3(4, 64, -7) };
+  fakeBot.players = { suzuu: {}, FriendAlex: {} };
+  fakeBot.inventory = { slots: new Array(46).fill(null), items: () => [{ name: 'oak_log', count: 12, slot: 9 }] };
+  fakeBot.chat = (msg) => {
+    sentRaw.push(msg);
+    if (msg === '/tp FriendAlex') {
+      setTimeout(() => {
+        fakeBot.emit('messagestr', 'You do not have permission to use /tp', 'system');
+      }, 20);
+    }
+  };
+
+  let promptSeen = null;
+  const fakeOpenRouter = {
+    async chatCompletion({ messages }) {
+      promptSeen = messages[1].content;
+      return { content: 'Doing great at (4, 64, -7), currently mining oak logs!' };
+    },
+  };
+
+  const handler = new ChatHandler({
+    config: cfg,
+    logger: { warn: () => {}, info: () => {}, debug: () => {} },
+    taskManager: {
+      cancelAllTasks: () => {
+        cancelCalled = true;
+      },
+      enqueueTask: () => ({ id: 't_none' }),
+      getStatusSnapshot: () => ({ activeTask: { instruction: 'collect 16 oak logs' }, queuedCount: 0 }),
+    },
+    connectionManager: { getBot: () => fakeBot },
+    openrouter: fakeOpenRouter,
+  });
+
+  // 1. Incoming EssentialsX TPA system message -> auto /tpaccept
+  const tpaRes = await handler.handleSystemMessage('FriendAlex has requested to teleport to you.', 'system');
+  assert.equal(tpaRes.handled, true);
+  assert.equal(tpaRes.mode, 'auto_tpa_accept');
+  assert.ok(sentRaw.includes('/tpaccept'));
+
+  // 2. Unprefixed conversational chat mentioning the bot -> reads chat and replies without interrupting task
+  const replyRes = await handler.handleIncomingMessage({
+    username: 'FriendAlex',
+    message: 'hey suzuu what are you doing?',
+    channel: 'chat',
+  });
+  assert.equal(replyRes.handled, true);
+  assert.equal(replyRes.mode, 'auto_reply');
+  assert.equal(cancelCalled, false);
+  assert.ok(promptSeen.includes('FriendAlex'));
+  assert.ok(handler.getRecentMessages(10).some((m) => m.message.includes('Mining oak logs') || m.message.includes('Doing great')));
+
+  // 3. Unprefixed teleport request -> tries /tp FriendAlex and auto-falls back to /tpa FriendAlex
+  const tpRes = await handler.handleIncomingMessage({
+    username: 'FriendAlex',
+    message: 'can you tp to me?',
+    channel: 'chat',
+  });
+  assert.equal(tpRes.handled, true);
+  assert.equal(tpRes.mode, 'auto_tp');
+  assert.ok(sentRaw.includes('/tp FriendAlex'));
+  assert.ok(sentRaw.includes('/tpa FriendAlex'));
+});
+
 test('ToolCaller always uses toolChoice="auto" and stops cleanly at tool limit without sending "none"', async () => {
   const cfg = buildConfig({ AI_MAX_TOOL_CALLS_PER_CYCLE: '1' });
   const observedChoices = [];

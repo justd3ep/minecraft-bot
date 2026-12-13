@@ -121,7 +121,7 @@ class TerminalPrompt {
 
   _bindEvents() {
     const bind = (emitter, event, fn) => {
-      if (!emitter) return;
+      if (!emitter || typeof emitter.on !== 'function') return;
       emitter.on(event, fn);
       this._boundListeners.push({ emitter, event, fn });
     };
@@ -180,6 +180,27 @@ class TerminalPrompt {
       const pos = bot?.entity?.position;
       const coords = pos ? `(${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)})` : '';
       this.printLine(`[CONNECTED] ${isReconnect ? 'Reconnected' : 'Spawned'} as "${bot.username}" at ${coords}`);
+    });
+
+    bind(this.chatHandler, 'chat_message', (msg) => {
+      if (msg.direction === 'incoming') {
+        const tag = msg.channel === 'system' ? 'SERVER' : msg.channel === 'whisper' ? 'WHISPER' : 'MC CHAT';
+        this.printLine(`[${tag}] ${msg.sender}: ${msg.message}`);
+      } else if (msg.direction === 'outgoing') {
+        this.printLine(`[MC REPLY] ${msg.sender}: ${msg.message}`);
+      }
+    });
+
+    bind(this.chatHandler, 'tpa_received', (tpa) => {
+      this.printLine(`[TPA] Request detected from "${tpa.from}" (${tpa.direction})`);
+    });
+
+    bind(this.chatHandler, 'auto_action', (act) => {
+      if (act.type === 'auto_chat_reply') {
+        this.printLine(`[AUTO-CHAT] Replied to ${act.target}: "${act.reply}"`);
+      } else {
+        this.printLine(`[AUTO-TP] ${act.type} -> ${act.commandSent || act.target}`);
+      }
     });
 
     bind(this.connectionManager, 'disconnected', ({ reason }) => {

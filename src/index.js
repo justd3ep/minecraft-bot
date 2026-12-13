@@ -143,6 +143,8 @@ async function createApplication(customConfig = null) {
     registry,
     connectionManager,
     memoryManager,
+    openrouter,
+    autoLearner,
   });
   chatHandler.bindTaskUpdates();
 
@@ -222,7 +224,6 @@ async function createApplication(customConfig = null) {
   appInstance = {
     config,
     logger,
-    memoryManager,
     openrouter,
     memoryManager,
     autoLearner,

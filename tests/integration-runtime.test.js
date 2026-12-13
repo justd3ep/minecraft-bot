@@ -53,6 +53,8 @@ const EXPECTED_TOOLS = [
   'remember_fact',
   'recall_memory',
   'send_chat',
+  'get_recent_chat',
+  'teleport_action',
 ];
 
 test('createDefaultToolRegistry registers every required gameplay tool with valid OpenAI schema', () => {
