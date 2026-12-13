@@ -51,6 +51,9 @@ function scoreBlockCandidate(bot, pos, botPos, isLogBlock) {
     verticalPenalty = 28 + (dy - 3.5) * 8;
   } else if (isLogBlock && dy < -3) {
     verticalPenalty = 10 + Math.abs(dy + 3) * 3;
+  } else if (!isLogBlock && pos.y <= -60) {
+    // Near bedrock floor, ores are often pinned behind unbreakable bedrock
+    verticalPenalty = 8;
   }
 
   let upperTrunkPenalty = 0;
@@ -326,11 +329,13 @@ async function tunnelTowardTarget(bot, targetPos, config, memoryManager, abortSi
   }
 }
 
-function findBlockingBlock(bot, targetPos) {
-  if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return null;
+function inspectSightline(bot, targetPos) {
+  if (!bot?.entity?.position || typeof bot.blockAt !== 'function') {
+    return { blocked: false, blocker: null, aimPoint: targetPos.offset(0.5, 0.5, 0.5), blockerAim: null };
+  }
   const targetBlk = bot.blockAt(targetPos);
   if (typeof bot.canSeeBlock === 'function' && targetBlk && bot.canSeeBlock(targetBlk)) {
-    return null;
+    return { blocked: false, blocker: null, aimPoint: targetPos.offset(0.5, 0.5, 0.5), blockerAim: null };
   }
 
   const eyeHeight = Number(bot.entity.eyeHeight) || 1.62;
@@ -340,34 +345,54 @@ function findBlockingBlock(bot, targetPos) {
   if (typeof bot.world?.raycast === 'function') {
     const sampleOffsets = [
       new Vec3(0.5, 0.5, 0.5),
-      new Vec3(0.5, 0.95, 0.5),
-      new Vec3(0.5, 0.05, 0.5),
-      new Vec3(0.95, 0.5, 0.5),
-      new Vec3(0.05, 0.5, 0.5),
-      new Vec3(0.5, 0.5, 0.95),
-      new Vec3(0.5, 0.5, 0.05),
+      new Vec3(0.5, 0.92, 0.5),
+      new Vec3(0.5, 0.08, 0.5),
+      new Vec3(0.92, 0.5, 0.5),
+      new Vec3(0.08, 0.5, 0.5),
+      new Vec3(0.5, 0.5, 0.92),
+      new Vec3(0.5, 0.5, 0.08),
     ];
-    let firstBlocker = null;
+    let closestBlocker = null;
+    let closestDist = Infinity;
+    let closestBlockerAim = null;
+
     for (const off of sampleOffsets) {
       const aim = targetPos.plus(off);
       const dir = aim.minus(eyePos);
       const dist = dir.norm();
-      if (dist <= 0.01) return null;
+      if (dist <= 0.01) {
+        return { blocked: false, blocker: null, aimPoint: aim, blockerAim: null };
+      }
       const rayHit = bot.world.raycast(eyePos, dir.scale(1 / dist), dist + 0.25);
       if (rayHit && rayHit.position.equals(targetPos)) {
-        return null;
+        return { blocked: false, blocker: null, aimPoint: aim, blockerAim: null };
       }
-      if (rayHit && !firstBlocker && !rayHit.position.equals(targetPos)) {
-        firstBlocker = bot.blockAt(rayHit.position) || rayHit;
+      if (rayHit && !rayHit.position.equals(targetPos)) {
+        const hitBlk = bot.blockAt(rayHit.position) || rayHit;
+        const hitPos = hitBlk?.position || rayHit.position;
+        const hitDist = eyePos.distanceTo(hitPos.offset(0.5, 0.5, 0.5));
+        // On center ray or closer hit, pick earliest obstruction cleanly
+        if (!closestBlocker || hitDist < closestDist) {
+          closestBlocker = hitBlk;
+          closestDist = hitDist;
+          closestBlockerAim = hitPos.offset(0.5, 0.5, 0.5);
+        }
       }
     }
-    return firstBlocker;
+    return {
+      blocked: Boolean(closestBlocker),
+      blocker: closestBlocker,
+      aimPoint: targetCenter,
+      blockerAim: closestBlockerAim,
+    };
   }
 
   // Fallback ray sample when world.raycast is absent (e.g. unit-test mocks)
   const delta = targetCenter.minus(eyePos);
   const dist = delta.norm();
-  if (dist <= 0.6) return null;
+  if (dist <= 0.6) {
+    return { blocked: false, blocker: null, aimPoint: targetCenter, blockerAim: null };
+  }
   const step = 0.35;
   const unit = delta.scale(1 / dist);
   for (let d = 0.4; d < dist - 0.52; d += step) {
@@ -375,16 +400,23 @@ function findBlockingBlock(bot, targetPos) {
     if (samplePos.equals(targetPos)) continue;
     const blk = bot.blockAt(samplePos);
     if (blk && blk.boundingBox !== 'empty' && blk.name !== 'air') {
-      return blk;
+      return {
+        blocked: true,
+        blocker: blk,
+        aimPoint: targetCenter,
+        blockerAim: blk.position.offset(0.5, 0.5, 0.5),
+      };
     }
   }
-  return null;
+  return { blocked: false, blocker: null, aimPoint: targetCenter, blockerAim: null };
 }
 
-async function digSingleBlockWithAbort(bot, blk, abortSignal) {
+function findBlockingBlock(bot, targetPos) {
+  return inspectSightline(bot, targetPos).blocker;
+}
+
+async function digSingleBlockWithAbort(bot, blk, abortSignal, { aimPoint = null } = {}) {
   const pos = blk.position.clone();
-  await equipBestToolForBlock(bot, blk, { requireHarvest: true });
-  await bot.lookAt(pos.offset(0.5, 0.5, 0.5), true);
 
   const onAbortDig = () => {
     try {
@@ -398,20 +430,44 @@ async function digSingleBlockWithAbort(bot, blk, abortSignal) {
     abortSignal.addEventListener('abort', onAbortDig, { once: true });
   }
   try {
-    const useRaycastFace = typeof bot.world?.raycast === 'function' && blk.boundingBox === 'block';
-    if (useRaycastFace) {
-      try {
-        await bot.dig(blk, true, 'raycast');
-      } catch (digErr) {
-        // Only retry auto face if line-of-sight is actually clear (handles tiny-hitbox blocks)
-        if (!findBlockingBlock(bot, pos) && String(digErr?.message || '').includes('Block not in view')) {
-          await bot.dig(blk, true);
-        } else {
-          throw digErr;
-        }
+    for (let digAttempt = 0; digAttempt < 2; digAttempt++) {
+      if (abortSignal?.aborted) throw new Error('Cancelled');
+      if (bot.targetDigBlock && typeof bot.stopDigging === 'function') {
+        bot.stopDigging();
+        await sleep(60);
       }
-    } else {
-      await bot.dig(blk, true);
+      await equipBestToolForBlock(bot, blk, { requireHarvest: true });
+      const lookTarget = aimPoint || pos.offset(0.5, 0.5, 0.5);
+      await bot.lookAt(lookTarget, true);
+
+      try {
+        const useRaycastFace = typeof bot.world?.raycast === 'function' && blk.boundingBox === 'block';
+        if (useRaycastFace) {
+          try {
+            await bot.dig(blk, true, 'raycast');
+          } catch (digErr) {
+            // Retry with updated clear sightpoint or auto face when block is in view
+            const sight = inspectSightline(bot, pos);
+            if (!sight.blocker && String(digErr?.message || '').includes('Block not in view')) {
+              await bot.lookAt(sight.aimPoint, true);
+              await bot.dig(blk, true);
+            } else {
+              throw digErr;
+            }
+          }
+        } else {
+          await bot.dig(blk, true);
+        }
+        return;
+      } catch (err) {
+        const msg = String(err?.message || '');
+        if (digAttempt === 0 && !abortSignal?.aborted && msg.includes('Digging aborted')) {
+          stopPathfinder(bot);
+          await sleep(140);
+          continue;
+        }
+        throw err;
+      }
     }
   } finally {
     if (abortSignal) abortSignal.removeEventListener('abort', onAbortDig);
@@ -424,7 +480,7 @@ async function moveWithinDigReach(bot, pos, config, memoryManager, abortSignal) 
     if (!findBlockingBlock(bot, pos)) {
       return;
     }
-    // Obstructed by a wall/block while within reach: try stepping around it first if world.raycast exists
+    // Obstructed while within reach: try stepping into a clear view or closer (GoalNear(..., 2))
     if (bot.world && goals.GoalLookAtBlock) {
       let aroundTimer = null;
       try {
@@ -443,13 +499,30 @@ async function moveWithinDigReach(bot, pos, config, memoryManager, abortSignal) 
         if (aroundTimer) clearTimeout(aroundTimer);
       }
     }
+
+    // If still far back (>= 2.8 blocks) with solid wall/buried ore in front, walk closer so fewer blockers block sightline
+    if (bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) > 2.8) {
+      let closeTimer = null;
+      try {
+        await Promise.race([
+          bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 2)),
+          new Promise((_, reject) => {
+            closeTimer = setTimeout(() => reject(new Error('Close-in timed out')), 2500);
+          }),
+        ]);
+      } catch (_err) {
+        stopPathfinder(bot);
+      } finally {
+        if (closeTimer) clearTimeout(closeTimer);
+      }
+    }
     return;
   }
 
   let timer = null;
   try {
     await Promise.race([
-      bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 3)),
+      bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 2)),
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error('Pathfinding to block timed out')), 8000);
       }),
@@ -514,21 +587,45 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5) {
   }
 }
 
-async function digBlockReliably(bot, block, config, memoryManager, abortSignal) {
+async function digBlockReliably(bot, block, config, memoryManager, abortSignal, { targetNames = null } = {}) {
   const pos = block.position.clone();
   const originalType = block.type;
+  const MAX_OBSTRUCTION_CLEARS = 8;
+  let clearedBlockers = 0;
+  let extraTargetBreaks = 0;
 
   await moveWithinDigReach(bot, pos, config, memoryManager, abortSignal);
 
-  // Never dig through walls: clear permitted obstructing blocks in front first
-  for (let clearAttempt = 0; clearAttempt < 3; clearAttempt++) {
-    const blocker = findBlockingBlock(bot, pos);
+  // Never dig blindly through walls: clear permitted obstructing blocks in front,
+  // stepping into cleared pockets so buried/diagonal veins don't get stuck after 3 blocks.
+  for (let clearAttempt = 0; clearAttempt < MAX_OBSTRUCTION_CLEARS; clearAttempt++) {
+    const sight = inspectSightline(bot, pos);
+    const blocker = sight.blocker;
     if (!blocker || blocker.position.equals(pos)) break;
+
+    const blockerDist = bot.entity.position.distanceTo(blocker.position.offset(0.5, 0.5, 0.5));
+    if (blockerDist > 4.4 && typeof bot.pathfinder?.goto === 'function') {
+      let stepTimer = null;
+      try {
+        await Promise.race([
+          bot.pathfinder.goto(new goals.GoalNear(blocker.position.x, blocker.position.y, blocker.position.z, 2)),
+          new Promise((_, reject) => {
+            stepTimer = setTimeout(() => reject(new Error('Blocker approach timed out')), 2500);
+          }),
+        ]);
+      } catch (_err) {
+        stopPathfinder(bot);
+      } finally {
+        if (stepTimer) clearTimeout(stepTimer);
+      }
+    }
 
     const perm = checkBlockBreakPermission(bot, blocker, config, memoryManager);
     if (!perm.allowed) {
       return {
         broken: false,
+        clearedBlockers,
+        extraTargetBreaks,
         reason: `Target at (${pos.x}, ${pos.y}, ${pos.z}) is blocked by protected ${blocker.name} at (${blocker.position.x}, ${blocker.position.y}, ${blocker.position.z}): ${perm.reason}`,
       };
     }
@@ -536,38 +633,77 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal) 
     if (hazard) {
       return {
         broken: false,
+        clearedBlockers,
+        extraTargetBreaks,
         reason: `Front block ${blocker.name} has hazard: ${hazard}`,
       };
     }
 
     const blockerPos = blocker.position.clone();
     const blockerType = blocker.type;
-    await digSingleBlockWithAbort(bot, blocker, abortSignal);
+    const blockerName = blocker.name;
+    await digSingleBlockWithAbort(bot, blocker, abortSignal, { aimPoint: sight.blockerAim });
     await sleep(140);
 
     const blockerAfter = bot.blockAt(blockerPos);
     if (blockerAfter && blockerAfter.type === blockerType) {
       return {
         broken: false,
+        clearedBlockers,
+        extraTargetBreaks,
         reason: `Obstructing ${blocker.name} at (${blockerPos.x}, ${blockerPos.y}, ${blockerPos.z}) did not break.`,
       };
     }
+
+    clearedBlockers += 1;
+    if (targetNames && targetNames.has(blockerName)) {
+      extraTargetBreaks += 1;
+      await pickupDropsNear(bot, blockerPos, 4);
+    }
+
+    // Step closer after clearing every 3 blocks so diagonal ceiling/floor corners don't keep blocking
+    if (
+      clearedBlockers % 3 === 0 &&
+      bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) > 2.6 &&
+      typeof bot.pathfinder?.goto === 'function'
+    ) {
+      let advanceTimer = null;
+      try {
+        await Promise.race([
+          bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 1.8)),
+          new Promise((_, reject) => {
+            advanceTimer = setTimeout(() => reject(new Error('Pocket advance timed out')), 2000);
+          }),
+        ]);
+      } catch (_err) {
+        stopPathfinder(bot);
+      } finally {
+        if (advanceTimer) clearTimeout(advanceTimer);
+      }
+    }
   }
 
-  const remainingBlocker = findBlockingBlock(bot, pos);
-  if (remainingBlocker) {
+  const finalSight = inspectSightline(bot, pos);
+  if (finalSight.blocker) {
     return {
       broken: false,
-      reason: `Block at (${pos.x}, ${pos.y}, ${pos.z}) is still obstructed by ${remainingBlocker.name} at (${remainingBlocker.position.x}, ${remainingBlocker.position.y}, ${remainingBlocker.position.z}).`,
+      clearedBlockers,
+      extraTargetBreaks,
+      reason: `Block at (${pos.x}, ${pos.y}, ${pos.z}) is still obstructed by ${finalSight.blocker.name} at (${finalSight.blocker.position.x}, ${finalSight.blocker.position.y}, ${finalSight.blocker.position.z}).`,
     };
   }
 
   const current = bot.blockAt(pos);
   if (!current || current.type !== originalType || current.name === 'air') {
-    return { broken: false, reason: 'Block disappeared before digging' };
+    return {
+      broken: extraTargetBreaks > 0,
+      clearedBlockers,
+      extraTargetBreaks,
+      reason: 'Block disappeared before digging',
+    };
   }
 
-  await digSingleBlockWithAbort(bot, current, abortSignal);
+  await digSingleBlockWithAbort(bot, current, abortSignal, { aimPoint: finalSight.aimPoint });
 
   // Brief wait for server block break confirmation + item entity spawn
   await sleep(160);
@@ -575,12 +711,14 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal) 
   if (after && after.type === originalType) {
     return {
       broken: false,
+      clearedBlockers,
+      extraTargetBreaks,
       reason: `Block ${current.name} at (${pos.x}, ${pos.y}, ${pos.z}) did not break (server rollback, spawn protection, or out of reach).`,
     };
   }
 
   await pickupDropsNear(bot, pos, 5);
-  return { broken: true };
+  return { broken: true, clearedBlockers, extraTargetBreaks };
 }
 
 function createMiningTools({ config, memoryManager, logger }) {
@@ -679,7 +817,7 @@ function createMiningTools({ config, memoryManager, logger }) {
       name: 'collect_blocks',
       category: 'mining',
       description: 'Find, mine, and collect a requested count of resource blocks (e.g. oak_log, iron_ore, cobblestone).',
-      timeoutMs: config.safety.maxMiningDurationMs + 5000,
+      timeoutMs: config.safety.maxMiningDurationMs + 15000,
       parameters: {
         type: 'object',
         properties: {
@@ -721,7 +859,26 @@ function createMiningTools({ config, memoryManager, logger }) {
         const dropName = getTargetDropItemName(targetBlock);
         const startTime = Date.now();
         const maxDuration = config.safety.maxMiningDurationMs;
+        // Stop cleanly ~6s before hard ToolRegistry timeout so minedCount is always returned
+        const softDeadlineMs = maxDuration > 20000 ? maxDuration - 6000 : maxDuration;
         const beforeCount = countItem(bot, dropName);
+
+        if (bot?.targetDigBlock && typeof bot.stopDigging === 'function') {
+          try {
+            bot.stopDigging();
+          } catch (_err) {
+            // Ignore
+          }
+        }
+
+        const miningController = new AbortController();
+        const onParentAbort = () => miningController.abort();
+        if (abortSignal) {
+          if (abortSignal.aborted) miningController.abort();
+          else abortSignal.addEventListener('abort', onParentAbort, { once: true });
+        }
+        const softTimer = setTimeout(() => miningController.abort(), maxDuration);
+        const loopSignal = miningController.signal;
 
         let minedCount = 0;
         let consecutiveFailures = 0;
@@ -732,15 +889,16 @@ function createMiningTools({ config, memoryManager, logger }) {
         const candidateSet = new Set(candidates);
         let veinQueue = [];
 
-        while (minedCount < count) {
-          if (abortSignal?.aborted) {
-            stopReason = 'CANCELLED';
-            break;
-          }
-          if (Date.now() - startTime > maxDuration) {
-            stopReason = 'MAX_MINING_DURATION_EXCEEDED';
-            break;
-          }
+        try {
+          while (minedCount < count) {
+            if (abortSignal?.aborted) {
+              stopReason = 'CANCELLED';
+              break;
+            }
+            if (Date.now() - startTime >= softDeadlineMs || loopSignal.aborted) {
+              stopReason = 'MAX_MINING_DURATION_EXCEEDED';
+              break;
+            }
 
           const survival = evaluateSurvivalState(bot, config);
           if (survival.shouldRetreat) {
@@ -856,23 +1014,45 @@ function createMiningTools({ config, memoryManager, logger }) {
           }
 
           try {
-            const digRes = await digBlockReliably(bot, block, config, memoryManager, abortSignal);
+            const digRes = await digBlockReliably(bot, block, config, memoryManager, loopSignal, {
+              targetNames: candidateSet,
+            });
+            if (digRes.extraTargetBreaks > 0) {
+              minedCount += digRes.extraTargetBreaks;
+            }
             if (digRes.broken) {
-              minedCount += 1;
+              if (digRes.reason !== 'Block disappeared before digging') {
+                minedCount += 1;
+              }
               consecutiveFailures = 0;
             } else {
               const key = `${block.position.x},${block.position.y},${block.position.z}`;
               skippedCoords.add(key);
-              markCoordUnreachable(bot, block.position);
+              const isBedrockBlocked = /bedrock/i.test(digRes.reason || '');
+              const cooldownMs = isBedrockBlocked
+                ? 300000
+                : digRes.clearedBlockers > 0
+                  ? 8000
+                  : UNREACHABLE_COOLDOWN_MS;
+              markCoordUnreachable(bot, block.position, cooldownMs);
               consecutiveFailures += 1;
               if (logger) {
                 logger.warn(`Skipping block at (${block.position.x}, ${block.position.y}, ${block.position.z}): ${digRes.reason}`);
               }
             }
           } catch (err) {
+            if (abortSignal?.aborted) {
+              stopReason = 'CANCELLED';
+              break;
+            }
+            if (loopSignal.aborted) {
+              stopReason = 'MAX_MINING_DURATION_EXCEEDED';
+              break;
+            }
             const key = `${block.position.x},${block.position.y},${block.position.z}`;
             skippedCoords.add(key);
-            markCoordUnreachable(bot, block.position);
+            const cooldownMs = /bedrock/i.test(err?.message || '') ? 300000 : UNREACHABLE_COOLDOWN_MS;
+            markCoordUnreachable(bot, block.position, cooldownMs);
             consecutiveFailures += 1;
             if (logger) {
               logger.warn(`Skipping unreachable ${block.name} at (${block.position.x}, ${block.position.y}, ${block.position.z}): ${err.message}`);
@@ -882,6 +1062,12 @@ function createMiningTools({ config, memoryManager, logger }) {
           if (minedCount === 0 && consecutiveFailures >= 6) {
             stopReason = 'NO_REACHABLE_BLOCKS';
             break;
+          }
+        }
+        } finally {
+          clearTimeout(softTimer);
+          if (abortSignal) {
+            abortSignal.removeEventListener('abort', onParentAbort);
           }
         }
 
@@ -1038,8 +1224,11 @@ function createMiningTools({ config, memoryManager, logger }) {
             } catch (toolErr) {
               return { ok: false, errorCode: 'INSUFFICIENT_TOOL_TIER', error: toolErr.message, minedCount };
             }
-            const res = await digBlockReliably(bot, blk, config, memoryManager, abortSignal).catch(() => ({ broken: false }));
-            if (res.broken) minedCount += 1;
+            const res = await digBlockReliably(bot, blk, config, memoryManager, abortSignal, {
+              targetNames: targetSet,
+            }).catch(() => ({ broken: false }));
+            if (res.extraTargetBreaks > 0) minedCount += res.extraTargetBreaks;
+            if (res.broken && res.reason !== 'Block disappeared before digging') minedCount += 1;
           }
           return {
             ok: minedCount > 0,

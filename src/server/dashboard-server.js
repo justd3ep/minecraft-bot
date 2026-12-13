@@ -93,6 +93,12 @@ class DashboardServer {
     this.app.get('/api/state', (_req, res) => {
       res.json({ ok: true, data: this._buildStatePayload() });
     });
+    this.app.get('/api/brain', (_req, res) => {
+      const brain = this.memoryManager?.experienceBrain;
+      res.json({ ok: true, data: brain?.enabled ? {
+        mode: 'observational tabular Q-learning (CPU)', stats: brain.getStats(), curve: brain.getLearningCurve(), skills: brain.listSkills(),
+      } : null });
+    });
 
     this.app.get('/api/memory', (_req, res) => {
       if (!this.memoryManager) return res.json({ ok: true, data: null });

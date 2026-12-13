@@ -34,14 +34,19 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
       const edible = findBestFoodInInventory(bot);
       if (edible) {
         survivalActionRunning = true;
+        const learningId = `auto_eat_${Date.now()}`;
+        emitter.emit('reflex_action', { phase: 'start', id: learningId, tool: 'auto_eat', args: { itemName: edible.name } });
+        let learningResult = { ok: false, errorCode: 'EAT_INTERRUPTED' };
         try {
           await bot.equip(edible, 'hand');
           await bot.consume();
+          learningResult = { ok: true, ate: edible.name };
           logger.debug(`Auto-ate ${edible.name} (food=${bot.food})`);
         } catch (_err) {
           // Ignore interrupted eat attempt
         } finally {
           survivalActionRunning = false;
+          emitter.emit('reflex_action', { phase: 'finish', id: learningId, result: learningResult });
         }
       }
     }

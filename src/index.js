@@ -4,6 +4,7 @@ const { defaultConfig, validateConfig } = require('./utils/config');
 const { createLogger } = require('./utils/logger');
 const { MemoryManager } = require('./memory/memory-manager');
 const { AutoLearner } = require('./memory/auto-learner');
+const { ExperienceBrain } = require('./memory/experience-brain');
 const { SkillLoader } = require('./skills/skill-loader');
 const { BotConnectionManager } = require('./bot/connection');
 const { OpenRouterClient } = require('./ai/openrouter');
@@ -54,7 +55,7 @@ async function createApplication(customConfig = null) {
   });
   const autoLearner = new AutoLearner(config.storage.learningsMdPath, {
     enabled: config.ai.autoLearnEnabled,
-    llmReflectEnabled: config.ai.autoLearnLlmReflect,
+    llmReflectEnabled: config.ai.autoLearnLlmReflect && !(config.learning?.enabled && config.learning.localOnly),
     openrouter,
     logger: logger.childModule('auto-learn'),
   });
@@ -76,6 +77,11 @@ async function createApplication(customConfig = null) {
     getTaskManager: () => taskManager,
     getChatHandler: () => chatHandler,
   });
+  const experienceBrain = new ExperienceBrain({ memoryManager, config,
+    logger: logger.childModule('experience-brain'), getTask: () => taskManager?.activeTask || null });
+  registry.brain = experienceBrain;
+  memoryManager.experienceBrain = experienceBrain;
+  if (experienceBrain.enabled) logger.info('Experience brain enabled: SQLite + CPU Q-learning; diamonds +10, health loss -100/HP, death -10000.');
 
   const toolCaller = new ToolCaller({
     openrouter,
@@ -150,7 +156,17 @@ async function createApplication(customConfig = null) {
   chatHandler.bindTaskUpdates();
 
   let emergencyCooldownUntil = 0;
+  const reflexExperiences = new Map();
+  connectionManager.on('reflex_action', event => experienceBrain._safe(() => {
+    const bot = connectionManager.getBot();
+    if (event.phase === 'start') reflexExperiences.set(event.id, experienceBrain.beginAction(event.tool, event.args, { bot }));
+    else {
+      experienceBrain.finishAction(reflexExperiences.get(event.id), event.result, { bot });
+      reflexExperiences.delete(event.id);
+    }
+  }));
   connectionManager.on('bot_ready', ({ bot, isReconnect }) => {
+    experienceBrain.attachBot(bot);
     chatHandler.attachToBot(bot);
     // Only auto-resume interrupted tasks on mid-session server reconnects (not fresh npm start)
     if (isReconnect && config.minecraft.resumeTasksOnReconnect) {
@@ -162,6 +178,7 @@ async function createApplication(customConfig = null) {
   });
 
   connectionManager.on('disconnected', () => {
+    experienceBrain.detachBot();
     taskManager.pauseCurrentTask('Server connection lost; waiting to reconnect.');
   });
 
@@ -189,14 +206,18 @@ async function createApplication(customConfig = null) {
   });
 
   taskManager.on('task_completed', (task) => {
-    Promise.resolve(autoLearner.observeTaskCompletion(task)).catch((err) => {
+    const reflection = autoLearner.observeTaskCompletion(task);
+    experienceBrain._safe(() => experienceBrain.recordTaskOutcome(task));
+    Promise.resolve(reflection).catch((err) => {
       logger.debug(`Post-task learning error: ${err.message}`);
     });
   });
 
   taskManager.on('task_failed', (task) => {
     autoLearner.observeTaskFailure(task);
+    experienceBrain._safe(() => experienceBrain.recordTaskOutcome(task));
   });
+  taskManager.on('task_cancelled', task => experienceBrain._safe(() => experienceBrain.recordTaskOutcome(task)));
 
   const args = process.argv.slice(2);
   const disableDashboardFlag = args.includes('--no-dashboard') || args.includes('--cli');
@@ -228,6 +249,7 @@ async function createApplication(customConfig = null) {
     memoryManager,
     openrouter,
     autoLearner,
+    experienceBrain,
     skillLoader,
     registry,
     planner,
@@ -257,6 +279,7 @@ async function createApplication(customConfig = null) {
           openrouter,
           memoryManager,
           autoLearner,
+          experienceBrain,
           skillLoader,
           onExit: async () => {
             await appInstance.shutdown();
@@ -279,6 +302,7 @@ async function createApplication(customConfig = null) {
         terminalPrompt.stop();
       }
       taskManager.cancelAllTasks('Application shutting down');
+      experienceBrain.close();
       connectionManager.disconnect();
       if (dashboardServer) {
         await dashboardServer.stop();

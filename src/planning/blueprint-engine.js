@@ -469,8 +469,14 @@ class BlueprintEngine {
       }
     }
 
+    const complete = ordered.length > 0 && failed.length === 0 && verifiedCount === ordered.length;
     return {
-      ok: failed.length === 0 || placed > 0,
+      ok: complete,
+      complete,
+      ...(!complete ? {
+        errorCode: 'BUILD_INCOMPLETE',
+        error: `Build incomplete: ${verifiedCount}/${ordered.length} blocks verified; ${failed.length} placement failures.`,
+      } : {}),
       blueprint: blueprint.name,
       origin: { x: start.x, y: start.y, z: start.z },
       totalPlanned: ordered.length,

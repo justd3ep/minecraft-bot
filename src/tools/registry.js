@@ -1,15 +1,17 @@
 'use strict';
 
 const { compileSchema, parseToolArguments, validateWithSchema } = require('../utils/validation');
+const { stopPathfinder } = require('../bot/plugins');
 
 /**
  * Structured tool registry with JSON Schema validation, timeouts,
  * cancellation checks, and OpenAI/OpenRouter tool definition export.
  */
 class ToolRegistry {
-  constructor({ config, logger } = {}) {
+  constructor({ config, logger, brain = null } = {}) {
     this.config = config;
     this.logger = logger;
+    this.brain = brain;
     this.tools = new Map();
   }
 
@@ -81,6 +83,20 @@ class ToolRegistry {
    * Validate and execute a single tool call with timeout and structured error handling.
    */
   async executeTool(name, rawArgs, context = {}) {
+    if (!this.brain?.enabled) return this._executeTool(name, rawArgs, context);
+    const token = this.brain._safe(() => this.brain.beginAction(name, rawArgs, context));
+    let result;
+    try {
+      result = await this._executeTool(name, rawArgs, { ...context, _experienceParentId: token?.id });
+    } catch (err) {
+      this.brain._safe(() => this.brain.finishAction(token, { ok: false, errorCode: err.code || 'TOOL_EXCEPTION', error: err.message }, context));
+      throw err;
+    }
+    const learning = this.brain._safe(() => this.brain.finishAction(token, result, context));
+    return learning ? { ...result, learning } : result;
+  }
+
+  async _executeTool(name, rawArgs, context = {}) {
     const startTime = Date.now();
     const tool = this.tools.get(name);
     if (!tool) {
@@ -113,6 +129,12 @@ class ToolRegistry {
       };
     }
 
+    if (this.brain?.enabled && (this.brain.dead || context.bot?.health <= (this.config?.safety?.criticalHealthThreshold ?? 5)) &&
+        ['mine_block', 'collect_blocks', 'excavate_pattern', 'place_block', 'edit_structure', 'build_blueprint', 'add_upper_floor'].includes(name)) {
+      return { ok: false, tool: name, errorCode: 'SURVIVAL_EMERGENCY',
+        error: 'Critical health: flee, eat, or defend before resuming resource collection/construction.' };
+    }
+
     const parsed = parseToolArguments(rawArgs);
     if (!parsed.ok) {
       return {
@@ -141,12 +163,37 @@ class ToolRegistry {
       this.config?.safety?.toolExecutionTimeoutMs ||
       45000;
 
+    // Give each tool invocation its own AbortController so timeouts actively
+    // cancel long-running loops (e.g. collect_blocks) instead of leaving zombies.
+    const toolAbortController = new AbortController();
+    const parentSignal = context.abortSignal || null;
+    const onParentAbort = () => toolAbortController.abort();
+    if (parentSignal) {
+      if (parentSignal.aborted) toolAbortController.abort();
+      else parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+    const toolContext = {
+      ...context,
+      abortSignal: toolAbortController.signal,
+    };
+
     let timer = null;
     try {
       const result = await Promise.race([
-        Promise.resolve(tool.execute(validation.value, context)),
+        Promise.resolve(tool.execute(validation.value, toolContext)),
         new Promise((_, reject) => {
           timer = setTimeout(() => {
+            toolAbortController.abort();
+            try {
+              if (context.bot) {
+                stopPathfinder(context.bot);
+                if (typeof context.bot.stopDigging === 'function') {
+                  context.bot.stopDigging();
+                }
+              }
+            } catch (_err) {
+              // Ignore cleanup failures during timeout
+            }
             const err = new Error(`Tool "${name}" timed out after ${timeoutMs}ms.`);
             err.code = 'TOOL_TIMEOUT';
             reject(err);
@@ -174,6 +221,7 @@ class ToolRegistry {
       };
     } catch (err) {
       if (timer) clearTimeout(timer);
+      toolAbortController.abort();
       const elapsedMs = Date.now() - startTime;
       const errorCode = err?.code || 'TOOL_EXECUTION_ERROR';
 
@@ -188,6 +236,10 @@ class ToolRegistry {
         error: err?.message || String(err),
         elapsedMs,
       };
+    } finally {
+      if (parentSignal) {
+        parentSignal.removeEventListener('abort', onParentAbort);
+      }
     }
   }
 }

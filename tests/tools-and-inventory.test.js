@@ -933,3 +933,179 @@ test('scan_structure detects damaged walls, partial roof, and doorway debris; ed
   assert.ok(repairPlan.some((s) => s.title.includes('scan_structure')));
   assert.ok(repairPlan.some((s) => s.title.includes('edit_structure')));
 });
+
+test('collect_blocks clears >3 obstructing deepslate blocks and harvests blocking target diamond ores without skipping', async () => {
+  const cfg = buildConfig({ ALLOW_BLOCK_BREAKING: 'true', MAX_MINING_DURATION_MS: '15000' });
+  const registry = new ToolRegistry({ config: cfg });
+  registry.registerMany(createMiningTools({ config: cfg, memoryManager: null, logger: { warn: () => {}, info: () => {} } }));
+
+  const keyOf = (x, y, z) => `${x},${y},${z}`;
+  const blocks = new Map();
+  const put = (x, y, z, name, type, diggable = true) => {
+    blocks.set(keyOf(x, y, z), {
+      name,
+      type,
+      boundingBox: 'block',
+      diggable,
+      position: new Vec3(x, y, z),
+    });
+  };
+
+  // Bot eyes at (0, 1.62, 0), deep diamond target at (4, 1, 0), front diamond at (3, 1, 0),
+  // obstructed by 4 deepslate blocks along the line of sight!
+  const deepslateChain = [
+    new Vec3(1, 1, 0),
+    new Vec3(2, 1, 0),
+    new Vec3(2, 2, 0),
+    new Vec3(3, 2, 0),
+  ];
+  for (const p of deepslateChain) put(p.x, p.y, p.z, 'deepslate', 1);
+  put(3, 1, 0, 'deepslate_diamond_ore', 56);
+  put(4, 1, 0, 'deepslate_diamond_ore', 56);
+
+  const dug = [];
+  const diamonds = [];
+  const mockBot = {
+    entity: { position: new Vec3(0, 0, 0), eyeHeight: 1.62 },
+    health: 20,
+    food: 20,
+    entities: {},
+    inventory: {
+      slots: new Array(46).fill(null),
+      items: () => (diamonds.length > 0 ? [{ name: 'diamond', count: diamonds.length, slot: 9 }] : []),
+    },
+    registry: {
+      blocksByName: {
+        diamond_ore: { id: 55 },
+        deepslate_diamond_ore: { id: 56 },
+        deepslate: { id: 1 },
+      },
+    },
+    world: {
+      raycast: (_eye, _dir, _maxDist) => {
+        // Return earliest remaining blocker in front of (4, 1, 0), otherwise (4, 1, 0) itself
+        const ordered = [...deepslateChain, new Vec3(3, 1, 0), new Vec3(4, 1, 0)];
+        for (const p of ordered) {
+          const blk = blocks.get(keyOf(p.x, p.y, p.z));
+          if (blk) return blk;
+        }
+        return null;
+      },
+    },
+    blockAt: (p) => blocks.get(keyOf(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z))) || {
+      name: 'air',
+      type: 0,
+      boundingBox: 'empty',
+      position: new Vec3(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)),
+    },
+    findBlocks: () => [new Vec3(4, 1, 0), new Vec3(3, 1, 0)],
+    pathfinder: { goto: async () => {}, setGoal: () => {} },
+    clearControlStates: () => {},
+    setControlState: () => {},
+    lookAt: async () => {},
+    tool: { equipForBlock: async () => {} },
+    dig: async (blk) => {
+      dug.push(blk.name);
+      if (blk.name === 'deepslate_diamond_ore') {
+        diamonds.push(1);
+      }
+      blocks.delete(keyOf(blk.position.x, blk.position.y, blk.position.z));
+    },
+  };
+
+  const res = await registry.executeTool(
+    'collect_blocks',
+    { blockType: 'diamond_ore', count: 2, maxDistance: 24 },
+    { bot: mockBot }
+  );
+
+  assert.equal(res.ok, true);
+  assert.equal(res.minedCount, 2);
+  assert.equal(diamonds.length, 2);
+  assert.ok(dug.filter((n) => n === 'deepslate').length >= 4);
+});
+
+test('ToolRegistry cancels abortSignal and stops digging on timeout; collect_blocks recovers from transient Digging aborted', async () => {
+  const cfg = buildConfig({ TOOL_EXECUTION_TIMEOUT_MS: '80', ALLOW_BLOCK_BREAKING: 'true', MAX_MINING_DURATION_MS: '15000' });
+  const registry = new ToolRegistry({ config: cfg });
+  registry.registerMany(createMiningTools({ config: cfg, memoryManager: null, logger: { warn: () => {}, info: () => {} } }));
+
+  let innerAborted = false;
+  let stopDiggingCalled = false;
+  registry.register({
+    name: 'hang_dig_tool',
+    category: 'mining',
+    timeoutMs: 60,
+    parameters: { type: 'object', properties: {}, additionalProperties: false },
+    async execute(_args, { abortSignal }) {
+      await new Promise((resolve) => {
+        abortSignal.addEventListener(
+          'abort',
+          () => {
+            innerAborted = true;
+            resolve();
+          },
+          { once: true }
+        );
+      });
+      return { ok: true };
+    },
+  });
+
+  const dummyBot = {
+    entity: { position: new Vec3(0, 0, 0), eyeHeight: 1.62 },
+    stopDigging: () => {
+      stopDiggingCalled = true;
+    },
+    pathfinder: { setGoal: () => {} },
+    clearControlStates: () => {},
+  };
+
+  const timeoutRes = await registry.executeTool('hang_dig_tool', {}, { bot: dummyBot });
+  assert.equal(timeoutRes.ok, false);
+  assert.equal(timeoutRes.errorCode, 'TOOL_TIMEOUT');
+  assert.equal(innerAborted, true);
+  assert.equal(stopDiggingCalled, true);
+
+  // Verify collect_blocks retries transient "Digging aborted" once without skipping the diamond ore
+  let digCalls = 0;
+  let broken = false;
+  const retryBot = {
+    entity: { position: new Vec3(0, 0, 0), eyeHeight: 1.62 },
+    health: 20,
+    food: 20,
+    entities: {},
+    targetDigBlock: { name: 'stone' },
+    stopDigging: () => {
+      retryBot.targetDigBlock = null;
+    },
+    inventory: {
+      slots: new Array(46).fill(null),
+      items: () => (broken ? [{ name: 'diamond', count: 1, slot: 9 }] : []),
+    },
+    registry: { blocksByName: { diamond_ore: { id: 55 }, deepslate_diamond_ore: { id: 56 } } },
+    blockAt: (p) =>
+      Math.floor(p.x) === 1 && Math.floor(p.y) === 1 && Math.floor(p.z) === 0 && !broken
+        ? { name: 'deepslate_diamond_ore', type: 56, boundingBox: 'block', diggable: true, position: new Vec3(1, 1, 0) }
+        : { name: 'air', type: 0, boundingBox: 'empty', position: p },
+    findBlocks: () => (broken ? [] : [new Vec3(1, 1, 0)]),
+    pathfinder: { goto: async () => {}, setGoal: () => {} },
+    clearControlStates: () => {},
+    lookAt: async () => {},
+    tool: { equipForBlock: async () => {} },
+    dig: async () => {
+      digCalls += 1;
+      if (digCalls === 1) throw new Error('Digging aborted');
+      broken = true;
+    },
+  };
+
+  const mineRes = await registry.executeTool(
+    'collect_blocks',
+    { blockType: 'diamond_ore', count: 1, maxDistance: 16 },
+    { bot: retryBot }
+  );
+  assert.equal(mineRes.ok, true);
+  assert.equal(mineRes.minedCount, 1);
+  assert.equal(digCalls, 2);
+});

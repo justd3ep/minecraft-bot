@@ -17,6 +17,7 @@ class TerminalPrompt {
     openrouter,
     memoryManager,
     autoLearner,
+    experienceBrain,
     skillLoader,
     onExit,
     input = process.stdin,
@@ -29,6 +30,7 @@ class TerminalPrompt {
     this.openrouter = openrouter;
     this.memoryManager = memoryManager;
     this.autoLearner = autoLearner;
+    this.experienceBrain = experienceBrain || memoryManager?.experienceBrain || null;
     this.skillLoader = skillLoader;
     this.onExit = onExit;
     this.input = input;
@@ -115,7 +117,7 @@ class TerminalPrompt {
     this.printLine('');
     this.printLine('=== Minecraft AI Terminal Prompt ===');
     this.printLine('Type any natural-language instruction (e.g. "collect 16 oak logs and return to base")');
-    this.printLine('Commands: /help  /status  /inv  /stop  /pause  /resume  /rerun  /thoughts  /skills  /learnings  /learn <rule>  /provider  /model  /usage  /say <msg>  /reconnect  /quit');
+    this.printLine('Commands: /help  /status  /inv  /stop  /pause  /resume  /rerun  /thoughts  /skills  /learnings  /brain  /learn <rule>  /provider  /model  /usage  /say <msg>  /reconnect  /quit');
     this.printLine('====================================');
   }
 
@@ -165,6 +167,11 @@ class TerminalPrompt {
     bind(this.autoLearner, 'learned', (entry) => {
       const suffix = entry.reinforced ? ' (reinforced)' : '';
       this.printLine(`[LEARNED][${entry.category}]${suffix} ${entry.text}`);
+    });
+    bind(this.experienceBrain, 'experience', entry => {
+      if (entry.kind === 'workflow') return;
+      this.printLine(`[BRAIN] ${entry.tool}: reward ${entry.reward >= 0 ? '+' : ''}${entry.reward}` +
+        `${entry.diamonds ? ` | earned diamonds +${entry.diamonds}` : ''}${entry.healthLost ? ` | HP lost ${entry.healthLost}` : ''}${entry.deaths ? ' | DEATH' : ''}`);
     });
 
     bind(this.autoLearner, 'task_reviewed', (review) => {
@@ -218,6 +225,7 @@ class TerminalPrompt {
           '  /thoughts           Show recent LLM reasoning and action decisions',
           '  /skills [name]      List loaded Markdown skills (or /skills reload, /skills <name>)',
           '  /learnings          Show saved survival & shortcut lessons from learnings.md',
+          '  /brain [curve|skills] Show persistent experience/Q-learning statistics, curve, or learned skill files',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
           '  /provider [name]    Show or switch active API provider (openrouter | nous)',
           '  /model [id]         Show or switch the exact active model ID',
@@ -228,6 +236,28 @@ class TerminalPrompt {
         ].join('\n')
       );
       return { handled: true, command: 'help' };
+    }
+
+    if (/^\/brain(?:\s|$)/i.test(line)) {
+      const brain = this.experienceBrain;
+      if (!brain?.enabled) {
+        this.printLine('Experience brain is disabled.');
+      } else if (lower === '/brain curve') {
+        const curve = brain.getLearningCurve(12);
+        this.printLine('Learning curve (50-experience batches): batch | actions | reward | diamonds | HP lost | deaths');
+        for (const p of curve) this.printLine(`${p.batch} | ${p.actions} | ${p.reward.toFixed(1)} | ${p.diamonds} | ${p.health_lost} | ${p.deaths}`);
+        if (!curve.length) this.printLine('No experiences yet.');
+      } else if (lower === '/brain skills') {
+        const skills = brain.listSkills();
+        for (const s of skills) this.printLine(`${s.tool_name} ${s.target}: Q=${s.q_value.toFixed(2)}, observations=${s.visits}, HP lost=${s.health_lost}, deaths=${s.deaths} | ${s.skill_path}`);
+        if (!skills.length) this.printLine('No rewarded/harmful skills recorded yet.');
+      } else {
+        const s = brain.getStats();
+        this.printLine(`Experience brain: SQLite + observational Q-learning (CPU) | events ${s.events} | actions ${s.actions} | verified safe progress ${s.safe_actions}`);
+        this.printLine(`Reward ${s.total_reward.toFixed(1)} | diamonds earned ${s.diamonds} | HP lost ${s.health_lost} | deaths ${s.deaths}`);
+        this.printLine(`Generated skill files: ${brain.skillsDir}`);
+      }
+      return { handled: true, command: 'brain' };
     }
 
     if (lower === '/quit' || lower === '/exit' || lower === 'exit' || lower === 'quit') {

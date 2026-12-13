@@ -19,6 +19,41 @@ function makeTestConfig(overrides = {}) {
   });
 }
 
+test('OpenRouter uses configurable low reasoning effort and reports output truncation', async () => {
+  for (const effort of ['low', 'minimal', 'default']) {
+    let body;
+    const cfg = makeTestConfig({ OPENROUTER_REASONING_EFFORT: effort });
+    const client = new OpenRouterClient(cfg, { fetchImpl: async (_, opts) => {
+      body = JSON.parse(opts.body);
+      return { ok: true, status: 200, text: async () => JSON.stringify({
+        choices: [{ finish_reason: 'length', message: { role: 'assistant', content: '', reasoning: 'Thinking' } }],
+        usage: { completion_tokens: 1500, completion_tokens_details: { reasoning_tokens: 1499 } },
+      }) };
+    } });
+    const result = await client.chatCompletion({ messages: [{ role: 'user', content: 'repair house' }] });
+    assert.deepEqual(body.reasoning, effort === 'default' ? undefined : { effort });
+    assert.equal(result.finishReason, 'length');
+    assert.equal(result.usage.reasoningTokens, 1499);
+  }
+  assert.equal(makeTestConfig({ OPENROUTER_REASONING_EFFORT: '' }).openrouter.reasoningEffort, 'low');
+});
+
+test('reasoning context is replayable and per-request minimal effort leaves the configured default intact', async () => {
+  let body;
+  const config = makeTestConfig();
+  const client = new OpenRouterClient(config, { fetchImpl: async (_, opts) => {
+    body = JSON.parse(opts.body);
+    return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{
+      message: { role: 'assistant', content: '', reasoning: 'Continue the same design from these coordinates.' }, finish_reason: 'length',
+    }] }) };
+  } });
+  const result = await client.chatCompletion({ messages: [{ role: 'user', content: 'Build' }], reasoningEffort: 'minimal', maxTokens: 3000 });
+  assert.deepEqual(body.reasoning, { effort: 'minimal' });
+  assert.equal(body.max_tokens, 3000);
+  assert.equal(config.openrouter.reasoningEffort, 'low');
+  assert.equal(result.rawAssistantMessage.reasoning, result.reasoning);
+});
+
 test('OpenRouterClient parses single and multiple tool calls cleanly', async () => {
   const cfg = makeTestConfig();
   const mockFetch = async () => ({
@@ -99,6 +134,24 @@ test('OpenRouterClient flags malformed tool JSON arguments without crashing', as
   assert.equal(res.toolCalls.length, 1);
   assert.equal(res.toolCalls[0].arguments, null);
   assert.match(res.toolCalls[0].parseError, /Malformed JSON/);
+  assert.deepEqual(JSON.parse(res.rawAssistantMessage.tool_calls[0].function.arguments), {});
+});
+
+test('invalid JSON provider errors stop after one request, including with fallback enabled', async () => {
+  const cfg = makeTestConfig({ LLM_FALLBACK_ENABLED: 'true', NOUS_API_KEY: 'test-nous', NOUS_MODEL: 'test-model' });
+  let requests = 0;
+  const client = new OpenRouterClient(cfg, { fetchImpl: async () => {
+    requests += 1;
+    return { ok: false, status: 400, headers: new Map(), text: async () => JSON.stringify({
+      error: { message: 'Provider returned error', metadata: { raw: JSON.stringify({
+        error: { message: '`arguments` must be valid JSON', type: 'invalid_request_error' },
+      }) } },
+    }) };
+  } });
+  await assert.rejects(() => client.chatCompletion({ messages: [{ role: 'user', content: 'repair house' }] }),
+    err => err.code === 'BAD_REQUEST' && !err.retryable);
+  assert.equal(requests, 1);
+  assert.equal(client.getUsageStats().session.requests, 1);
 });
 
 test('OpenRouterClient retries HTTP 429 rate limit with backoff and succeeds', async () => {

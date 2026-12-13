@@ -193,7 +193,7 @@ function createPerceptionTools({ config, memoryManager }) {
       name: 'scan_structure',
       category: 'perception',
       description:
-        'Scan an entire building or house in 3D (auto-detected near centerX/Y/Z or explicit min/max bounds). Returns layer-by-layer ASCII maps, wall/roof completeness %, missing block coordinates, stations (doors/chests/beds), and debris/obstructions.',
+        'Scan a building in 3D. Supplied min/max bounds are always honored; omitted bounds are inferred within the supplied footprint. Returns exact rescanArgs, structured defect coordinates, layer maps, wall/roof completeness, stations, and debris.',
       parameters: {
         type: 'object',
         properties: {
@@ -232,6 +232,7 @@ function createPerceptionTools({ config, memoryManager }) {
           };
         } else {
           const detected = detectStructureBounds(bot, {
+            ...args,
             centerX: args.centerX,
             centerY: args.centerY,
             centerZ: args.centerZ,
@@ -240,10 +241,25 @@ function createPerceptionTools({ config, memoryManager }) {
           if (!detected.ok) {
             return detected;
           }
-          bounds = detected.bounds;
+          bounds = { ...detected.bounds };
+          for (const key of ['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ']) {
+            if (args[key] !== undefined) bounds[key] = args[key];
+          }
         }
 
-        return scanStructureRegion(bot, bounds, { maxLayers: args.maxLayers ?? 8 });
+        for (const [min, max, limit] of [['minX', 'maxX', 24], ['minY', 'maxY', 16], ['minZ', 'maxZ', 24]]) {
+          if (bounds[min] > bounds[max] || bounds[max] - bounds[min] + 1 > limit) {
+            return { ok: false, errorCode: 'INVALID_STRUCTURE_BOUNDS',
+              error: `Invalid ${min}/${max}: supply ordered bounds spanning at most ${limit} blocks.`, bounds };
+          }
+        }
+        const result = scanStructureRegion(bot, bounds, { maxLayers: args.maxLayers ?? 8 });
+        return {
+          ...result,
+          boundsSource: hasExplicitBounds ? 'explicit' : Object.keys(args).some(key => /^(min|max)[XYZ]$/.test(key)) ? 'mixed' : 'detected',
+          inferredBounds: Object.keys(bounds).filter(key => args[key] === undefined),
+          rescanArgs: { minX: bounds.minX, maxX: bounds.maxX, minY: bounds.minY, maxY: bounds.maxY, minZ: bounds.minZ, maxZ: bounds.maxZ },
+        };
       },
     },
     {

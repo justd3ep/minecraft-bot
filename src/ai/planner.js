@@ -1,6 +1,8 @@
 'use strict';
 
 const { buildSystemPrompt, buildContextPrompt, buildDecompositionPrompt } = require('./prompts');
+const { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue, isVerifiedBlueprint } = require('./objective');
+const { recordAdditionTargets, verifyAdditions } = require('../planning/addition-verifier');
 
 /**
  * High-level LLM planner: decomposes natural-language instructions into
@@ -139,7 +141,9 @@ class Planner {
           : '';
       const updateLines = [
         `CYCLE UPDATE (step ${task.currentStep + 1}/${Math.max(1, task.plan.length)}):`,
+        `CURRENT OBJECTIVE: "${task.instruction}"`,
         checklistSummary,
+        memoryContext?.experienceBrain ? `EXPERIENCE BRAIN (observed evidence; adapt to current state): ${JSON.stringify(memoryContext.experienceBrain)}` : '',
         stateSnapshot
           ? `Pos: ${JSON.stringify(stateSnapshot.position)}, HP: ${stateSnapshot.health}/20, Food: ${stateSnapshot.food}/20, Equipped: ${JSON.stringify(stateSnapshot.equipped || {})}, Inventory: ${JSON.stringify(stateSnapshot.inventoryCounts || {})}`
           : '',
@@ -169,26 +173,80 @@ class Planner {
       maxToolCalls: this.config.ai.maxToolCallsPerCycle,
       onToolResult: async (event) => {
         task.progress = task.progress || {};
-        if (['edit_structure', 'build_blueprint', 'place_block', 'mine_block', 'excavate_pattern'].includes(event.toolCall.name)) {
+        // Runtime tool intent covers arbitrary object names without maintaining
+        // a separate list of every structure a player could request.
+        if (!getTaskStructureObjective(task)) {
+          if (event.toolCall.name === 'build_blueprint') task.progress.inferredConstruction = 'build';
+          if (event.toolCall.name === 'place_block' || (event.toolCall.name === 'edit_structure' &&
+              event.toolCall.arguments?.operations?.some(op => op.op !== 'clear'))) task.progress.inferredConstruction = 'modify';
+        }
+        if (['edit_structure', 'add_upper_floor', 'build_blueprint', 'place_block', 'mine_block', 'excavate_pattern'].includes(event.toolCall.name)) {
           task.progress.structureVerification = null;
+          task.progress.buildVerification = null;
+          task.progress.additionVerification = null;
+        }
+        if (getTaskStructureObjective(task) === 'modify') {
+          recordAdditionTargets(task, event.toolCall, event.result, bot);
+        }
+        if (event.toolCall.name === 'build_blueprint' && isVerifiedBlueprint(event.result)) {
+          task.progress.buildVerification = {
+            totalPlanned: event.result.totalPlanned,
+            verifiedCount: event.result.verifiedCount,
+            origin: event.result.origin,
+          };
+        }
+        if (['build_blueprint', 'edit_structure', 'add_upper_floor', 'place_block'].includes(event.toolCall.name) &&
+            (event.result.placed > 0 || event.result.placedCount > 0 || event.result.clearedCount > 0 || event.result.placedBlock)) {
+          task.progress.constructionChanged = true;
+          task.progress.structureEditCount = (task.progress.structureEditCount || 0) + 1;
         }
         if (event.toolCall.name === 'scan_structure') {
+          if (event.result.ok && task.progress.additionBaseY === undefined) {
+            task.progress.additionBaseY = event.result.bounds?.min?.y;
+          }
           task.progress.structureVerification = event.result.ok ? event.result.damageReport : null;
+          if (event.result.ok && event.result.damageReport?.isIntact && task.progress.constructionChanged) {
+            task.progress.buildVerification = { scannedIntact: true, bounds: event.result.bounds };
+          }
         }
         if (onToolResult) await onToolResult(event);
       },
       onThought,
     });
 
-    const repairObjective = /\b(fix|repair|patch|finish|restore)\b/i.test(task.instruction) &&
-      /\b(house|building|structure|shelter|roof|walls?|cottage)\b/i.test(task.instruction);
-    if (repairObjective && cycleResult.status === 'completed' && !task.progress?.structureVerification?.isIntact) {
-      cycleResult.status = 'budget_exhausted';
-      cycleResult.finalText = 'Structure repair has not been verified.';
-      cycleResult.messages.push({
-        role: 'user',
-        content: 'Repair completion is not verified. Scan the full target structure after the latest edits. Address confirmed defects and missing materials; do not claim the house is fine without evidence. Preserve intentional openings and roof design.',
-      });
+    if (getTaskStructureObjective(task) === 'modify') {
+      task.progress ||= {};
+      verifyAdditions(task, bot);
+    }
+    const completionIssue = getStructureCompletionIssue(task);
+    if (completionIssue && cycleResult.status === 'completed') {
+      task.progress ||= {};
+      const editCount = task.progress.structureEditCount || 0;
+      if (!cycleResult.executedTools?.length) {
+        cycleResult.status = 'blocked';
+        cycleResult.errorCode = 'NO_PROGRESS';
+        cycleResult.finalText = `${completionIssue} ${cycleResult.finalText || 'No construction result was returned.'}`;
+      } else {
+        task.progress.unverifiedStructureAnswers = task.progress.lastUnverifiedEditCount === editCount
+          ? (task.progress.unverifiedStructureAnswers || 0) + 1 : 1;
+        task.progress.lastUnverifiedEditCount = editCount;
+        if (task.progress.unverifiedStructureAnswers >= 2) {
+          cycleResult.status = 'blocked';
+          cycleResult.errorCode = 'NO_PROGRESS';
+          cycleResult.finalText = `${completionIssue} Repeated completion answers without construction progress.`;
+        } else {
+          cycleResult.status = 'budget_exhausted';
+          cycleResult.finalText = completionIssue;
+          cycleResult.messages.push({ role: 'user', content: getTaskStructureObjective(task) === 'modify'
+            ? 'The requested additions are not complete. Use the observed geometry and your chosen design to gather/craft missing materials and execute the next small blueprint or edit batch. Cover every requested component. Verify the new target blocks; a scan of the old structure is not evidence that additions exist. Adapt the design or report the exact blocker when necessary.'
+            : getTaskStructureObjective(task) === 'repair'
+            ? 'The repair is not complete. Movement, scans, and checklist success do not repair blocks. Use the last scan bounds, matching palette, and defect coordinates to gather/craft needed materials and execute edit_structure, then scan the SAME full bounds to verify. Do not restart discovery. If safe repair is blocked, state the exact blocker.'
+            : 'The build objective is not complete. Inspection, material gathering, and narration do not complete a house. Execute build_blueprint at the selected site and check totalPlanned, verifiedCount, and failedCount; alternatively verify actual structure edits with a full scan. If the site/design is ambiguous, report the exact missing detail.' });
+        }
+      }
+    } else if (!completionIssue && task.progress) {
+      delete task.progress.unverifiedStructureAnswers;
+      delete task.progress.lastUnverifiedEditCount;
     }
 
     return cycleResult;
@@ -230,7 +288,14 @@ class Planner {
       ((lower.includes('house') || lower.includes('roof') || lower.includes('wall') || lower.includes('shelter')) &&
         (lower.includes('finish') || lower.includes('complete') || lower.includes('check') || lower.includes('inspect')));
 
-    if (lower.includes('armor') || lower.includes('smelt') || lower.includes('ingot')) {
+    if (getStructureObjective(instruction) === 'modify') {
+      steps.push(
+        { title: 'Inspect existing structure and choose addition coordinates', type: 'inspect' },
+        { title: 'Gather or craft matching materials for all requested additions', type: 'gather' },
+        { title: 'Execute requested additions through blueprint/edit batches', type: 'build' },
+        { title: 'Verify every requested component at its intended coordinates', type: 'verify' }
+      );
+    } else if (lower.includes('armor') || lower.includes('smelt') || lower.includes('ingot')) {
       steps.push(
         { title: 'Check crafting and smelting dependencies', type: 'craft' },
         { title: 'Gather missing raw ores, stone, and fuel', type: 'gather' },

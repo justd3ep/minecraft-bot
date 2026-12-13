@@ -1,0 +1,389 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const EventEmitter = require('events');
+const { HOSTILE_MOB_TYPES } = require('../utils/safety');
+const { redactSecrets } = require('../utils/logger');
+const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObjective } = require('../ai/objective');
+
+const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
+const STOP_WORDS = new Set(['the', 'and', 'this', 'that', 'with', 'from', 'then', 'please', 'now', 'again', 'into', 'your']);
+function tokens(text) {
+  const lower = String(text || '').toLowerCase();
+  return [...new Set(`${lower} ${lower.replace(/_/g, ' ')}`.split(/[^a-z_]+/).flatMap(word => {
+    if (word.length < 3 || STOP_WORDS.has(word)) return [];
+    return [word, word.replace(/(?:ing|ed|s)$/, '')];
+  }).filter(Boolean))].slice(0, 30);
+}
+
+function captureLearningState(bot) {
+  if (!bot?.entity) return null;
+  const inventory = {};
+  for (const item of bot.inventory?.items?.() || []) inventory[item.name] = (inventory[item.name] || 0) + item.count;
+  const p = bot.entity.position;
+  const hostiles = Object.values(bot.entities || {}).filter(e => e !== bot.entity && e.position &&
+    (e.type === 'hostile' || HOSTILE_MOB_TYPES.has(e.name)) && p.distanceTo?.(e.position) < 20)
+    .map(e => e.name).slice(0, 5);
+  return { health: Number.isFinite(bot.health) ? bot.health : 20, food: Number.isFinite(bot.food) ? bot.food : 20,
+    dimension: bot.game?.dimension || 'overworld', position: { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) },
+    inventory, heldItem: bot.heldItem?.name || null,
+    armor: [5, 6, 7, 8].map(slot => bot.inventory?.slots?.[slot]?.name || null),
+    offHand: bot.inventory?.slots?.[45]?.name || null, hostiles };
+}
+
+function contextFor(state, critical = 5) {
+  if (!state) return 'unspawned';
+  const health = state.health <= critical ? 'critical' : state.health < 16 ? 'hurt' : 'healthy';
+  const tier = ['netherite', 'diamond', 'iron', 'stone', 'wooden'].find(t => state.inventory[`${t}_pickaxe`]) || 'none';
+  return [state.dimension, Math.floor(state.position.x / 16), Math.floor(state.position.z / 16), health,
+    state.food < 10 ? 'hungry' : 'fed', state.hostiles.length ? 'hostiles' : 'clear', tier,
+    (state.armor || []).filter(Boolean).join(',') || 'unarmored', state.offHand || 'empty-offhand'].join('|');
+}
+
+/** Persistent, observational tabular Q-learning. It never trains the remote LLM
+ * or performs random/risky actions to collect training data. */
+class ExperienceBrain extends EventEmitter {
+  constructor({ memoryManager, config = {}, logger, getTask = () => null, now = Date.now } = {}) {
+    super();
+    this.memory = memoryManager;
+    this.db = memoryManager.db;
+    this.config = config;
+    this.logger = logger;
+    this.getTask = getTask;
+    this.now = now;
+    this.enabled = config.learning?.enabled !== false;
+    this.scope = `${config.minecraft?.host || 'local'}:${config.minecraft?.port || 25565}/${config.minecraft?.username || 'bot'}`;
+    this.sessionId = crypto.randomUUID();
+    this.skillsDir = path.resolve(config.storage?.brainSkillsDir || './data/brain-skills');
+    this.active = new Map();
+    this.lastState = null;
+    this.lastAction = null;
+    this.dead = false;
+    this.sequence = 0;
+    this.attached = null;
+    this.listeners = [];
+    if (this.enabled) {
+      if (config.learning?.writeSkills !== false) fs.mkdirSync(this.skillsDir, { recursive: true });
+      this.db.prepare('INSERT OR IGNORE INTO brain_metrics(scope) VALUES (?)').run(this.scope);
+    }
+  }
+
+  _clean(value) { return redactSecrets(value, [this.config.openrouter?.apiKey, this.config.nous?.apiKey].filter(Boolean)); }
+  _safe(fn) {
+    try { return fn(); } catch (err) { this.logger?.warn(`Experience learning failed: ${err.message}`); return null; }
+  }
+
+  attachBot(bot) {
+    this.detachBot();
+    if (!this.enabled || !bot?.on) return;
+    this.attached = bot;
+    this.lastState = captureLearningState(bot);
+    this.dead = false;
+    let lastSample = 0;
+    const bind = (event, fn) => { bot.on(event, fn); this.listeners.push([event, fn]); };
+    bind('health', () => this._safe(() => this.observeState(bot)));
+    bind('death', () => this._safe(() => this.observeDeath(bot)));
+    bind('respawn', () => { this.dead = false; this.lastState = captureLearningState(bot); this.lastAction = null; });
+    bind('physicsTick', () => {
+      if (this.now() - lastSample < 1000) return;
+      lastSample = this.now();
+      this._safe(() => this.observeState(bot));
+    });
+    bind('end', () => this.detachBot());
+  }
+
+  detachBot() {
+    for (const [event, fn] of this.listeners) this.attached?.removeListener?.(event, fn);
+    this.listeners = [];
+    this.attached = null;
+    this.lastState = null;
+  }
+
+  _attribution() {
+    const current = [...this.active.values()].reverse().find(action => !action.hasChildren && action.name !== 'run_checklist');
+    return current || (this.lastAction && this.now() - this.lastAction.finishedAt < 5000 ? this.lastAction : null);
+  }
+
+  observeState(bot) {
+    if (!this.enabled || this.closed) return;
+    const after = captureLearningState(bot), before = this.lastState;
+    if (!after) return;
+    this.lastState = after;
+    if (!before || this.dead) return;
+    const healthLoss = Math.max(0, before.health - after.health);
+    const diamondChange = (after.inventory.diamond || 0) - (before.inventory.diamond || 0);
+    if (!healthLoss && !diamondChange) return;
+    const attributed = this._attribution();
+    if (attributed && healthLoss) attributed.healthLoss += healthLoss;
+    const critical = this.config.safety?.criticalHealthThreshold ?? 5;
+    const reward = healthLoss ? -100 * healthLoss - (before.health > critical && after.health <= critical ? 1000 : 0) : 0;
+    this._record({ kind: healthLoss ? 'health_loss' : 'inventory_change', toolName: attributed?.name || 'idle',
+      actionKey: attributed?.actionKey || 'idle', contextKey: attributed?.contextKey || contextFor(before, critical),
+      task: attributed?.task || this.getTask(), args: attributed?.args || {}, before, after, reward, healthLoss,
+      target: attributed?.target || '',
+      outcome: { observedHealthLoss: healthLoss, diamondInventoryChange: diamondChange,
+        attribution: attributed ? 'observed during/shortly after action; causation is not proven' : 'idle/world event' },
+    });
+  }
+
+  observeDeath(bot) {
+    if (!this.enabled || this.closed || this.dead) return;
+    this.observeState(bot);
+    let state = captureLearningState(bot) || this.lastState;
+    const attributed = this._attribution();
+    // A death notification can arrive before the final zero-health packet.
+    if (state?.health > 0) {
+      const terminal = { ...state, health: 0 };
+      if (attributed) attributed.healthLoss += state.health;
+      this._record({ kind: 'health_loss', toolName: attributed?.name || 'idle', actionKey: attributed?.actionKey || 'idle',
+        contextKey: attributed?.contextKey || contextFor(state), task: attributed?.task || this.getTask(),
+        target: attributed?.target || '', args: attributed?.args || {}, before: state, after: terminal,
+        reward: -100 * state.health - (state.health > (this.config.safety?.criticalHealthThreshold ?? 5) ? 1000 : 0),
+        healthLoss: state.health, outcome: { terminalHealthConfirmedByDeath: true } });
+      state = terminal;
+      this.lastState = terminal;
+    }
+    this.dead = true;
+    if (attributed) attributed.deaths++;
+    this._record({ kind: 'death', toolName: attributed?.name || 'idle', actionKey: attributed?.actionKey || 'idle',
+      contextKey: attributed?.contextKey || contextFor(state), task: attributed?.task || this.getTask(),
+      args: attributed?.args || {}, before: state, after: state, reward: -10000, deaths: 1,
+      target: attributed?.target || '',
+      outcome: { deadly: true, attribution: 'observed association, not proof of cause' } });
+  }
+
+  beginAction(name, args, context = {}) {
+    if (!this.enabled || this.closed) return null;
+    this.observeState(context.bot);
+    const before = captureLearningState(context.bot);
+    const safeArgs = this._clean(args || {});
+    const rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
+    const target = typeof rawTarget === 'string' || typeof rawTarget === 'number' ? String(rawTarget).slice(0, 120) : '';
+    const token = { id: crypto.randomUUID(), name, args: safeArgs, target, before, task: context.task || this.getTask(),
+      contextKey: contextFor(before, this.config.safety?.criticalHealthThreshold), actionKey: `${name}:${target}`,
+      healthLoss: 0, deaths: 0, hasChildren: false, startedAt: this.now() };
+    const parent = this.active.get(context._experienceParentId);
+    if (parent) parent.hasChildren = true;
+    this.active.set(token.id, token);
+    return token;
+  }
+
+  finishAction(token, result, context = {}) {
+    if (!token || !this.enabled) return;
+    if (token.finalized) return token.receipt;
+    this.observeState(context.bot);
+    const after = captureLearningState(context.bot);
+    this.active.delete(token.id);
+    token.finishedAt = this.now();
+    if (!token.hasChildren && token.name !== 'run_checklist') this.lastAction = token;
+    const wrapper = token.hasChildren || token.name === 'run_checklist';
+    const mining = ['collect_blocks', 'mine_block', 'excavate_pattern'].includes(token.name);
+    const diamondOre = /(?:^|_)diamond_ore$/.test(result?.minedBlock || result?.blockType || token.args.blockType || '');
+    const mined = result?.minedCount || (result?.ok && result?.minedBlock ? 1 : 0);
+    const gain = Math.max(0, (after?.inventory.diamond || 0) - (token.before?.inventory.diamond || 0));
+    // Transfers, pickups, wrappers, and claimed mining without an inventory gain
+    // cannot mint reward. Mining credit is capped by verified harvested ore.
+    const diamonds = !wrapper && mining && diamondOre ? Math.min(gain, Math.max(0, mined) * 4) : 0;
+    const harmless = !token.healthLoss && !token.deaths;
+    const moved = after?.position && token.before?.position &&
+      Math.hypot(after.position.x - token.before.position.x, after.position.y - token.before.position.y, after.position.z - token.before.position.z) >= 1;
+    const verifiedProgress = result?.ok && !result.partial && !result.failedCount && (
+      result.placedCount > 0 || result.placed > 0 || result.placedBlock || result.minedCount > 0 || result.minedBlock ||
+      result.crafted || result.smelted || result.ate || result.arrivedAt || result.verification?.complete ||
+      result.equipped || result.unequipped || result.deposited || result.withdrawn || moved);
+    const transfer = ['retrieve_items', 'store_items', 'drop_items', 'collect_items'].includes(token.name);
+    const controlError = ['CANCELLED', 'BOT_NOT_SPAWNED'].includes(result?.errorCode);
+    const reward = wrapper || controlError ? 0 : !harmless ? 0 : result?.ok === false ? -2
+      : Math.min(25, diamonds * 10) + (verifiedProgress && !transfer ? 1 : 0);
+    const id = this._record({ eventKey: `action:${this.sessionId}:${token.id}`, kind: wrapper ? 'wrapper' : 'action',
+      toolName: token.name, actionKey: token.actionKey, contextKey: token.contextKey, target: token.target,
+      task: token.task, args: token.args, before: token.before, after, reward, diamonds,
+      isAction: !wrapper, safeSuccess: !wrapper && harmless && Boolean(verifiedProgress),
+      outcome: { ...this._clean(result || {}), observedHealthLoss: token.healthLoss, observedDeaths: token.deaths },
+      updatePolicy: !wrapper && !controlError,
+    });
+    token.finalized = true;
+    token.receipt = { experienceId: id, reward, diamondsEarned: diamonds, healthLost: token.healthLoss, deaths: token.deaths,
+      health: after?.health ?? null, food: after?.food ?? null, position: after?.position || null, dead: this.dead,
+      safety: token.healthLoss || token.deaths ? 'harmful: prioritize survival over resources' : 'no health loss observed' };
+    return token.receipt;
+  }
+
+  _record(event) {
+    const now = new Date(this.now()).toISOString();
+    const task = event.task || {};
+    const state = event.before || event.after;
+    const contextKey = event.contextKey || contextFor(state);
+    const actionKey = event.actionKey || event.toolName;
+    const eventKey = event.eventKey || `${this.sessionId}:${++this.sequence}`;
+    const instruction = this._clean(String(task.instruction || ''));
+    const data = { event_key: eventKey, scope: this.scope, session_id: this.sessionId, task_id: task.id || null,
+      instruction, kind: event.kind, tool_name: event.toolName, context_key: contextKey, action_key: actionKey,
+      args_json: JSON.stringify(this._clean(event.args || {})), before_json: JSON.stringify(event.before || {}),
+      after_json: JSON.stringify(event.after || {}), outcome_json: JSON.stringify(this._clean(event.outcome || {})),
+      reward: event.reward || 0, diamonds: event.diamonds || 0, health_loss: event.healthLoss || 0,
+      deaths: event.deaths || 0, is_action: event.isAction ? 1 : 0, safe_success: event.safeSuccess ? 1 : 0, created_at: now };
+    const insert = this.db.transaction(() => {
+      const metrics = this.getStats();
+      const inserted = this.db.prepare(`INSERT OR IGNORE INTO brain_experiences
+        (event_key,scope,scope_index,session_id,task_id,instruction,kind,tool_name,context_key,action_key,args_json,before_json,after_json,outcome_json,reward,diamonds,health_loss,deaths,is_action,safe_success,created_at)
+        VALUES (@event_key,@scope,@scope_index,@session_id,@task_id,@instruction,@kind,@tool_name,@context_key,@action_key,@args_json,@before_json,@after_json,@outcome_json,@reward,@diamonds,@health_loss,@deaths,@is_action,@safe_success,@created_at)`)
+        .run({ ...data, scope_index: metrics.events + 1 });
+      if (!inserted.changes) return null;
+      this.db.prepare(`UPDATE brain_metrics SET events=events+1, actions=actions+@is_action,
+        safe_actions=safe_actions+(@safe_success*@is_action), diamonds=diamonds+@diamonds, health_lost=health_lost+@health_loss,
+        deaths=deaths+@deaths,total_reward=total_reward+@reward WHERE scope=@scope`).run(data);
+      const harmState = event.after || event.before;
+      if ((data.health_loss || data.deaths) && harmState?.position) {
+        this.db.prepare(`INSERT INTO brain_hazards(scope,dimension,cell_x,cell_z,tool_name,health_lost,deaths,last_seen_at)
+          VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(scope,dimension,cell_x,cell_z,tool_name) DO UPDATE SET
+          health_lost=health_lost+excluded.health_lost,deaths=deaths+excluded.deaths,last_seen_at=excluded.last_seen_at`)
+          .run(this.scope, harmState.dimension, Math.floor(harmState.position.x / 16), Math.floor(harmState.position.z / 16),
+            data.tool_name, data.health_loss, data.deaths, now);
+      }
+      if (event.updatePolicy !== false && event.kind !== 'inventory_change') this._updateValue(event, data, state);
+      return inserted.lastInsertRowid;
+    });
+    const id = insert();
+    if (id && (event.reward || event.healthLoss || event.deaths || event.policyReward)) {
+      this._writeSkill(contextKey, actionKey);
+      this.emit('experience', { experienceId: id, kind: event.kind, tool: event.toolName,
+        reward: data.reward, diamonds: data.diamonds, healthLost: data.health_loss, deaths: data.deaths });
+    }
+    return id;
+  }
+
+  _updateValue(event, data, state) {
+    const previous = this.db.prepare('SELECT * FROM brain_action_values WHERE scope=? AND context_key=? AND action_key=?')
+      .get(this.scope, data.context_key, data.action_key);
+    const nextContext = contextFor(event.after, this.config.safety?.criticalHealthThreshold);
+    const next = this.db.prepare('SELECT MAX(q_value) AS value FROM brain_action_values WHERE scope=? AND context_key=? AND health_lost=0 AND deaths=0')
+      .get(this.scope, nextContext)?.value || 0;
+    const reward = event.policyReward ?? data.reward;
+    const riskHealth = event.policyHealthLoss ?? data.health_loss;
+    const riskDeaths = event.policyDeaths ?? data.deaths;
+    let q = (previous?.q_value || 0) + 0.2 * (reward + (riskHealth || riskDeaths ? 0 : 0.8 * Math.max(0, next)) - (previous?.q_value || 0));
+    const healthLost = (previous?.health_lost || 0) + riskHealth;
+    const deaths = (previous?.deaths || 0) + riskDeaths;
+    if (healthLost || deaths) q = Math.min(0, q); // Resource bonuses cannot promote known harmful behavior.
+    const p = state?.position || { x: 0, z: 0 };
+    this.db.prepare(`INSERT INTO brain_action_values
+      (scope,context_key,action_key,tool_name,target,dimension,cell_x,cell_z,visits,safe_successes,failures,diamonds,health_lost,deaths,total_reward,q_value,instruction,args_json,last_seen_at)
+      VALUES (@scope,@context_key,@action_key,@tool_name,@target,@dimension,@cell_x,@cell_z,1,@safe_success,@failure,@diamonds,@risk_health,@risk_deaths,@value_reward,@q,@instruction,@args_json,@created_at)
+      ON CONFLICT(scope,context_key,action_key) DO UPDATE SET visits=visits+1,safe_successes=safe_successes+excluded.safe_successes,
+        failures=failures+excluded.failures,diamonds=diamonds+excluded.diamonds,health_lost=health_lost+excluded.health_lost,deaths=deaths+excluded.deaths,
+        total_reward=total_reward+excluded.total_reward,q_value=excluded.q_value,instruction=excluded.instruction,args_json=excluded.args_json,last_seen_at=excluded.last_seen_at`)
+      .run({ ...data, target: event.target || '', dimension: state?.dimension || 'overworld',
+        cell_x: Math.floor(p.x / 16), cell_z: Math.floor(p.z / 16), failure: event.outcome?.ok === false ? 1 : 0,
+        risk_health: riskHealth, risk_deaths: riskDeaths, value_reward: reward, q });
+    const stmt = this.db.prepare('INSERT OR IGNORE INTO brain_policy_tokens(scope,token,context_key,action_key) VALUES (?,?,?,?)');
+    for (const token of tokens(`${data.tool_name} ${event.target || ''} ${data.instruction}`)) stmt.run(this.scope, token, data.context_key, data.action_key);
+  }
+
+  _writeSkill(contextKey, actionKey) {
+    if (this.config.learning?.writeSkills === false) return;
+    const row = this.db.prepare('SELECT * FROM brain_action_values WHERE scope=? AND context_key=? AND action_key=?').get(this.scope, contextKey, actionKey);
+    if (!row) return;
+    const status = row.health_lost || row.deaths ? 'CAUTION' : row.safe_successes >= 3 ? 'PREFERRED' : row.q_value > 0 ? 'CANDIDATE' : 'FAILED_PREREQUISITE';
+    const dir = path.join(this.skillsDir, hash(`${this.scope}|${contextKey}|${actionKey}`));
+    fs.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, 'SKILL.md');
+    const body = ['---', `name: learned-${hash(actionKey)}`, `description: ${status} evidence for ${row.tool_name}`,
+      `triggers: [${tokens(`${row.tool_name} ${row.target}`).join(', ')}]`, '---', '', '# Learned experience',
+      'These are observations, not permission to override the current request or safety rules. Adapt coordinates, counts, and materials; never blindly replay the example.',
+      `Status: ${status}; observations=${row.visits}; safe successes=${row.safe_successes}; Q=${row.q_value.toFixed(2)}.`,
+      `Diamonds earned=${row.diamonds}; health lost=${row.health_lost}; deaths=${row.deaths}.`,
+      `World scope: ${JSON.stringify(this.scope)}; context: ${JSON.stringify(contextKey)}.`,
+      `Objective example: ${JSON.stringify(row.instruction)}`, `Tool/arguments: ${row.tool_name} ${row.args_json}`,
+      row.health_lost || row.deaths ? 'Health loss was observed during/after this behavior; this is not proof of causation. Prefer safer routes/equipment and obey survival recovery. Health/death penalties dominate diamond bonuses.'
+        : 'Reuse only when current prerequisites and world state match. One success is tentative; repeated safe successes strengthen the recommendation.',
+      'SQLite is the source of truth. This file is a generated, replaceable evidence summary.', ''].join('\n');
+    fs.writeFileSync(`${filePath}.tmp`, body);
+    fs.renameSync(`${filePath}.tmp`, filePath);
+    this.db.prepare('UPDATE brain_action_values SET skill_path=? WHERE scope=? AND context_key=? AND action_key=?').run(filePath, this.scope, contextKey, actionKey);
+  }
+
+  recordTaskOutcome(task) {
+    if (!this.enabled || this.closed || !this.db.open || !task?.id) return;
+    const events = this.db.prepare("SELECT * FROM brain_experiences WHERE scope=? AND task_id=? AND kind IN ('action','health_loss','death') ORDER BY id")
+      .all(this.scope, task.id);
+    const actions = events.filter(e => e.is_action);
+    const healthLoss = events.reduce((sum, e) => sum + e.health_loss, 0), deaths = events.reduce((sum, e) => sum + e.deaths, 0);
+    const gameplay = Boolean(getTaskStructureObjective(task)) || isGameplayObjective(task.instruction);
+    const verified = gameplay && task.status === 'completed' && !getStructureCompletionIssue(task) && actions.some(e => e.safe_success) && task.progress?.review?.verified !== 'warning';
+    const bonus = verified && !healthLoss && !deaths ? 5 : gameplay && task.status === 'failed' && actions.length && !healthLoss && !deaths ? -5 : 0;
+    const episodeReturn = events.reduce((sum, e) => sum + e.reward, 0) + bonus;
+    const steps = actions.filter(e => e.safe_success || JSON.parse(e.outcome_json).ok === false)
+      .map(e => ({ tool: e.tool_name, args: JSON.parse(e.args_json), ok: JSON.parse(e.outcome_json).ok }));
+    const signature = tokens(task.instruction).sort().join('-');
+    return this._record({ eventKey: `task:${this.scope}:${task.id}:${task.status}`, kind: 'workflow', toolName: 'workflow',
+      actionKey: `workflow:${hash(`${signature}|${steps.map(s => s.tool).join('>')}`)}`, task, args: { steps },
+      before: actions[0] ? JSON.parse(actions[0].before_json) : null,
+      after: actions.at(-1) ? JSON.parse(actions.at(-1).after_json) : null,
+      reward: bonus, policyReward: verified ? episodeReturn : Math.min(-5, episodeReturn), policyHealthLoss: healthLoss, policyDeaths: deaths,
+      updatePolicy: gameplay && actions.length > 0,
+      safeSuccess: verified && !healthLoss && !deaths, outcome: { ok: verified, status: task.status, episodeReturn, steps },
+    });
+  }
+
+  getStats() {
+    return this.db.prepare('SELECT * FROM brain_metrics WHERE scope=?').get(this.scope) ||
+      { events: 0, actions: 0, safe_actions: 0, diamonds: 0, health_lost: 0, deaths: 0, total_reward: 0 };
+  }
+
+  close() {
+    if (this.closed) return;
+    for (const token of [...this.active.values()].reverse()) {
+      this._safe(() => this.finishAction(token, { ok: false, errorCode: 'CANCELLED', error: 'Application stopped.' }, { bot: this.attached }));
+    }
+    const task = this.getTask();
+    if (task && !['completed', 'failed', 'cancelled'].includes(task.status)) {
+      this._safe(() => this.recordTaskOutcome({ ...task, status: 'cancelled' }));
+    }
+    this.detachBot();
+    this.closed = true;
+  }
+
+  listSkills(limit = 15) {
+    return this.db.prepare(`SELECT tool_name,target,visits,safe_successes,q_value,health_lost,deaths,skill_path
+      FROM brain_action_values WHERE scope=? AND skill_path IS NOT NULL ORDER BY last_seen_at DESC LIMIT ?`).all(this.scope, limit);
+  }
+
+  getLearningCurve(limit = 20) {
+    return this.db.prepare(`SELECT CAST((scope_index-1)/50 AS INTEGER)+1 AS batch,COUNT(*) AS experiences,
+      SUM(is_action) AS actions,SUM(safe_success*is_action) AS safe_actions,SUM(reward) AS reward,
+      SUM(diamonds) AS diamonds,SUM(health_loss) AS health_lost,SUM(deaths) AS deaths
+      FROM brain_experiences WHERE scope=? GROUP BY batch ORDER BY batch DESC LIMIT ?`).all(this.scope, limit).reverse();
+  }
+
+  getRelevantContext({ query = '', position = null, dimension = 'overworld', limit = 4 } = {}) {
+    if (!this.enabled) return null;
+    const queryTokens = tokens(query);
+    let candidates = [];
+    if (queryTokens.length) {
+      candidates = this.db.prepare(`SELECT DISTINCT p.* FROM brain_action_values p JOIN brain_policy_tokens t
+        ON p.scope=t.scope AND p.context_key=t.context_key AND p.action_key=t.action_key
+        WHERE p.scope=? AND t.token IN (${queryTokens.map(() => '?').join(',')}) ORDER BY p.last_seen_at DESC LIMIT 80`).all(this.scope, ...queryTokens);
+    }
+    const score = row => queryTokens.reduce((n, token) => n + (`${row.instruction} ${row.tool_name} ${row.target}`.toLowerCase().includes(token) ? 2 : 0), 0) +
+      Math.min(3, Math.log1p(row.visits)) + (row.deaths || row.health_lost ? 1 : Math.min(2, Math.max(0, row.q_value) / 10));
+    const lessons = candidates.sort((a, b) => score(b) - score(a)).slice(0, limit).map(row => ({
+      tool: row.tool_name, target: row.target, q: Math.round(row.q_value * 100) / 100, observations: row.visits,
+      safeSuccesses: row.safe_successes, healthLost: row.health_lost, deaths: row.deaths,
+      recommendation: row.deaths || row.health_lost ? 'caution: harm observed; use safer alternatives' : row.safe_successes >= 3 ? 'repeated safe success' : 'tentative evidence',
+      context: row.context_key, example: row.instruction.slice(0, 160), skillPath: row.skill_path,
+      exampleWorkflow: (JSON.parse(row.args_json).steps || []).slice(0, 8).map(step => ({ tool: step.tool, ok: step.ok,
+        args: Object.fromEntries(Object.entries(step.args || {}).filter(([key]) =>
+          ['blockType', 'itemName', 'template', 'count', 'width', 'length', 'height', 'material', 'pattern', 'destination'].includes(key))) })),
+    }));
+    const hazards = position ? this.db.prepare(`SELECT tool_name,cell_x,cell_z,health_lost,deaths FROM brain_hazards
+      WHERE scope=? AND dimension=? AND cell_x BETWEEN ? AND ? AND cell_z BETWEEN ? AND ? AND (health_lost>0 OR deaths>0)
+      ORDER BY deaths DESC,health_lost DESC LIMIT 3`).all(this.scope, dimension, Math.floor(position.x / 16) - 1,
+      Math.floor(position.x / 16) + 1, Math.floor(position.z / 16) - 1, Math.floor(position.z / 16) + 1) : [];
+    return { mode: 'observational tabular Q-learning (CPU)', safetyPriority: 'Health loss/death outweigh diamonds. Follow the current objective; never farm reward via transfers or risky experiments.', lessons, nearbyHazards: hazards };
+  }
+}
+
+module.exports = { ExperienceBrain, captureLearningState, contextFor };

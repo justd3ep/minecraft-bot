@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const EventEmitter = require('events');
+const { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue } = require('../ai/objective');
 
 const SECTION_HEADERS = {
   summaries: '## Task Summaries & Checks',
@@ -185,6 +186,11 @@ class AutoLearner extends EventEmitter {
         if (countMatch) {
           text = text.slice(0, countMatch.index).trim();
         }
+
+        // Old versions learned navigation/inspection as successful repairs.
+        const shortcut = text.match(/^For "([^"]+)": fastest path was (.*)$/i);
+        if (currentCategory === 'shortcuts' && shortcut && getStructureObjective(shortcut[1]) &&
+            !/\b(edit_structure|add_upper_floor|build_blueprint|place_block)\(/.test(shortcut[2])) continue;
 
         nextSections[currentCategory].push({
           key: normalizeEntryKey(text),
@@ -426,7 +432,7 @@ class AutoLearner extends EventEmitter {
 
     // 1. Learn fast winning workflow (filtered against noise / incomplete chest-open runs)
     if (
-      review.actionTools.length > 0 &&
+      review.verified.startsWith('verified') && review.actionTools.length > 0 &&
       !(
         review.actionTools.length === 1 &&
         review.actionTools[0].name === 'open_chest' &&
@@ -464,7 +470,7 @@ class AutoLearner extends EventEmitter {
       this.recordLesson({
         category: 'failures',
         key: `no action check ${review.goalPattern}`,
-        text: `Check caught "${task.instruction}" finishing with no action tools/deltas — execute concrete action tools and verify inventory/world state before completing.`,
+        text: `Check caught "${task.instruction}" finishing without a verified objective result — ${review.checkNote}`,
       });
     }
 
@@ -517,9 +523,12 @@ class AutoLearner extends EventEmitter {
     const providerOnCooldown =
       activeProvider &&
       (this.openrouter?._providerCooldownUntil?.[activeProvider] || 0) > Date.now();
+    const locallyVerifiedConstruction = getTaskStructureObjective(task) && !getStructureCompletionIssue(task);
     if (
       this.llmReflectEnabled &&
       this.openrouter &&
+      review.verified.startsWith('verified') &&
+      !locallyVerifiedConstruction &&
       review.actionTools.length > 0 &&
       !isTrivialChatOnly &&
       !providerOnCooldown
@@ -592,6 +601,10 @@ class AutoLearner extends EventEmitter {
       'recall_memory',
       'stop_current_task',
       'get_task_status',
+      'run_checklist',
+      'inspect_build_area',
+      'list_build_generators',
+      'plan_crafting_dependencies',
     ]);
 
     const actionTools = history.filter((t) => {
@@ -673,12 +686,17 @@ class AutoLearner extends EventEmitter {
       : null;
     const goalPattern = normalizeEntryKey(task.instruction).replace(/\b\d+\b/g, '<n>').slice(0, 60);
 
-    const isQuestionOnly = /^(what|where|check|list|status|inv|how many|tell|show|who)\b/i.test(lowerInstr.trim());
+    const isQuestionOnly = !getStructureObjective(task.instruction) &&
+      /^(what|where|check|list|status|inv|how many|tell|show|who)\b/i.test(lowerInstr.trim());
     const deltaSummary = deltas.slice(0, 6).join(', ');
     let verified = 'verified';
     let checkNote = `Verified: ${actionTools.length} action(s) succeeded${deltaSummary ? `; changes: ${deltaSummary}` : '.'}`;
 
-    if (actionTools.length === 0 && deltas.length === 0 && !isQuestionOnly && history.length > 0) {
+    const structureIssue = getStructureCompletionIssue(task);
+    if (structureIssue) {
+      verified = 'warning';
+      checkNote = `Warning: ${structureIssue} Movement, scans, and checklist wrappers are not construction evidence.`;
+    } else if (actionTools.length === 0 && deltas.length === 0 && !isQuestionOnly && history.length > 0) {
       verified = 'warning';
       checkNote = 'Warning: completed without state-changing gameplay tools or item deltas.';
     } else if (actionTools.length === 0 && history.length === 0 && !isQuestionOnly) {

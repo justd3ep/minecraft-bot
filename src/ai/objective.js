@@ -1,0 +1,65 @@
+'use strict';
+
+function getStructureObjective(instruction) {
+  const text = String(instruction || '').trim();
+  // A leading inspection/question clause does not cancel a later action:
+  // "check the house and start fixing this" is a repair request.
+  const actionClause = text.split(/\b(?:and|then)\b|[.;]/i).slice(1)
+    .some(clause => /^\s*(?:please\s+)?(?:(?:start|begin|resume|continue|restart)\s+)?(?:fix|repair|patch|finish|restore|build|construct|rebuild|add|make|install|extend|expand|upgrade|put|place)/i.test(clause));
+  if (/^(what|where|why|how|list|show|tell)\b/i.test(text) && !actionClause) return null;
+  const structureTarget = /\b(house|home|building|structure|shelter|roofs?|walls?|floors?|cottage|bridge|tower|castle|stairs?|staircase|storeys?|stories|ceiling|balcony|doors?|windows?|porch|ladder)\b/i.test(text);
+  const repairVerb = /\b(fix(?:es|ed|ing)?|repair(?:s|ed|ing)?|patch(?:es|ed|ing)?|finish(?:es|ed|ing)?|restor(?:e[sd]?|ing)|remodel(?:s|ed|ing)?)\b/i;
+  if (repairVerb.test(text) && (structureTarget || /\b(?:fix(?:ing)?|repair(?:ing)?|patch(?:ing)?|restor(?:e|ing))\s+(this|that|it)\b/i.test(text))) return 'repair';
+  if (/^(check|inspect|scan)\b/i.test(text) && !actionClause) return null;
+  if (structureTarget && /\b(add(?:ing)?|mak(?:e|ing)|install(?:ing)?|extend(?:ing)?|expand(?:ing)?|upgrad(?:e|ing)|put(?:ting)?|plac(?:e|ing))\b/i.test(text)) return 'modify';
+  if (/\b(build(?:ing)?|construct(?:ing|ion)?|rebuild(?:ing)?)\b/i.test(text) ||
+      /\b(resume|continue|restart|start)\b.*\b(house|home|shelter|cottage|structure|bridge|tower|castle)\b/i.test(text)) return 'build';
+  return null;
+}
+
+function isBuildObjective(instruction) {
+  return getStructureObjective(instruction) === 'build';
+}
+
+function getTaskStructureObjective(task) {
+  return getStructureObjective(task?.instruction) || task?.progress?.inferredConstruction || null;
+}
+
+function isGameplayObjective(instruction) {
+  const text = String(instruction || '').trim();
+  if (getStructureObjective(text)) return true;
+  if (/^(what|where|why|how|list|show|tell|describe|explain)\b/i.test(text)) return false;
+  return /\b(fix(?:ing)?|repair(?:ing)?|patch|restore|finish|build(?:ing)?|construct|collect|gather|mine|mining|craft|smelt|add|make|create|install|extend|expand|upgrade|put|place|decorate|assemble|remove)\b/i.test(text);
+}
+
+function getStructureCompletionIssue(task) {
+  const objective = getTaskStructureObjective(task);
+  if (objective === 'repair' && !task.progress?.structureVerification?.isIntact) return 'Repair has not been verified by an intact structure scan after the latest edits.';
+  if (objective === 'build' && !task.progress?.buildVerification) return 'Build has not been verified.';
+  if (objective === 'modify') {
+    const required = getRequestedAdditions(task.instruction);
+    const verification = task.progress?.additionVerification;
+    if (!verification?.complete || required.some(feature => !verification.features?.[feature])) {
+      return `Requested structure additions have not been verified: ${required.join(', ') || 'new blocks'}. An intact existing house is not proof that additions were made.`;
+    }
+  }
+  return null;
+}
+
+function getRequestedAdditions(instruction) {
+  // Location/context is not a requested component: "add a statue on the
+  // upper floor" must not require building another floor as well.
+  const text = String(instruction || '').split(/[,;]|\b(?:and|then)\b/i)
+    .map(clause => clause.replace(/\b(?:on|inside|near|above|below|to|in|next to)\b.*$/i, '')).join(' ');
+  const features = [];
+  if (/\b(stairs?|staircase)\b/i.test(text)) features.push('stairs');
+  if (/\b(floors?|storeys?|stories)\b/i.test(text)) features.push('floor');
+  return features;
+}
+
+function isVerifiedBlueprint(result) {
+  return result?.ok === true && Number.isInteger(result.totalPlanned) && result.totalPlanned > 0 &&
+    result.verifiedCount === result.totalPlanned && result.failedCount === 0;
+}
+
+module.exports = { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue, getRequestedAdditions, isGameplayObjective, isBuildObjective, isVerifiedBlueprint };

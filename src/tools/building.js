@@ -7,6 +7,9 @@ const { BlueprintEngine } = require('../planning/blueprint-engine');
 const { executeStructureEdits } = require('../planning/structure-inspector');
 const { SKILL_GENERATOR_NAMES, listSkillGenerators } = require('../builder/skill-adapter');
 const { summarizeInventory } = require('./inventory');
+const { planUpperFloor } = require('../planning/upper-floor-planner');
+const { verifyAdditions } = require('../planning/addition-verifier');
+const { getStructureObjective } = require('../ai/objective');
 
 const ALL_BUILD_TEMPLATES = Array.from(
   new Set([
@@ -29,6 +32,33 @@ function resolveOrigin(bot, originX, originY, originZ) {
 
 function createBuildingTools({ config, memoryManager, logger }) {
   return [
+    {
+      name: 'add_upper_floor',
+      category: 'building',
+      timeoutMs: 180000,
+      description: 'Locally plan and construct straight stairs to an existing flat roof as an upper floor, preserving fixtures, a stair opening, and headroom. Preflights materials before any edits. Supply the full confirmed house bounds.',
+      parameters: {
+        type: 'object', properties: Object.fromEntries(['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'].map(k => [k, { type: 'integer' }])),
+        required: ['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'], additionalProperties: false,
+      },
+      async execute(bounds, { bot, task, abortSignal }) {
+        if (task && getStructureObjective(task.instruction) !== 'modify') {
+          return { ok: false, errorCode: 'ADDITION_NOT_REQUESTED', error: 'The active task does not request modifications to an existing structure.' };
+        }
+        const plan = planUpperFloor(bot, bounds, { maxBlocks: config?.safety?.maxBuildBlocks || 400 });
+        if (!plan.ok) return plan;
+        const targetTask = task || { instruction: 'add stairs and an upper floor', progress: {} };
+        targetTask.progress ||= {};
+        targetTask.progress.additionBaseY = plan.baseY;
+        targetTask.progress.additionTargets = plan.targets;
+        const result = await executeStructureEdits(bot, { operations: plan.operations, authorizedStructureBreak: true },
+          { config, memoryManager, logger, abortSignal });
+        const verification = verifyAdditions(targetTask, bot);
+        return { ...result, ok: result.ok && verification.complete,
+          ...(!verification.complete && result.ok ? { errorCode: 'STRUCTURE_EDIT_INCOMPLETE', error: 'Upper floor target blocks or stair access could not be verified.' } : {}),
+          floorY: plan.floorY, steps: plan.steps, direction: plan.direction, verification };
+      },
+    },
     {
       name: 'place_block',
       category: 'building',
@@ -104,8 +134,10 @@ function createBuildingTools({ config, memoryManager, logger }) {
 
         const placed = bot.blockAt(targetPos);
         return {
-          ok: true,
-          placedBlock: placed?.name || targetName,
+          ...(placed?.name === targetName ? { placedBlock: placed.name } : {
+            errorCode: 'PLACEMENT_NOT_VERIFIED', error: `Expected ${targetName} at (${x}, ${y}, ${z}); placement was not verified.`,
+          }),
+          ok: placed?.name === targetName,
           position: { x, y, z },
         };
       },
@@ -114,7 +146,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
       name: 'edit_structure',
       category: 'building',
       description:
-        'Repair, patch, finish, or clean up an existing structure in one batch call. Supports operations: walls (preserves existing doors/logs/blocks), roof, floor, fill_air, place, and clear (removes doorway/interior debris like cobblestone or dirt).',
+        'Repair or extend an existing structure in one batch. Operations: stairs (supported solid-block steps from x/y/z, steps, direction), walls, roof, floor, fill_air, place, clear. For upper floors, split floor rectangles around the stair opening and preserve headroom.',
       timeoutMs: 180000,
       parameters: {
         type: 'object',
@@ -129,7 +161,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
               properties: {
                 op: {
                   type: 'string',
-                  enum: ['walls', 'roof', 'floor', 'fill_air', 'clear', 'place'],
+                  enum: ['walls', 'roof', 'floor', 'fill_air', 'clear', 'place', 'stairs'],
                   description: 'Edit action: walls fills missing border air gaps; roof/floor/fill_air fill air spans; clear digs debris; place sets one block.',
                 },
                 block: {
@@ -149,6 +181,8 @@ function createBuildingTools({ config, memoryManager, logger }) {
                 x: { type: 'integer' },
                 y: { type: 'integer' },
                 z: { type: 'integer' },
+                steps: { type: 'integer', minimum: 2, maximum: 16, description: 'For stairs: number of ascending solid-block steps.' },
+                direction: { type: 'string', enum: ['north', 'south', 'east', 'west'], description: 'For stairs: direction of ascent from x/y/z.' },
                 onlyBlocks: {
                   type: 'array',
                   items: { type: 'string' },
@@ -166,6 +200,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
                 },
               },
               required: ['op'],
+              allOf: [{ if: { properties: { op: { const: 'stairs' } } }, then: { required: ['block', 'x', 'y', 'z', 'steps', 'direction'] } }],
               additionalProperties: false,
             },
           },
@@ -344,9 +379,16 @@ function createBuildingTools({ config, memoryManager, logger }) {
         },
         additionalProperties: false,
       },
-      async execute(args, { bot, abortSignal }) {
+      async execute(args, { bot, abortSignal, task }) {
         const origin = resolveOrigin(bot, args.originX, args.originY, args.originZ);
         const blueprint = await BlueprintEngine.resolveBlueprint(args, bot.version || '1.21.11');
+        if (task) {
+          task.progress ||= {};
+          task.progress.latestBlueprintTargets = blueprint.blocks.length <= (config?.safety?.maxBuildBlocks || 400)
+            ? blueprint.blocks.filter(b => !b.skipPlacement).map(b => ({
+                x: origin.x + b.dx, y: origin.y + b.dy, z: origin.z + b.dz, block: b.block, ...(b.item ? { item: b.item } : {}),
+              })) : [];
+        }
         const inv = summarizeInventory(bot).counts;
         const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv);
 
@@ -355,6 +397,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
             ok: false,
             errorCode: 'MISSING_BUILD_MATERIALS',
             error: `Missing required materials to build "${blueprint.name}". Gather or craft missing items first.`,
+            origin: { x: origin.x, y: origin.y, z: origin.z },
             missingMaterials: materialCheck.missing,
             requiredMaterials: materialCheck.required,
           };

@@ -126,6 +126,86 @@ function initializeSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, priority DESC, updated_at DESC);
     CREATE INDEX IF NOT EXISTS idx_deposits_type ON resource_deposits(resource_type, depleted);
     CREATE INDEX IF NOT EXISTS idx_facts_topic ON facts(topic, importance DESC);
+
+    CREATE TABLE IF NOT EXISTS brain_experiences (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      event_key TEXT NOT NULL UNIQUE,
+      scope TEXT NOT NULL,
+      scope_index INTEGER NOT NULL,
+      session_id TEXT NOT NULL,
+      task_id TEXT,
+      instruction TEXT NOT NULL DEFAULT '',
+      kind TEXT NOT NULL,
+      tool_name TEXT NOT NULL,
+      context_key TEXT NOT NULL,
+      action_key TEXT NOT NULL,
+      args_json TEXT NOT NULL DEFAULT '{}',
+      before_json TEXT NOT NULL DEFAULT '{}',
+      after_json TEXT NOT NULL DEFAULT '{}',
+      outcome_json TEXT NOT NULL DEFAULT '{}',
+      reward REAL NOT NULL DEFAULT 0,
+      diamonds INTEGER NOT NULL DEFAULT 0,
+      health_loss REAL NOT NULL DEFAULT 0,
+      deaths INTEGER NOT NULL DEFAULT 0,
+      is_action INTEGER NOT NULL DEFAULT 0,
+      safe_success INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS brain_action_values (
+      scope TEXT NOT NULL,
+      context_key TEXT NOT NULL,
+      action_key TEXT NOT NULL,
+      tool_name TEXT NOT NULL,
+      target TEXT NOT NULL DEFAULT '',
+      dimension TEXT NOT NULL DEFAULT 'overworld',
+      cell_x INTEGER NOT NULL DEFAULT 0,
+      cell_z INTEGER NOT NULL DEFAULT 0,
+      visits INTEGER NOT NULL DEFAULT 0,
+      safe_successes INTEGER NOT NULL DEFAULT 0,
+      failures INTEGER NOT NULL DEFAULT 0,
+      diamonds INTEGER NOT NULL DEFAULT 0,
+      health_lost REAL NOT NULL DEFAULT 0,
+      deaths INTEGER NOT NULL DEFAULT 0,
+      total_reward REAL NOT NULL DEFAULT 0,
+      q_value REAL NOT NULL DEFAULT 0,
+      instruction TEXT NOT NULL DEFAULT '',
+      args_json TEXT NOT NULL DEFAULT '{}',
+      skill_path TEXT,
+      last_seen_at TEXT NOT NULL,
+      PRIMARY KEY(scope, context_key, action_key)
+    );
+    CREATE TABLE IF NOT EXISTS brain_policy_tokens (
+      scope TEXT NOT NULL,
+      token TEXT NOT NULL,
+      context_key TEXT NOT NULL,
+      action_key TEXT NOT NULL,
+      PRIMARY KEY(scope, token, context_key, action_key),
+      FOREIGN KEY(scope, context_key, action_key) REFERENCES brain_action_values(scope, context_key, action_key) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS brain_metrics (
+      scope TEXT PRIMARY KEY,
+      events INTEGER NOT NULL DEFAULT 0,
+      actions INTEGER NOT NULL DEFAULT 0,
+      safe_actions INTEGER NOT NULL DEFAULT 0,
+      diamonds INTEGER NOT NULL DEFAULT 0,
+      health_lost REAL NOT NULL DEFAULT 0,
+      deaths INTEGER NOT NULL DEFAULT 0,
+      total_reward REAL NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS brain_hazards (
+      scope TEXT NOT NULL,
+      dimension TEXT NOT NULL,
+      cell_x INTEGER NOT NULL,
+      cell_z INTEGER NOT NULL,
+      tool_name TEXT NOT NULL,
+      health_lost REAL NOT NULL DEFAULT 0,
+      deaths INTEGER NOT NULL DEFAULT 0,
+      last_seen_at TEXT NOT NULL,
+      PRIMARY KEY(scope,dimension,cell_x,cell_z,tool_name)
+    );
+    CREATE INDEX IF NOT EXISTS idx_brain_experience_task ON brain_experiences(scope, task_id, id);
+    CREATE INDEX IF NOT EXISTS idx_brain_experience_curve ON brain_experiences(scope, scope_index);
+    CREATE INDEX IF NOT EXISTS idx_brain_hazards ON brain_action_values(scope, dimension, cell_x, cell_z);
   `);
 }
 

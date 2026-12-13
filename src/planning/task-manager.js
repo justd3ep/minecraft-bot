@@ -309,6 +309,10 @@ class TaskManager extends EventEmitter {
       'MISSING_MODEL',
       'BAD_REQUEST',
       'INVALID_PROVIDER',
+      'NO_PROGRESS',
+      'TASK_REQUEST_LIMIT',
+      'MODEL_OUTPUT_LIMIT',
+      'MAX_PLANNING_CYCLES',
     ]);
 
     if (!autoRerun || maxReruns <= 0) return;

@@ -1,6 +1,8 @@
 'use strict';
 
 const { buildCompactPromptState } = require('../bot/events');
+const { getStructureCompletionIssue, getTaskStructureObjective } = require('../ai/objective');
+const { verifyAdditions } = require('./addition-verifier');
 
 function summarizeToolResult(result) {
   if (!result || typeof result !== 'object') return null;
@@ -18,6 +20,12 @@ function summarizeToolResult(result) {
     'chestPosition',
     'template',
     'blocksPlaced',
+    'placed',
+    'placedCount',
+    'totalPlanned',
+    'verifiedCount',
+    'failedCount',
+    'complete',
     'target',
     'outcome',
     'ate',
@@ -43,6 +51,26 @@ function captureReviewSnapshot(bot, config) {
     inventoryCounts: { ...(snap.inventoryCounts || {}) },
     equipped: { ...(snap.equipped || {}) },
   };
+}
+
+function unresolvedToolFailures(executedTools) {
+  const canonical = value => Array.isArray(value) ? value.map(canonical)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
+  const argsKey = value => JSON.stringify(canonical(value || {}));
+  const resolvedLater = (index, name, args) => executedTools.slice(index + 1).some(next =>
+    next.name === name && next.result?.ok && argsKey(next.args) === argsKey(args));
+  return executedTools.filter((tool, index) => {
+    if (tool.ignoredByChecklist || tool.result?.ok !== false) return false;
+    if (resolvedLater(index, tool.name, tool.args)) return false;
+    if (tool.name === 'run_checklist' && tool.result.stepResults) {
+      const failures = tool.result.stepResults.filter(step => step.ok === false);
+      if (failures.length && failures.every(step => {
+        const planned = tool.args?.steps?.[step.step - 1];
+        return planned && resolvedLater(index, step.tool, planned.args);
+      })) return false;
+    }
+    return true;
+  });
 }
 
 function sleep(ms, abortSignal = null) {
@@ -85,7 +113,7 @@ class TaskExecutor {
   async executeTask(task, { getBot, abortController, onThought = null }) {
     const abortSignal = abortController.signal;
     const maxCycles = this.config.ai?.maxStepsPerTask || 25;
-    const decisionDelayMs = this.config.ai?.decisionIntervalMs || 2500;
+    const decisionDelayMs = this.config.ai?.decisionIntervalMs ?? 300;
     const retryCounts = {};
 
     const emitState = () => {
@@ -191,13 +219,12 @@ class TaskExecutor {
                   result,
                 });
               }
-              task.progress = {
-                ...task.progress,
+              Object.assign(task.progress ||= {}, {
                 cycleCount,
                 lastTool: toolCall.name,
                 lastToolOk: result.ok,
                 lastToolAt: new Date().toISOString(),
-              };
+              });
               emitState();
             },
           });
@@ -234,11 +261,10 @@ class TaskExecutor {
           conversationHistory.length,
           ...cycleResult.messages.filter((m) => m.role !== 'system')
         );
-        task.progress = {
-          ...task.progress,
+        Object.assign(task.progress ||= {}, {
           cycleCount,
           conversationHistory,
-        };
+        });
 
         if (cycleResult.status === 'cancelled' || abortSignal.aborted) {
           task.status = task._pauseRequested ? 'paused' : 'cancelled';
@@ -247,13 +273,20 @@ class TaskExecutor {
           return task;
         }
 
+        if (cycleResult.status === 'blocked') {
+          task.status = 'failed';
+          task.errorCode = cycleResult.errorCode || 'NO_PROGRESS';
+          task.errorMessage = cycleResult.finalText;
+          emitState();
+          return task;
+        }
+
         // Check if any non-skipped tool failed in this cycle -> trigger recovery guidance
-        const anyFailed = cycleResult.executedTools.some(
-          (t) => !t.ignoredByChecklist && t.result && t.result.ok === false
-        );
+        const unresolvedFailures = unresolvedToolFailures(cycleResult.executedTools);
+        const anyFailed = unresolvedFailures.length > 0;
         if (anyFailed) {
           const analysis = this.recovery.analyzeFailure({
-            toolResults: cycleResult.executedTools,
+            toolResults: unresolvedFailures,
             retryCounts,
           });
           if (analysis.errorCode) {
@@ -281,6 +314,18 @@ class TaskExecutor {
 
         // LLM completed reasoning with no more tool calls
         if (cycleResult.status === 'completed' && !anyFailed) {
+          if (getTaskStructureObjective(task) === 'modify') {
+            task.progress ||= {};
+            verifyAdditions(task, getBot());
+          }
+          const completionIssue = getStructureCompletionIssue(task);
+          if (completionIssue) {
+            task.status = 'failed';
+            task.errorCode = 'NO_PROGRESS';
+            task.errorMessage = completionIssue;
+            emitState();
+            return task;
+          }
           const endBot = getBot();
           if (endBot) {
             task._endSnapshot = captureReviewSnapshot(endBot, this.config);
@@ -309,6 +354,7 @@ class TaskExecutor {
       }
 
       task.status = 'failed';
+      task.errorCode = 'MAX_PLANNING_CYCLES';
       task.errorMessage = `Reached maximum planning cycles (${maxCycles}) without finishing objective.`;
       emitState();
       return task;

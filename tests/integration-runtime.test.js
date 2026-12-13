@@ -43,6 +43,7 @@ const EXPECTED_TOOLS = [
   'equip_weapon',
   'place_block',
   'edit_structure',
+  'add_upper_floor',
   'build_blueprint',
   'inspect_build_area',
   'list_build_generators',

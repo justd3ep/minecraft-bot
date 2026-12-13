@@ -88,6 +88,7 @@ class OpenRouterClient {
       timeoutMs: raw.timeoutMs || this.config.openrouter?.timeoutMs || 45000,
       maxTokens: raw.maxTokens ?? this.config.openrouter?.maxTokens ?? 1500,
       temperature: raw.temperature ?? this.config.openrouter?.temperature ?? 0.2,
+      reasoningEffort: raw.reasoningEffort ?? 'low',
       maxRetries: raw.maxRetries ?? this.config.openrouter?.maxRetries ?? 3,
       requestsPerMinuteLimit:
         raw.requestsPerMinuteLimit ??
@@ -221,6 +222,7 @@ class OpenRouterClient {
     model,
     provider = null,
     maxTokens,
+    reasoningEffort,
     temperature,
     abortSignal = null,
   }) {
@@ -264,6 +266,7 @@ class OpenRouterClient {
         toolChoice,
         activeModel,
         maxTokens,
+        reasoningEffort,
         temperature,
         abortSignal,
       });
@@ -310,6 +313,7 @@ class OpenRouterClient {
             toolChoice,
             activeModel: secondaryCfg.model,
             maxTokens,
+            reasoningEffort,
             temperature,
             abortSignal,
           });
@@ -334,6 +338,7 @@ class OpenRouterClient {
               toolChoice,
               activeModel: secondaryCfg.model,
               maxTokens,
+              reasoningEffort,
               temperature,
               abortSignal,
             });
@@ -368,6 +373,7 @@ class OpenRouterClient {
           toolChoice,
           activeModel,
           maxTokens,
+          reasoningEffort,
           temperature,
           abortSignal,
         });
@@ -394,7 +400,7 @@ class OpenRouterClient {
 
   async _executeForProvider(
     providerCfg,
-    { messages, tools, toolChoice, activeModel, maxTokens, temperature, abortSignal }
+    { messages, tools, toolChoice, activeModel, maxTokens, reasoningEffort, temperature, abortSignal }
   ) {
     if (!providerCfg.apiKey) {
       const envKeyName = providerCfg.name === 'nous' ? 'NOUS_API_KEY' : 'OPENROUTER_API_KEY';
@@ -417,6 +423,10 @@ class OpenRouterClient {
       max_tokens: maxTokens ?? providerCfg.maxTokens,
       temperature: temperature ?? providerCfg.temperature,
     };
+    const activeReasoningEffort = reasoningEffort ?? providerCfg.reasoningEffort;
+    if (providerCfg.isOpenRouter && activeReasoningEffort !== 'default') {
+      body.reasoning = { effort: activeReasoningEffort };
+    }
 
     if (Array.isArray(tools) && tools.length > 0) {
       body.tools = tools;
@@ -502,6 +512,7 @@ class OpenRouterClient {
 
     let response;
     try {
+      this.sessionUsage.requests += 1;
       response = await this.fetch(url, {
         method: 'POST',
         headers,
@@ -611,6 +622,13 @@ class OpenRouterClient {
       });
     }
 
+    // Invalid tool history cannot recover by resending the same payload.
+    if ([400, 422].includes(status) && /arguments.*(?:valid JSON|invalid)|invalid_request_error|invalid_request\b/i.test(apiMessage)) {
+      return new OpenRouterError(`${providerLabel} rejected tool arguments (${status}): ${apiMessage}`, {
+        code: 'BAD_REQUEST', status, retryable: false,
+      });
+    }
+
     if (status === 400 && /provider returned error/i.test(baseMsg)) {
       return new OpenRouterError(`${providerLabel} upstream provider error (400): ${apiMessage}`, {
         code: 'PROVIDER_ERROR',
@@ -662,10 +680,6 @@ class OpenRouterClient {
           continue;
         }
         const tcId = tc.id || `call_${Date.now()}_${i}`;
-        const rawArgsStr =
-          typeof tc.function.arguments === 'string'
-            ? tc.function.arguments
-            : JSON.stringify(tc.function.arguments || {});
         const parsedArgs = parseToolArguments(tc.function.arguments);
         toolCalls.push({
           id: tcId,
@@ -679,7 +693,9 @@ class OpenRouterClient {
           type: 'function',
           function: {
             name: fnName.trim(),
-            arguments: rawArgsStr,
+            // Keep the parse error in the tool result, but never replay invalid
+            // JSON in assistant history: providers reject it before generating a fix.
+            arguments: JSON.stringify(parsedArgs.ok ? parsedArgs.value : {}),
           },
         });
       }
@@ -689,10 +705,10 @@ class OpenRouterClient {
       model: data.model || activeModel,
       promptTokens: Number(data.usage?.prompt_tokens) || 0,
       completionTokens: Number(data.usage?.completion_tokens) || 0,
+      reasoningTokens: Number(data.usage?.completion_tokens_details?.reasoning_tokens) || 0,
       totalTokens: Number(data.usage?.total_tokens) || 0,
     };
 
-    this.sessionUsage.requests += 1;
     this.sessionUsage.promptTokens += usage.promptTokens;
     this.sessionUsage.completionTokens += usage.completionTokens;
     this.sessionUsage.totalTokens += usage.totalTokens;
@@ -724,6 +740,9 @@ class OpenRouterClient {
       rawAssistantMessage: {
         role: 'assistant',
         content: typeof message.content === 'string' ? message.content : '',
+        ...(Array.isArray(message.reasoning_details) && message.reasoning_details.length
+          ? { reasoning_details: message.reasoning_details }
+          : reasoning ? { reasoning } : {}),
         ...(normalizedRawToolCalls.length > 0
           ? { tool_calls: normalizedRawToolCalls }
           : {}),

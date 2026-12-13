@@ -560,6 +560,7 @@ class MemoryManager {
       facts,
       players,
       recentTasks,
+      ...(this.experienceBrain?.enabled ? { experienceBrain: this.experienceBrain.getRelevantContext({ query, position, dimension }) } : {}),
     };
   }
 }

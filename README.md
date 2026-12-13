@@ -72,6 +72,9 @@ Any new prompt you type immediately cancels and replaces whatever task is curren
 | `/thoughts` | View the bot's recent LLM thoughts and planned tool decisions |
 | `/skills` | List loaded Markdown skills from `skills/` (or `/skills reload`, `/skills <name>`) |
 | `/learnings` | View survival lessons and shortcuts recorded in `data/learnings.md` |
+| `/brain` | Show persistent experience counts, rewards, earned diamonds, health loss, and deaths |
+| `/brain curve` | Show the measured learning curve in 50-experience batches |
+| `/brain skills` | List generated experience skill files and learned values |
 | `/learn <rule>` | Save a permanent survival tip or shortcut into `data/learnings.md` |
 | `/pause` / `/resume` | Pause the current task or resume paused tasks |
 | `/model [id]` | Show or change the active OpenRouter model |
@@ -99,6 +102,24 @@ Players listed in `AUTHORIZED_PLAYERS` (or anyone if `ALLOW_ALL_PLAYERS=true`) c
 - **Building & Structure Generators:** Includes survival building (`wooden_house`, `shelter`, `platform`, `custom`) plus 23 procedural generators adapted from [wzhaoMS/minecraft-builder-skill](https://github.com/wzhaoMS/minecraft-builder-skill) (`house`, `castle`, `tower`, `skyscraper`, `city`, `bridge`, `arch`, `dome`, `sphere`, `cylinder`, `cone`, `box`, `pyramid`, `wall`, `tree`, `road`, `text`, `fountain`, `lamppost`, `bench`, `obelisk`, `lighthouse`, `windmill`), with blueprint linting, facing rotation, and survival material checks.
 - **SQLite Memory & Markdown Auto-Learn (`data/memory.db`, `data/learnings.md`):** Stores coordinates, chests, ore deposits, players, protected build zones, and usage in SQLite, while `AutoLearner` records survival events, failure fixes, and winning tool chains into `data/learnings.md` and feeds only the top matching lessons back into prompts to reduce trial-and-error.
 - **Error Recovery & Auto-Rerun:** Handles transient OpenRouter errors, rate limits, stuck paths, missing tools, and server disconnects. Non-fatal task failures automatically rerun up to `TASK_MAX_AUTO_RERUNS` times.
+
+API usage is bounded across planning cycles. `AI_MAX_REQUESTS_PER_TASK` defaults to 40 AI decisions (provider retries still follow their configured retry limit). For action objectives, `AI_MAX_OBSERVATION_CALLS` defaults to 6 inspections without a successful action, including checklist substeps. The bot asks its planner to act after 3 inspections and stops if it keeps inspecting or repeats an identical failed call 3 times. These stops, exhausted planning cycles, and invalid requests do not automatically rerun. `/usage` counts failed HTTP attempts as requests too. Repair completion still requires a successful scan after the latest edit.
+
+Construction follows a general autonomous loop: inspect missing context, choose a procedural generator or custom design, gather/craft prerequisites, execute small blueprint/edit batches, and verify actual target blocks. The model chooses tools and layouts for the requested object; there is no automatic routing to a particular house/floor/stair routine. Successful retries resolve earlier failures within the same task, and the original objective stays in context during long builds.
+
+`OPENROUTER_REASONING_EFFORT=low` is the normal setting. Reasoning context is preserved between API calls. When a response is cut off (`finish_reason=length`), the agent retries with minimal reasoning and a larger output allowance, up to `AI_MAX_DECISION_TOKENS` (default 4096). There are at most `AI_MAX_OUTPUT_RECOVERIES=2` such retries per task, still inside the task request cap. Set recoveries to 0 to disable them. Truncated tool calls are never executed. The normal provider output allowance remains the starting point, bounded by the decision ceiling.
+
+Structure scans preserve every supplied bound, infer only missing bounds within that region, and return `rescanArgs` plus structured defect coordinates so the planner can act without reconstructing the ASCII map.
+
+Structure additions such as "add stairs and make an upper floor" require verified new target blocks; an intact existing house cannot complete that objective. `edit_structure` supports `op="stairs"` with `block`, `x/y/z`, `steps` (2–16), and `direction` (`north/south/east/west`) to build supported solid-block stairs in one batch. Upper-floor verification checks elevation, the stair connection, and two blocks of headroom. Floor rectangles must leave the stair opening clear.
+
+`add_upper_floor` remains an optional helper the model may explicitly select when a flat-roof layout matches the request. Custom structures use the other generators, custom blueprints, or batch edits. Locally verified construction learns from the tool trace without a second AI reflection request.
+
+The experience brain records every registered tool attempt (including failures, reads, and checklist wrappers), measured before/after state, health/death events, and task workflows in the existing SQLite database. Indexed, world/player-scoped experience is retrieved as advisory context on future tasks. Safe repeated results strengthen tabular Q-values; harmful outcomes mark a behavior and location as cautionary. This is observational learning from gameplay, not retraining the remote LLM's weights or a guarantee of steadily improving performance.
+
+Verified diamond inventory gains during mining earn 10 points each (diamond bonus capped at 25 per action); storage transfers, dropping, and recollecting diamonds earn no diamond bonus. Health loss costs 100 points per HP, first entering critical health costs another 1,000, and death costs 10,000. Any damage suppresses the action's positive reward. Critical health blocks mining/construction until survival recovery; rewards never replace the player's objective. Neutral reads are stored without reward. Real safe progress earns a small bonus; verified safe task completion earns 5 points. Harm is counted once even when both tool results and health events observe it.
+
+Rewarded/harmful behaviors produce deduplicated `data/brain-skills/<id>/SKILL.md` files, with evidence counts, conditions, examples, and caution notes. SQLite remains authoritative, including full action traces; only a small matching subset of lessons/workflows/hazards enters prompts. `EXPERIENCE_BRAIN_ENABLED`, `BRAIN_WRITE_SKILLS`, and `BRAIN_SKILLS_DIR` configure this layer. With `BRAIN_LOCAL_ONLY=true` (default), learning adds no AI reflection calls. These small SQLite/tabular updates run on CPU; GPU training is not used. Existing Markdown learnings and skills continue to work, while measured reward learning begins with new gameplay after restart.
 
 ## Optional Web Dashboard
 

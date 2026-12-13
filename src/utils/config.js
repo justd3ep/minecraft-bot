@@ -80,6 +80,8 @@ function buildConfig(overrides = {}) {
       timeoutMs: parseNumber(env.OPENROUTER_TIMEOUT_MS, 45000, { min: 5000, max: 180000 }),
       maxTokens: parseNumber(env.OPENROUTER_MAX_TOKENS, 1500, { min: 128, max: 16384 }),
       temperature: parseNumber(env.OPENROUTER_TEMPERATURE, 0.2, { min: 0, max: 2 }),
+      reasoningEffort: ['default', 'minimal', 'low', 'medium', 'high'].includes(String(env.OPENROUTER_REASONING_EFFORT || 'low').trim())
+        ? String(env.OPENROUTER_REASONING_EFFORT || 'low').trim() : 'low',
       maxRetries: parseNumber(env.OPENROUTER_MAX_RETRIES, 3, { min: 0, max: 10 }),
       requestsPerMinuteLimit: parseNumber(
         env.OPENROUTER_REQUESTS_PER_MINUTE_LIMIT,
@@ -126,6 +128,10 @@ function buildConfig(overrides = {}) {
       llmFallbackEnabled: parseBool(env.LLM_FALLBACK_ENABLED, false),
       maxToolCallsPerCycle: parseNumber(env.AI_MAX_TOOL_CALLS_PER_CYCLE, 10, { min: 1, max: 30 }),
       maxStepsPerTask: parseNumber(env.AI_MAX_STEPS_PER_TASK, 25, { min: 1, max: 100 }),
+      maxRequestsPerTask: parseNumber(env.AI_MAX_REQUESTS_PER_TASK, 40, { min: 1, max: 200 }),
+      maxDecisionTokens: parseNumber(env.AI_MAX_DECISION_TOKENS, 4096, { min: 128, max: 16384 }),
+      maxOutputRecoveries: parseNumber(env.AI_MAX_OUTPUT_RECOVERIES, 2, { min: 0, max: 4 }),
+      maxObservationCalls: parseNumber(env.AI_MAX_OBSERVATION_CALLS, 6, { min: 3, max: 30 }),
       decisionIntervalMs: parseNumber(env.AI_DECISION_INTERVAL_MS, 300, { min: 0, max: 60000 }),
       contextHistoryLimit: parseNumber(env.AI_CONTEXT_HISTORY_LIMIT, 24, { min: 4, max: 100 }),
       requestsPerMinuteLimit: parseNumber(env.AI_REQUESTS_PER_MINUTE_LIMIT, 20, { min: 1, max: 120 }),
@@ -175,10 +181,16 @@ function buildConfig(overrides = {}) {
         'bread',
       ]),
     },
+    learning: {
+      enabled: parseBool(env.EXPERIENCE_BRAIN_ENABLED, true),
+      writeSkills: parseBool(env.BRAIN_WRITE_SKILLS, true),
+      localOnly: parseBool(env.BRAIN_LOCAL_ONLY, true),
+    },
     storage: {
       sqliteDbPath: path.resolve(process.cwd(), String(env.SQLITE_DB_PATH || './data/memory.db')),
       learningsMdPath: path.resolve(process.cwd(), String(env.LEARNINGS_MD_PATH || './data/learnings.md')),
       skillsDir: path.resolve(process.cwd(), String(env.SKILLS_DIR || './skills')),
+      brainSkillsDir: path.resolve(process.cwd(), String(env.BRAIN_SKILLS_DIR || './data/brain-skills')),
     },
     logging: {
       level: String(env.LOG_LEVEL || 'info').trim().toLowerCase(),
@@ -210,6 +222,7 @@ function getPublicConfig(config) {
       timeoutMs: config.openrouter.timeoutMs,
       maxTokens: config.openrouter.maxTokens,
       temperature: config.openrouter.temperature,
+      reasoningEffort: config.openrouter.reasoningEffort,
       maxRetries: config.openrouter.maxRetries,
       requestsPerMinuteLimit: config.openrouter.requestsPerMinuteLimit,
       minRequestIntervalMs: config.openrouter.minRequestIntervalMs,
@@ -228,6 +241,7 @@ function getPublicConfig(config) {
         }
       : null,
     ai: { ...config.ai },
+    learning: { ...config.learning },
     chat: { ...config.chat },
     safety: { ...config.safety },
     dashboard: { ...config.dashboard },
