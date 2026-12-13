@@ -1,0 +1,319 @@
+'use strict';
+
+const EventEmitter = require('events');
+const crypto = require('crypto');
+const { stopPathfinder } = require('../bot/plugins');
+
+/**
+ * Coordinates task queuing, priority ordering, persistent recovery across server
+ * restarts/disconnects, cancellation, and live status updates.
+ */
+class TaskManager extends EventEmitter {
+  constructor({ executor, memoryManager, connectionManager, config, logger } = {}) {
+    super();
+    this.executor = executor;
+    this.memoryManager = memoryManager;
+    this.connectionManager = connectionManager;
+    this.config = config;
+    this.logger = logger;
+
+    this.queue = [];
+    this.activeTask = null;
+    this.activeAbortController = null;
+    this.processing = false;
+    this.lastTask = null;
+    this.rerunTimer = null;
+  }
+
+  enqueueTask({ instruction, requestedBy = 'system', priority = 5, rerunAttempt = 0, replaceCurrent = true }) {
+    const cleanInstruction = String(instruction || '').trim();
+    if (!cleanInstruction) {
+      throw new Error('Task instruction cannot be empty.');
+    }
+
+    // Immediate preemption: any new prompt cancels current/pending tasks so it runs right away
+    if (replaceCurrent) {
+      this.cancelAllTasks(`Replaced by new prompt: "${cleanInstruction}"`);
+    }
+
+    const task = {
+      id: `task_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+      instruction: cleanInstruction,
+      requestedBy,
+      status: 'pending',
+      priority: Math.min(10, Math.max(1, Number(priority) || 5)),
+      plan: [],
+      progress: {},
+      currentStep: 0,
+      errorCode: null,
+      errorMessage: null,
+      resultSummary: null,
+      rerunAttempt,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      completedAt: null,
+    };
+
+    this.lastTask = {
+      instruction: task.instruction,
+      requestedBy: task.requestedBy,
+      priority: task.priority,
+    };
+
+    if (this.memoryManager) {
+      this.memoryManager.saveTask(task);
+    }
+
+    this.queue.push(task);
+    this.queue.sort((a, b) => b.priority - a.priority);
+    this.emit('task_queued', task);
+    this.emit('status_change', this.getStatusSnapshot());
+
+    this._processNext();
+    return task;
+  }
+
+  /**
+   * Re-enqueue the most recent command (either from memory or persisted SQLite history).
+   */
+  rerunLastTask({ requestedBy = null } = {}) {
+    let source = this.lastTask;
+    if (!source && this.memoryManager) {
+      const recent = this.memoryManager.getRecentTasks(1);
+      if (recent.length > 0) {
+        source = {
+          instruction: recent[0].instruction,
+          requestedBy: recent[0].requestedBy,
+          priority: recent[0].priority,
+        };
+      }
+    }
+    if (!source || !source.instruction) {
+      return null;
+    }
+    return this.enqueueTask({
+      instruction: source.instruction,
+      requestedBy: requestedBy || source.requestedBy || 'system',
+      priority: source.priority || 5,
+      rerunAttempt: 0,
+    });
+  }
+
+  /**
+   * Load unfinished tasks from SQLite (e.g. after reconnect or bot restart)
+   * and resume them when connected.
+   */
+  resumePersistedTasks() {
+    if (!this.memoryManager) return [];
+    const resumable = this.memoryManager.getActiveOrResumableTasks();
+    const added = [];
+
+    for (const task of resumable) {
+      const alreadyQueued =
+        (this.activeTask && this.activeTask.id === task.id) ||
+        this.queue.some((t) => t.id === task.id);
+      if (!alreadyQueued) {
+        task.status = 'pending';
+        this.queue.push(task);
+        added.push(task);
+      }
+    }
+
+    if (added.length > 0) {
+      this.queue.sort((a, b) => b.priority - a.priority);
+      if (this.logger) {
+        this.logger.info(`Resuming ${added.length} unfinished task(s) from SQLite memory.`);
+      }
+      this._processNext();
+    }
+    return added;
+  }
+
+  pauseCurrentTask(reason = 'Paused') {
+    if (this.rerunTimer) {
+      clearTimeout(this.rerunTimer);
+      this.rerunTimer = null;
+    }
+    if (!this.activeTask || !this.activeAbortController) return false;
+    this.activeTask._pauseRequested = true;
+    this.activeTask._pauseReason = reason;
+    this.activeAbortController.abort();
+    return true;
+  }
+
+  cancelCurrentTask(reason = 'Cancelled by user') {
+    let cancelled = false;
+    if (this.activeTask && this.activeAbortController) {
+      this.activeTask._pauseRequested = false;
+      this.activeTask._pauseReason = reason;
+      this.activeAbortController.abort();
+      cancelled = true;
+    }
+    const bot = this.connectionManager?.getBot();
+    if (bot) {
+      try {
+        stopPathfinder(bot);
+        if (bot.pvp) bot.pvp.forceStop();
+        if (typeof bot.stopDigging === 'function') bot.stopDigging();
+      } catch (_err) {
+        // Ignore
+      }
+    }
+    this.emit('status_change', this.getStatusSnapshot());
+    return cancelled;
+  }
+
+  cancelAllTasks(reason = 'All tasks cancelled') {
+    if (this.rerunTimer) {
+      clearTimeout(this.rerunTimer);
+      this.rerunTimer = null;
+    }
+    for (const queued of this.queue) {
+      queued.status = 'cancelled';
+      queued.errorMessage = reason;
+      if (this.memoryManager) this.memoryManager.saveTask(queued);
+    }
+    this.queue = [];
+    this.cancelCurrentTask(reason);
+  }
+
+  getStatusSnapshot() {
+    const recent = this.memoryManager ? this.memoryManager.getRecentTasks(8) : [];
+    return {
+      activeTask: this.activeTask
+        ? {
+            id: this.activeTask.id,
+            instruction: this.activeTask.instruction,
+            requestedBy: this.activeTask.requestedBy,
+            status: this.activeTask.status,
+            priority: this.activeTask.priority,
+            currentStep: this.activeTask.currentStep,
+            plan: this.activeTask.plan,
+            progress: {
+              cycleCount: this.activeTask.progress?.cycleCount || 0,
+              lastTool: this.activeTask.progress?.lastTool || null,
+              lastToolOk: this.activeTask.progress?.lastToolOk ?? null,
+            },
+            errorMessage: this.activeTask.errorMessage,
+            resultSummary: this.activeTask.resultSummary,
+            updatedAt: this.activeTask.updatedAt,
+          }
+        : null,
+      queuedCount: this.queue.length,
+      queue: this.queue.map((t) => ({
+        id: t.id,
+        instruction: t.instruction,
+        requestedBy: t.requestedBy,
+        priority: t.priority,
+        status: t.status,
+      })),
+      recentTasks: recent.map((t) => ({
+        id: t.id,
+        instruction: t.instruction,
+        requestedBy: t.requestedBy,
+        status: t.status,
+        resultSummary: t.resultSummary,
+        errorMessage: t.errorMessage,
+        updatedAt: t.updatedAt,
+        completedAt: t.completedAt,
+      })),
+    };
+  }
+
+  async _processNext() {
+    if (this.processing) return;
+    if (this.queue.length === 0) return;
+
+    const bot = this.connectionManager?.getBot();
+    if (!bot || !bot.entity) {
+      return; // Will be resumed when bot_ready fires
+    }
+
+    this.processing = true;
+    try {
+      while (this.queue.length > 0) {
+        const currentBot = this.connectionManager?.getBot();
+        if (!currentBot || !currentBot.entity) break;
+
+        const nextTask = this.queue.shift();
+        this.activeTask = nextTask;
+        this.activeAbortController = new AbortController();
+
+        this.emit('task_started', nextTask);
+        this.emit('status_change', this.getStatusSnapshot());
+
+        const finishedTask = await this.executor.executeTask(nextTask, {
+          getBot: () => this.connectionManager?.getBot(),
+          abortController: this.activeAbortController,
+        });
+
+        this.activeTask = null;
+        this.activeAbortController = null;
+
+        if (finishedTask.status === 'completed') {
+          this.emit('task_completed', finishedTask);
+        } else if (finishedTask.status === 'failed') {
+          this.emit('task_failed', finishedTask);
+          this._maybeAutoRerun(finishedTask);
+        } else if (finishedTask.status === 'cancelled') {
+          this.emit('task_cancelled', finishedTask);
+        } else if (finishedTask.status === 'paused') {
+          this.emit('task_paused', finishedTask);
+          break; // Wait for reconnect/resume
+        }
+
+        this.emit('status_change', this.getStatusSnapshot());
+      }
+    } finally {
+      this.processing = false;
+      if (this.queue.length > 0) {
+        setImmediate(() => this._processNext());
+      }
+    }
+  }
+
+  _maybeAutoRerun(failedTask) {
+    const autoRerun = this.config?.ai?.autoRerunOnError ?? true;
+    const maxReruns = this.config?.ai?.maxAutoReruns ?? 2;
+    const delayMs = this.config?.ai?.rerunDelayMs ?? 3000;
+    const nonRerunnable = new Set(['MISSING_API_KEY', 'INVALID_API_KEY', 'INSUFFICIENT_CREDITS', 'MISSING_MODEL']);
+
+    if (!autoRerun || maxReruns <= 0) return;
+    if (failedTask.errorCode && nonRerunnable.has(failedTask.errorCode)) return;
+
+    const currentAttempt = failedTask.rerunAttempt || 0;
+    if (currentAttempt >= maxReruns) return;
+
+    const nextAttempt = currentAttempt + 1;
+    if (this.logger) {
+      this.logger.warn(
+        `Auto-rerunning failed command "${failedTask.instruction}" (attempt ${nextAttempt}/${maxReruns}) in ${delayMs}ms...`
+      );
+    }
+
+    this.emit('task_rerunning', {
+      instruction: failedTask.instruction,
+      attempt: nextAttempt,
+      maxAttempts: maxReruns,
+      delayMs,
+      previousError: failedTask.errorMessage,
+    });
+
+    if (this.rerunTimer) {
+      clearTimeout(this.rerunTimer);
+    }
+    this.rerunTimer = setTimeout(() => {
+      this.rerunTimer = null;
+      this.enqueueTask({
+        instruction: failedTask.instruction,
+        requestedBy: failedTask.requestedBy,
+        priority: failedTask.priority,
+        rerunAttempt: nextAttempt,
+      });
+    }, delayMs);
+  }
+}
+
+module.exports = {
+  TaskManager,
+};

@@ -1,0 +1,516 @@
+'use strict';
+
+const { Vec3 } = require('vec3');
+const { goals } = require('mineflayer-pathfinder');
+const { normalizeMinecraftName } = require('../utils/validation');
+const { stopPathfinder } = require('../bot/plugins');
+const { SKILL_GENERATOR_NAMES, generateSkillBlueprint } = require('../builder/skill-adapter');
+
+/**
+ * Generates coordinate-based structural blueprints and executes construction
+ * deterministically with material accounting, area inspection, and verification.
+ */
+class BlueprintEngine {
+  /**
+   * Generate a blueprint from a template or custom block list.
+   */
+  static generateBlueprint(spec) {
+    const type = normalizeMinecraftName(spec.template || spec.type || 'house');
+
+    if (type === 'custom') {
+      const blocks = (spec.blocks || []).map((b) => ({
+        dx: Math.floor(Number(b.dx)),
+        dy: Math.floor(Number(b.dy)),
+        dz: Math.floor(Number(b.dz)),
+        block: normalizeMinecraftName(b.block),
+      }));
+      return {
+        name: spec.name || 'custom_structure',
+        template: 'custom',
+        dimensions: _computeBounds(blocks),
+        blocks,
+      };
+    }
+
+    if (type === 'floor' || type === 'platform') {
+      const width = Math.max(2, Math.min(24, Math.floor(spec.width || 6)));
+      const length = Math.max(2, Math.min(24, Math.floor(spec.length || 6)));
+      const mat = normalizeMinecraftName(spec.material || spec.floorMaterial || 'oak_planks');
+      const blocks = [];
+      for (let x = 0; x < width; x++) {
+        for (let z = 0; z < length; z++) {
+          blocks.push({ dx: x, dy: 0, dz: z, block: mat });
+        }
+      }
+      return {
+        name: spec.name || `${width}x${length}_platform`,
+        template: 'platform',
+        dimensions: { width, height: 1, length },
+        blocks,
+      };
+    }
+
+    if (type === 'wall') {
+      const length = Math.max(2, Math.min(32, Math.floor(spec.length || 8)));
+      const height = Math.max(2, Math.min(10, Math.floor(spec.height || 3)));
+      const axis = spec.axis === 'z' ? 'z' : 'x';
+      const mat = normalizeMinecraftName(spec.material || spec.wallMaterial || 'cobblestone');
+      const blocks = [];
+      for (let y = 0; y < height; y++) {
+        for (let i = 0; i < length; i++) {
+          blocks.push({
+            dx: axis === 'x' ? i : 0,
+            dy: y,
+            dz: axis === 'z' ? i : 0,
+            block: mat,
+          });
+        }
+      }
+      return {
+        name: spec.name || `${length}x${height}_wall`,
+        template: 'wall',
+        dimensions: {
+          width: axis === 'x' ? length : 1,
+          height,
+          length: axis === 'z' ? length : 1,
+        },
+        blocks,
+      };
+    }
+
+    // Default: house / wooden_house / cabin / shelter
+    const isShelter = type === 'shelter' || type === 'hut';
+    const width = Math.max(5, Math.min(18, Math.floor(spec.width || (isShelter ? 5 : 8))));
+    const length = Math.max(5, Math.min(18, Math.floor(spec.length || (isShelter ? 5 : 8))));
+    const wallHeight = Math.max(3, Math.min(8, Math.floor(spec.height || 4)));
+
+    const wallMat = normalizeMinecraftName(spec.wallMaterial || 'oak_planks');
+    const floorMat = normalizeMinecraftName(spec.floorMaterial || 'cobblestone');
+    const roofMat = normalizeMinecraftName(spec.roofMaterial || 'oak_planks');
+    const pillarMat = normalizeMinecraftName(spec.pillarMaterial || 'oak_log');
+    const windowMat = normalizeMinecraftName(spec.windowMaterial || 'glass_pane');
+    const doorMat = normalizeMinecraftName(spec.doorMaterial || 'oak_door');
+
+    const includeWindows = spec.includeWindows !== false;
+    const includeDoor = spec.includeDoor !== false;
+    const includeRoof = spec.includeRoof !== false;
+    const includeCraftingTable = spec.includeCraftingTable !== false;
+    const includeFurnace = spec.includeFurnace !== false;
+    const includeChest = spec.includeChest !== false;
+    const includeTorch = spec.includeTorch !== false;
+
+    const blocks = [];
+    const doorX = Math.floor(width / 2);
+
+    // 1. Floor at dy = 0
+    for (let x = 0; x < width; x++) {
+      for (let z = 0; z < length; z++) {
+        blocks.push({ dx: x, dy: 0, dz: z, block: floorMat });
+      }
+    }
+
+    // 2. Walls (dy = 1 .. wallHeight)
+    for (let y = 1; y <= wallHeight; y++) {
+      for (let x = 0; x < width; x++) {
+        for (let z = 0; z < length; z++) {
+          const isEdgeX = x === 0 || x === width - 1;
+          const isEdgeZ = z === 0 || z === length - 1;
+          if (!isEdgeX && !isEdgeZ) continue;
+
+          // Door opening on front wall (z = 0, x = doorX, y = 1 and 2)
+          if (includeDoor && z === 0 && x === doorX && (y === 1 || y === 2)) {
+            if (y === 1) {
+              blocks.push({ dx: x, dy: y, dz: z, block: doorMat, meta: 'door' });
+            }
+            continue;
+          }
+
+          // Corner pillars
+          if (isEdgeX && isEdgeZ) {
+            blocks.push({ dx: x, dy: y, dz: z, block: pillarMat });
+            continue;
+          }
+
+          // Windows at y = 2 on centered wall segments (avoid corners and door)
+          const isWindowHeight = y === 2;
+          const isFrontWindow =
+            isWindowHeight &&
+            z === 0 &&
+            x > 1 &&
+            x < width - 2 &&
+            Math.abs(x - doorX) >= 2 &&
+            x % 2 === 1;
+          const isBackWindow =
+            isWindowHeight &&
+            z === length - 1 &&
+            x > 1 &&
+            x < width - 2 &&
+            x % 2 === 0;
+          const isSideWindow =
+            isWindowHeight &&
+            isEdgeX &&
+            z > 1 &&
+            z < length - 2 &&
+            z % 2 === 0;
+
+          if (includeWindows && (isFrontWindow || isBackWindow || isSideWindow)) {
+            blocks.push({ dx: x, dy: y, dz: z, block: windowMat });
+            continue;
+          }
+
+          blocks.push({ dx: x, dy: y, dz: z, block: wallMat });
+        }
+      }
+    }
+
+    // 3. Roof at dy = wallHeight + 1
+    if (includeRoof) {
+      const roofY = wallHeight + 1;
+      for (let x = 0; x < width; x++) {
+        for (let z = 0; z < length; z++) {
+          blocks.push({ dx: x, dy: roofY, dz: z, block: roofMat });
+        }
+      }
+    }
+
+    // 4. Interior utility stations against back wall (z = length - 2)
+    const interiorZ = Math.max(1, length - 2);
+    if (includeCraftingTable && width >= 5) {
+      blocks.push({ dx: 1, dy: 1, dz: interiorZ, block: 'crafting_table' });
+    }
+    if (includeFurnace && width >= 5) {
+      blocks.push({ dx: 2, dy: 1, dz: interiorZ, block: 'furnace' });
+    }
+    if (includeChest && width >= 5) {
+      blocks.push({ dx: width - 2, dy: 1, dz: interiorZ, block: 'chest' });
+    }
+    if (includeTorch && width >= 5 && length >= 5) {
+      blocks.push({ dx: 1, dy: 2, dz: 1, block: 'torch' });
+      blocks.push({ dx: width - 2, dy: 2, dz: interiorZ, block: 'torch' });
+    }
+
+    return {
+      name: spec.name || `${width}x${length}_house`,
+      template: type,
+      dimensions: {
+        width,
+        height: includeRoof ? wallHeight + 2 : wallHeight + 1,
+        length,
+      },
+      blocks,
+    };
+  }
+
+  /**
+   * Async blueprint resolver: routes architectural templates to the 23
+   * minecraft-builder-skill generators while preserving survival templates
+   * (wooden_house, shelter, platform, custom).
+   */
+  static async resolveBlueprint(spec = {}, version = '1.21.11') {
+    let type = normalizeMinecraftName(spec.template || spec.type || 'house');
+    if (type === 'cottage') type = 'house';
+
+    const localOnly = new Set(['wooden_house', 'shelter', 'hut', 'platform', 'floor', 'custom']);
+    const useSkill = !localOnly.has(type) && SKILL_GENERATOR_NAMES.includes(type);
+    if (useSkill) {
+      return generateSkillBlueprint(type, spec, version);
+    }
+    return BlueprintEngine.generateBlueprint(spec);
+  }
+
+  /**
+   * Count all materials needed to construct a blueprint.
+   */
+  static calculateMaterialRequirements(blueprint) {
+    const counts = {};
+    let totalBlocks = 0;
+    for (const entry of blueprint.blocks || []) {
+      const base = normalizeMinecraftName(entry.block);
+      if (!base || base === 'air') continue;
+      totalBlocks += 1;
+      if (entry.skipPlacement) continue;
+      const itemName = entry.item === undefined ? base : normalizeMinecraftName(entry.item || '');
+      if (!itemName) continue;
+      counts[itemName] = (counts[itemName] || 0) + 1;
+    }
+    return {
+      totalBlocks,
+      materials: counts,
+    };
+  }
+
+  /**
+   * Compare blueprint requirements against bot inventory and return missing materials.
+   */
+  static checkInventoryMaterials(blueprint, inventoryMap) {
+    const { totalBlocks, materials } = BlueprintEngine.calculateMaterialRequirements(blueprint);
+    const missing = {};
+    const available = {};
+    for (const [mat, needed] of Object.entries(materials)) {
+      const held = inventoryMap[mat] || 0;
+      available[mat] = held;
+      if (held < needed) {
+        missing[mat] = needed - held;
+      }
+    }
+    return {
+      hasAllMaterials: Object.keys(missing).length === 0,
+      totalBlocks,
+      required: materials,
+      available,
+      missing,
+    };
+  }
+
+  /**
+   * Inspect a world area starting at origin for hazards, terrain, and protected zones.
+   */
+  static inspectBuildArea(bot, origin, blueprint, { memoryManager } = {}) {
+    const start = new Vec3(Math.floor(origin.x), Math.floor(origin.y), Math.floor(origin.z));
+    const dims = blueprint.dimensions || _computeBounds(blueprint.blocks || []);
+
+    let solidGroundCount = 0;
+    let airBelowCount = 0;
+    let obstructionCount = 0;
+    let hazardCount = 0;
+    let protectedHit = null;
+
+    for (let x = 0; x < dims.width; x++) {
+      for (let z = 0; z < dims.length; z++) {
+        const groundBlock = bot.blockAt(start.offset(x, -1, z));
+        if (!groundBlock || groundBlock.boundingBox === 'empty') {
+          airBelowCount += 1;
+        } else {
+          solidGroundCount += 1;
+        }
+
+        for (let y = 0; y < dims.height; y++) {
+          const p = start.offset(x, y, z);
+          if (memoryManager) {
+            const check = memoryManager.isProtectedPosition(p);
+            if (check.protected && !protectedHit) {
+              protectedHit = { pos: { x: p.x, y: p.y, z: p.z }, reason: check.reason };
+            }
+          }
+          const blk = bot.blockAt(p);
+          if (!blk) continue;
+          if (blk.name === 'lava' || blk.name === 'water' || blk.name === 'fire') {
+            hazardCount += 1;
+          } else if (blk.boundingBox !== 'empty') {
+            obstructionCount += 1;
+          }
+        }
+      }
+    }
+
+    return {
+      origin: { x: start.x, y: start.y, z: start.z },
+      dimensions: dims,
+      solidGroundCount,
+      airBelowCount,
+      obstructionCount,
+      hazardCount,
+      protectedConflict: protectedHit,
+      suitable: !protectedHit && hazardCount === 0,
+    };
+  }
+
+  /**
+   * Execute a blueprint block-by-block in bottom-up order.
+   */
+  static async executeBlueprint(bot, origin, blueprint, { config, memoryManager, logger, abortSignal } = {}) {
+    const start = new Vec3(Math.floor(origin.x), Math.floor(origin.y), Math.floor(origin.z));
+    const maxBlocks = config?.safety?.maxBuildBlocks || 400;
+
+    if ((blueprint.blocks || []).length > maxBlocks) {
+      return {
+        ok: false,
+        errorCode: 'BLUEPRINT_TOO_LARGE',
+        error: `Blueprint requires ${blueprint.blocks.length} blocks, exceeding MAX_BUILD_BLOCKS (${maxBlocks}).`,
+      };
+    }
+
+    // Sort by placement phase (solid structural blocks before doors/torches/signs), then bottom-to-top
+    const ordered = [...blueprint.blocks]
+      .filter((step) => !step.skipPlacement)
+      .sort((a, b) => {
+        const phaseDiff = (a.phase ?? 0) - (b.phase ?? 0);
+        if (phaseDiff !== 0) return phaseDiff;
+        if (a.dy !== b.dy) return a.dy - b.dy;
+        const aUtil = ['crafting_table', 'furnace', 'chest', 'torch', 'oak_door'].includes(a.block) ? 1 : 0;
+        const bUtil = ['crafting_table', 'furnace', 'chest', 'torch', 'oak_door'].includes(b.block) ? 1 : 0;
+        if (aUtil !== bUtil) return aUtil - bUtil;
+        return a.dx - b.dx || a.dz - b.dz;
+      });
+
+    let placed = 0;
+    let alreadyCorrect = 0;
+    const failed = [];
+
+    for (const step of ordered) {
+      if (abortSignal?.aborted) {
+        stopPathfinder(bot);
+        return {
+          ok: false,
+          errorCode: 'CANCELLED',
+          error: 'Build cancelled by user/system.',
+          placed,
+          alreadyCorrect,
+          failedCount: failed.length,
+        };
+      }
+
+      const targetPos = start.offset(step.dx, step.dy, step.dz);
+      const existing = bot.blockAt(targetPos);
+
+      if (existing && normalizeMinecraftName(existing.name) === step.block) {
+        alreadyCorrect += 1;
+        continue;
+      }
+
+      // Skip replacing non-air solid blocks if they are already blocking (unless replaceable grass/snow/water)
+      if (
+        existing &&
+        existing.boundingBox !== 'empty' &&
+        !['short_grass', 'tall_grass', 'grass', 'fern', 'snow', 'water', 'air'].includes(existing.name)
+      ) {
+        failed.push({ pos: targetPos, block: step.block, reason: `Occupied by ${existing.name}` });
+        continue;
+      }
+
+      const itemKey = step.item || step.block;
+      const item = findBlockItemInInventory(bot, itemKey);
+      if (!item) {
+        failed.push({ pos: targetPos, block: itemKey, reason: `Missing ${itemKey} in inventory` });
+        continue;
+      }
+
+      // Move within placement range (3.5 blocks)
+      const dist = bot.entity.position.distanceTo(targetPos);
+      if (dist > 4.2 || dist < 1.3) {
+        try {
+          await bot.pathfinder.goto(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 3));
+        } catch (_navErr) {
+          // Try placing from current position if still reachable
+        }
+      }
+
+      // If bot is standing inside the target block, step away first
+      const botFeet = bot.entity.position.floored();
+      if (
+        botFeet.x === targetPos.x &&
+        (botFeet.y === targetPos.y || botFeet.y + 1 === targetPos.y) &&
+        botFeet.z === targetPos.z
+      ) {
+        try {
+          await bot.pathfinder.goto(new goals.GoalNear(targetPos.x + 2, targetPos.y, targetPos.z + 2, 1));
+        } catch (_err) {
+          // Best effort step out
+        }
+      }
+
+      const ref = findReferenceBlock(bot, targetPos);
+      if (!ref) {
+        failed.push({ pos: targetPos, block: step.block, reason: 'No adjacent solid reference block' });
+        continue;
+      }
+
+      try {
+        await bot.equip(item, 'hand');
+        await bot.placeBlock(ref.referenceBlock, ref.faceVector);
+        placed += 1;
+      } catch (err) {
+        failed.push({ pos: targetPos, block: step.block, reason: err.message });
+      }
+    }
+
+    // Verify placed blocks & register structure protection
+    let verifiedCount = 0;
+    for (const step of ordered) {
+      const targetPos = start.offset(step.dx, step.dy, step.dz);
+      const blk = bot.blockAt(targetPos);
+      if (
+        blk &&
+        (blk.name === step.block ||
+          (step.item && blk.name === step.item) ||
+          (step.meta === 'door' && blk.name.includes('door')))
+      ) {
+        verifiedCount += 1;
+      }
+    }
+
+    if (memoryManager && placed > 0) {
+      const dims = blueprint.dimensions || _computeBounds(blueprint.blocks);
+      memoryManager.addProtectedZone({
+        name: `build_${blueprint.name}_${start.x}_${start.y}_${start.z}`,
+        dimension: bot.game?.dimension || 'overworld',
+        min: start,
+        max: start.offset(dims.width - 1, dims.height - 1, dims.length - 1),
+        reason: `Constructed ${blueprint.name}`,
+      });
+      if (logger) {
+        logger.info(`Registered protected zone for "${blueprint.name}" at (${start.x}, ${start.y}, ${start.z}).`);
+      }
+    }
+
+    return {
+      ok: failed.length === 0 || placed > 0,
+      blueprint: blueprint.name,
+      origin: { x: start.x, y: start.y, z: start.z },
+      totalPlanned: ordered.length,
+      placed,
+      alreadyCorrect,
+      verifiedCount,
+      failedCount: failed.length,
+      failedSample: failed.slice(0, 5),
+    };
+  }
+}
+
+function findBlockItemInInventory(bot, blockName) {
+  const items = bot.inventory?.items() || [];
+  const exact = items.find((i) => normalizeMinecraftName(i.name) === blockName);
+  if (exact) return exact;
+  // Allow any plank/log variant if generic fallback needed? Keep strict unless exact match exists.
+  return null;
+}
+
+function findReferenceBlock(bot, targetPos) {
+  const offsets = [
+    new Vec3(0, -1, 0), // Place on top of block below (most natural)
+    new Vec3(1, 0, 0),
+    new Vec3(-1, 0, 0),
+    new Vec3(0, 0, 1),
+    new Vec3(0, 0, -1),
+    new Vec3(0, 1, 0),
+  ];
+
+  for (const dir of offsets) {
+    const neighborPos = targetPos.plus(dir);
+    const neighbor = bot.blockAt(neighborPos);
+    if (neighbor && neighbor.boundingBox === 'block') {
+      return {
+        referenceBlock: neighbor,
+        faceVector: dir.scaled(-1),
+      };
+    }
+  }
+  return null;
+}
+
+function _computeBounds(blocks) {
+  if (!blocks || blocks.length === 0) return { width: 1, height: 1, length: 1 };
+  let maxX = 0;
+  let maxY = 0;
+  let maxZ = 0;
+  for (const b of blocks) {
+    if (b.dx > maxX) maxX = b.dx;
+    if (b.dy > maxY) maxY = b.dy;
+    if (b.dz > maxZ) maxZ = b.dz;
+  }
+  return { width: maxX + 1, height: maxY + 1, length: maxZ + 1 };
+}
+
+module.exports = {
+  BlueprintEngine,
+};

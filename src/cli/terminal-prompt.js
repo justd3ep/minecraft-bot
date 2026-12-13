@@ -1,0 +1,340 @@
+'use strict';
+
+const readline = require('readline');
+const { summarizeInventory, getEquippedSlots } = require('../tools/inventory');
+const { logEvents } = require('../utils/logger');
+
+/**
+ * Interactive terminal command/prompt REPL so the user can operate the bot
+ * completely from the terminal without running or opening the web UI.
+ */
+class TerminalPrompt {
+  constructor({
+    config,
+    connectionManager,
+    taskManager,
+    chatHandler,
+    openrouter,
+    memoryManager,
+    onExit,
+    input = process.stdin,
+    output = process.stdout,
+  } = {}) {
+    this.config = config;
+    this.connectionManager = connectionManager;
+    this.taskManager = taskManager;
+    this.chatHandler = chatHandler;
+    this.openrouter = openrouter;
+    this.memoryManager = memoryManager;
+    this.onExit = onExit;
+    this.input = input;
+    this.output = output;
+
+    this.rl = null;
+    this.started = false;
+    this._boundListeners = [];
+  }
+
+  start() {
+    if (this.started) return;
+    this.started = true;
+
+    const botName = this.config?.minecraft?.username || 'AI_Bot';
+    this.rl = readline.createInterface({
+      input: this.input,
+      output: this.output,
+      prompt: `${botName}> `,
+      terminal: Boolean(this.input.isTTY),
+    });
+
+    this._writeBanner();
+    this._bindEvents();
+
+    this.rl.on('line', async (rawLine) => {
+      const line = String(rawLine || '').trim();
+      if (!line) {
+        if (this.started) this.rl.prompt();
+        return;
+      }
+
+      try {
+        await this.handleLine(line);
+      } catch (err) {
+        this.printLine(`[terminal] Error: ${err.message}`);
+      }
+
+      if (this.started && this.rl) {
+        this.rl.prompt();
+      }
+    });
+
+    this.rl.on('SIGINT', async () => {
+      this.printLine('\nShutting down...');
+      if (typeof this.onExit === 'function') {
+        await this.onExit();
+      } else {
+        this.stop();
+      }
+    });
+
+    this.rl.prompt();
+  }
+
+  stop() {
+    if (!this.started) return;
+    this.started = false;
+
+    for (const { emitter, event, fn } of this._boundListeners) {
+      emitter.removeListener(event, fn);
+    }
+    this._boundListeners = [];
+
+    if (this.rl) {
+      this.rl.close();
+      this.rl = null;
+    }
+  }
+
+  printLine(text) {
+    if (!this.output) return;
+    if (this.rl && this.input.isTTY) {
+      readline.clearLine(this.output, 0);
+      readline.cursorTo(this.output, 0);
+      this.output.write(`${text}\n`);
+      this.rl.prompt(true);
+    } else {
+      this.output.write(`${text}\n`);
+    }
+  }
+
+  _writeBanner() {
+    this.printLine('');
+    this.printLine('=== Minecraft AI Terminal Prompt ===');
+    this.printLine('Type any natural-language instruction (e.g. "collect 16 oak logs and return to base")');
+    this.printLine('Commands: /help  /status  /inv  /stop  /pause  /resume  /rerun  /model  /usage  /say <msg>  /reconnect  /quit');
+    this.printLine('====================================');
+  }
+
+  _bindEvents() {
+    const bind = (emitter, event, fn) => {
+      if (!emitter) return;
+      emitter.on(event, fn);
+      this._boundListeners.push({ emitter, event, fn });
+    };
+
+    bind(this.taskManager, 'task_started', (task) => {
+      this.printLine(`[TASK STARTED] "${task.instruction}" (${task.id})`);
+    });
+
+    bind(this.taskManager, 'task_completed', (task) => {
+      this.printLine(`[TASK COMPLETED] "${task.instruction}" -> ${task.resultSummary || 'Done'}`);
+    });
+
+    bind(this.taskManager, 'task_failed', (task) => {
+      this.printLine(`[TASK FAILED] "${task.instruction}" -> ${task.errorMessage || 'Unknown error'}`);
+    });
+
+    bind(this.taskManager, 'task_rerunning', (info) => {
+      this.printLine(
+        `[AUTO-RERUN ${info.attempt}/${info.maxAttempts}] Rerunning "${info.instruction}" in ${Math.round(
+          info.delayMs / 1000
+        )}s...`
+      );
+    });
+
+    bind(this.taskManager, 'task_cancelled', (task) => {
+      this.printLine(`[TASK CANCELLED] "${task.instruction}"`);
+    });
+
+    bind(this.connectionManager, 'bot_ready', ({ bot, isReconnect }) => {
+      const pos = bot?.entity?.position;
+      const coords = pos ? `(${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)})` : '';
+      this.printLine(`[CONNECTED] ${isReconnect ? 'Reconnected' : 'Spawned'} as "${bot.username}" at ${coords}`);
+    });
+
+    bind(this.connectionManager, 'disconnected', ({ reason }) => {
+      this.printLine(`[DISCONNECTED] ${reason}`);
+    });
+
+    // Keep prompt clean whenever background winston logs write to stdout
+    bind(logEvents, 'log', () => {
+      if (this.rl && this.input.isTTY) {
+        setImmediate(() => {
+          if (this.started && this.rl) {
+            this.rl.prompt(true);
+          }
+        });
+      }
+    });
+  }
+
+  async handleLine(rawLine) {
+    const line = String(rawLine || '').trim();
+    if (!line) return { handled: false };
+
+    const lower = line.toLowerCase();
+
+    if (lower === '/help' || lower === 'help' || lower === '?') {
+      this.printLine(
+        [
+          'Terminal Commands:',
+          '  <any instruction>   Give the AI a gameplay task (e.g. "mine 32 iron", "build a 8x8 wooden house")',
+          '  /status             Show connection, position, health, hunger, and active task',
+          '  /inv                Show bot inventory & equipped items',
+          '  /stop               Cancel all tasks and halt movement/combat',
+          '  /pause              Pause current task (resumable later)',
+          '  /resume             Resume paused or unfinished tasks',
+          '  /rerun              Rerun the last failed or completed command',
+          '  /model [id]         Show or switch the exact OpenRouter model ID',
+          '  /usage              Show OpenRouter token & request usage',
+          '  /say <text>         Send a chat message to the Minecraft server',
+          '  /reconnect          Reconnect to the Minecraft server',
+          '  /quit | /exit       Gracefully disconnect and exit',
+        ].join('\n')
+      );
+      return { handled: true, command: 'help' };
+    }
+
+    if (lower === '/quit' || lower === '/exit' || lower === 'exit' || lower === 'quit') {
+      this.printLine('Disconnecting and exiting...');
+      if (typeof this.onExit === 'function') {
+        await this.onExit();
+      } else {
+        this.stop();
+      }
+      return { handled: true, command: 'quit' };
+    }
+
+    if (lower === '/status' || lower === 'status') {
+      const conn = this.connectionManager?.getStatus();
+      const bot = this.connectionManager?.getBot();
+      const snap = this.taskManager?.getStatusSnapshot();
+      const pos = bot?.entity?.position;
+      const posStr = pos ? `(${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)})` : 'not spawned';
+      const hpStr = bot?.entity ? `HP ${Math.round(bot.health ?? 20)}/20 | Food ${Math.round(bot.food ?? 20)}/20` : 'offline';
+
+      this.printLine(`Connection: ${conn?.status || 'unknown'} (${conn?.host}:${conn?.port} as ${conn?.username})`);
+      this.printLine(`State: ${hpStr} | Pos: ${posStr} | Model: ${this.openrouter?.getModel()}`);
+      if (snap?.activeTask) {
+        this.printLine(
+          `Active Task: [${snap.activeTask.status}] "${snap.activeTask.instruction}" (cycle ${snap.activeTask.progress?.cycleCount || 0})`
+        );
+        for (const step of snap.activeTask.plan || []) {
+          this.printLine(`  - [${step.status}] ${step.title}`);
+        }
+      } else {
+        this.printLine(`Active Task: Idle (queued: ${snap?.queuedCount || 0})`);
+      }
+      return { handled: true, command: 'status' };
+    }
+
+    if (lower === '/inv' || lower === '/inventory' || lower === 'inventory' || lower === 'inv') {
+      const bot = this.connectionManager?.getBot();
+      if (!bot || !bot.entity) {
+        this.printLine('Bot is not connected/spawned.');
+        return { handled: true, command: 'inventory' };
+      }
+      const inv = summarizeInventory(bot);
+      const eq = getEquippedSlots(bot);
+      this.printLine(`Slots used: ${inv.totalStacks}/36 (free: ${inv.emptySlots})`);
+      this.printLine(`Equipped -> hand: ${eq.hand?.name || 'none'}, off-hand: ${eq.offHand?.name || 'none'}, armor: ${[eq.head?.name, eq.torso?.name, eq.legs?.name, eq.feet?.name].filter(Boolean).join(', ') || 'none'}`);
+      const entries = Object.entries(inv.counts).sort((a, b) => b[1] - a[1]);
+      if (entries.length === 0) {
+        this.printLine('Items: (empty)');
+      } else {
+        this.printLine(`Items: ${entries.map(([k, v]) => `${k} x${v}`).join(', ')}`);
+      }
+      return { handled: true, command: 'inventory' };
+    }
+
+    if (lower === '/stop' || lower === 'stop') {
+      this.taskManager?.cancelAllTasks('Stopped from terminal');
+      this.printLine('Stopped all tasks and movement.');
+      return { handled: true, command: 'stop' };
+    }
+
+    if (lower === '/pause' || lower === 'pause') {
+      const paused = this.taskManager?.pauseCurrentTask('Paused from terminal');
+      this.printLine(paused ? 'Paused active task.' : 'No active task to pause.');
+      return { handled: true, command: 'pause' };
+    }
+
+    if (lower === '/resume' || lower === 'resume') {
+      const resumed = this.taskManager?.resumePersistedTasks() || [];
+      this.printLine(resumed.length > 0 ? `Resumed ${resumed.length} task(s).` : 'No paused or unfinished tasks found.');
+      return { handled: true, command: 'resume' };
+    }
+
+    if (lower === '/rerun' || lower === 'rerun' || lower === '/retry' || lower === 'retry') {
+      const rerunTask = this.taskManager?.rerunLastTask({ requestedBy: 'terminal' });
+      if (!rerunTask) {
+        this.printLine('No previous command found to rerun.');
+      } else {
+        this.printLine(`Rerunning command (${rerunTask.id}): "${rerunTask.instruction}"`);
+      }
+      return { handled: true, command: 'rerun', task: rerunTask || null };
+    }
+
+    if (lower === '/usage') {
+      const usage = this.openrouter?.getUsageStats();
+      this.printLine(
+        `Session: ${usage?.session?.requests || 0} requests, ${usage?.session?.totalTokens || 0} tokens | Total (SQLite): ${usage?.persistent?.totalRequests || 0} requests, ${usage?.persistent?.totalTokens || 0} tokens`
+      );
+      return { handled: true, command: 'usage' };
+    }
+
+    if (lower === '/model' || lower.startsWith('/model ')) {
+      const nextModel = line.slice('/model'.length).trim();
+      if (!nextModel) {
+        this.printLine(`Current OpenRouter model: ${this.openrouter?.getModel()}`);
+      } else {
+        const updated = this.openrouter?.setModel(nextModel);
+        this.printLine(`Switched active OpenRouter model to: ${updated}`);
+      }
+      return { handled: true, command: 'model' };
+    }
+
+    if (lower.startsWith('/say ')) {
+      const msg = line.slice(5).trim();
+      if (!msg) {
+        this.printLine('Usage: /say <message>');
+      } else if (!this.connectionManager?.isConnected()) {
+        this.printLine('Cannot send chat: bot is not connected.');
+      } else {
+        this.chatHandler.sendChat(msg);
+        this.printLine(`Sent chat: ${msg}`);
+      }
+      return { handled: true, command: 'say' };
+    }
+
+    if (lower === '/reconnect') {
+      this.printLine('Reconnecting to Minecraft server...');
+      this.connectionManager?.connect().catch((err) => {
+        this.printLine(`Reconnect attempt failed: ${err.message}`);
+      });
+      return { handled: true, command: 'reconnect' };
+    }
+
+    // Any unknown slash command warns user instead of sending to LLM
+    if (line.startsWith('/')) {
+      this.printLine(`Unknown terminal command "${line}". Type /help for available commands.`);
+      return { handled: false, command: 'unknown' };
+    }
+
+    // Natural-language gameplay objective -> immediately preempts any running task
+    if (!this.connectionManager?.isConnected()) {
+      this.printLine('Note: Bot is not currently spawned; command will start as soon as connected.');
+    }
+
+    const res = await this.chatHandler.executeCommand({
+      instruction: line,
+      requestedBy: 'terminal',
+    });
+
+    return { handled: true, command: 'objective', result: res };
+  }
+}
+
+module.exports = {
+  TerminalPrompt,
+};

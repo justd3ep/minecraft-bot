@@ -1,0 +1,258 @@
+'use strict';
+
+const { defaultConfig, validateConfig } = require('./utils/config');
+const { createLogger } = require('./utils/logger');
+const { MemoryManager } = require('./memory/memory-manager');
+const { BotConnectionManager } = require('./bot/connection');
+const { OpenRouterClient } = require('./ai/openrouter');
+const { ToolCaller } = require('./ai/tool-caller');
+const { Planner } = require('./ai/planner');
+const { createDefaultToolRegistry } = require('./tools');
+const { RecoveryEngine } = require('./planning/recovery');
+const { TaskExecutor } = require('./planning/executor');
+const { TaskManager } = require('./planning/task-manager');
+const { ChatHandler } = require('./chat/chat-handler');
+const { DashboardServer } = require('./server/dashboard-server');
+const { TerminalPrompt } = require('./cli/terminal-prompt');
+
+/**
+ * Assemble and run the Autonomous AI Minecraft Player runtime.
+ */
+async function createApplication(customConfig = null) {
+  const config = customConfig || defaultConfig;
+  const logger = createLogger({
+    logDir: config.logging.dir,
+    level: config.logging.level,
+    apiKeyHint: config.openrouter.apiKey,
+  });
+
+  const validation = validateConfig(config);
+  for (const warn of validation.warnings) {
+    logger.warn(warn);
+  }
+  if (!validation.valid) {
+    for (const err of validation.errors) {
+      logger.error(`Configuration error: ${err}`);
+    }
+    throw new Error(`Invalid configuration: ${validation.errors.join('; ')}`);
+  }
+
+  logger.info(
+    `Loaded config -> Server: ${config.minecraft.host}:${config.minecraft.port} | Username: "${config.minecraft.username}" | OpenRouter Model: "${config.openrouter.model}"`
+  );
+
+  const memoryManager = new MemoryManager(config.storage.sqliteDbPath, logger.childModule('memory'));
+  const openrouter = new OpenRouterClient(config, {
+    logger: logger.childModule('openrouter'),
+    memoryManager,
+  });
+
+  let taskManager = null;
+  let chatHandler = null;
+  const registry = createDefaultToolRegistry({
+    config,
+    logger: logger.childModule('tools'),
+    memoryManager,
+    getTaskManager: () => taskManager,
+    getChatHandler: () => chatHandler,
+  });
+
+  const toolCaller = new ToolCaller({
+    openrouter,
+    registry,
+    config,
+    logger: logger.childModule('tool-caller'),
+  });
+
+  const planner = new Planner({
+    openrouter,
+    toolCaller,
+    memoryManager,
+    config,
+    logger: logger.childModule('planner'),
+  });
+
+  const recovery = new RecoveryEngine({
+    config,
+    registry,
+    logger: logger.childModule('recovery'),
+  });
+
+  const connectionManager = new BotConnectionManager({
+    config,
+    logger: logger.childModule('connection'),
+    memoryManager,
+  });
+
+  const executor = new TaskExecutor({
+    planner,
+    recovery,
+    memoryManager,
+    config,
+    logger: logger.childModule('executor'),
+    onUpdate: (task) => {
+      if (taskManager) {
+        taskManager.emit('task_progress', task);
+        taskManager.emit('status_change', taskManager.getStatusSnapshot());
+      }
+    },
+  });
+
+  taskManager = new TaskManager({
+    executor,
+    memoryManager,
+    connectionManager,
+    config,
+    logger: logger.childModule('tasks'),
+  });
+
+  chatHandler = new ChatHandler({
+    config,
+    logger: logger.childModule('chat'),
+    taskManager,
+    registry,
+    connectionManager,
+    memoryManager,
+  });
+  chatHandler.bindTaskUpdates();
+
+  let emergencyCooldownUntil = 0;
+  connectionManager.on('bot_ready', ({ bot, isReconnect }) => {
+    chatHandler.attachToBot(bot);
+    // Only auto-resume interrupted tasks on mid-session server reconnects (not fresh npm start)
+    if (isReconnect && config.minecraft.resumeTasksOnReconnect) {
+      const resumed = taskManager.resumePersistedTasks();
+      if (resumed.length > 0) {
+        logger.info(`Reconnected! Resuming ${resumed.length} unfinished task(s).`);
+      }
+    }
+  });
+
+  connectionManager.on('disconnected', () => {
+    taskManager.pauseCurrentTask('Server connection lost; waiting to reconnect.');
+  });
+
+  connectionManager.on('survival_emergency', async () => {
+    const now = Date.now();
+    if (now < emergencyCooldownUntil) return;
+    emergencyCooldownUntil = now + 8000;
+
+    const bot = connectionManager.getBot();
+    if (!bot || !bot.entity) return;
+    await recovery.executeLocalRecovery('emergency_survive', { bot, memoryManager });
+  });
+
+  const args = process.argv.slice(2);
+  const disableDashboardFlag = args.includes('--no-dashboard') || args.includes('--cli');
+  const dashboardEnabled = Boolean(config.dashboard.enabled && !disableDashboardFlag);
+
+  let dashboardServer = null;
+  if (dashboardEnabled) {
+    dashboardServer = new DashboardServer({
+      config,
+      logger: logger.childModule('dashboard'),
+      connectionManager,
+      taskManager,
+      openrouter,
+      memoryManager,
+      chatHandler,
+    });
+  }
+
+  let terminalPrompt = null;
+  const terminalEnabled =
+    (config.cli?.terminalPrompt !== false || args.includes('--cli')) &&
+    !args.includes('--no-cli') &&
+    process.env.NODE_ENV !== 'test';
+
+  let appInstance = null;
+  appInstance = {
+    config,
+    logger,
+    memoryManager,
+    openrouter,
+    registry,
+    planner,
+    recovery,
+    taskManager,
+    connectionManager,
+    chatHandler,
+    dashboardServer,
+    terminalPrompt: null,
+    async start() {
+      if (dashboardServer) {
+        try {
+          await dashboardServer.start();
+        } catch (err) {
+          logger.warn(`Could not start dashboard server: ${err.message}`);
+        }
+      } else {
+        logger.info('Web dashboard disabled (running in lightweight terminal mode).');
+      }
+
+      if (terminalEnabled) {
+        terminalPrompt = new TerminalPrompt({
+          config,
+          connectionManager,
+          taskManager,
+          chatHandler,
+          openrouter,
+          memoryManager,
+          onExit: async () => {
+            await appInstance.shutdown();
+            process.exit(0);
+          },
+        });
+        appInstance.terminalPrompt = terminalPrompt;
+        terminalPrompt.start();
+      }
+
+      try {
+        await connectionManager.connect();
+      } catch (err) {
+        logger.warn(`Initial Minecraft connection failed (${err.message}). Reconnect backoff active.`);
+      }
+    },
+    async shutdown() {
+      logger.info('Shutting down Minecraft AI agent...');
+      if (terminalPrompt) {
+        terminalPrompt.stop();
+      }
+      taskManager.cancelAllTasks('Application shutting down');
+      connectionManager.disconnect();
+      if (dashboardServer) {
+        await dashboardServer.stop();
+      }
+      memoryManager.close();
+    },
+  };
+
+  return appInstance;
+}
+
+if (require.main === module) {
+  let appRef = null;
+  createApplication()
+    .then(async (app) => {
+      appRef = app;
+      await app.start();
+    })
+    .catch((err) => {
+      console.error('Fatal startup error:', err.message);
+      process.exit(1);
+    });
+
+  const handleSignal = async (signal) => {
+    if (appRef) {
+      await appRef.shutdown();
+    }
+    process.exit(0);
+  };
+
+  process.on('SIGINT', () => handleSignal('SIGINT'));
+  process.on('SIGTERM', () => handleSignal('SIGTERM'));
+}
+
+module.exports = {
+  createApplication,
+};

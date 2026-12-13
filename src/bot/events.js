@@ -1,0 +1,250 @@
+'use strict';
+
+const { evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
+const { normalizeMinecraftName } = require('../utils/validation');
+
+/**
+ * Attach event-driven Mineflayer observers without sending raw tick spam to the LLM.
+ */
+function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
+  let lastSurvivalCheck = 0;
+  let lastStatusBroadcast = 0;
+  let survivalActionRunning = false;
+
+  // Periodic throttled telemetry + local reflex survival checks (NOT sent to LLM every tick)
+  bot.on('physicsTick', async () => {
+    const now = Date.now();
+    if (!bot.entity) return;
+
+    if (now - lastStatusBroadcast >= 2000) {
+      lastStatusBroadcast = now;
+      emitter.emit('telemetry', buildTelemetrySnapshot(bot, config));
+    }
+
+    if (now - lastSurvivalCheck < 1500 || survivalActionRunning) {
+      return;
+    }
+    lastSurvivalCheck = now;
+
+    const survival = evaluateSurvivalState(bot, config);
+
+    // Local auto-eat reflex (fast, zero LLM cost)
+    if (config.safety.autoEatEnabled && survival.isLowFood && !bot.pvp?.target) {
+      const edible = findBestFoodInInventory(bot);
+      if (edible) {
+        survivalActionRunning = true;
+        try {
+          await bot.equip(edible, 'hand');
+          await bot.consume();
+          logger.debug(`Auto-ate ${edible.name} (food=${bot.food})`);
+        } catch (_err) {
+          // Ignore interrupted eat attempt
+        } finally {
+          survivalActionRunning = false;
+        }
+      }
+    }
+
+    // Critical health warning event for planner / recovery
+    if (survival.shouldRetreat) {
+      emitter.emit('survival_emergency', survival);
+    }
+  });
+
+  bot.on('health', () => {
+    const survival = evaluateSurvivalState(bot, config);
+    emitter.emit('health_update', survival);
+    emitter.emit('telemetry', buildTelemetrySnapshot(bot, config));
+
+    if (survival.isCriticalHealth) {
+      logger.warn(`CRITICAL HEALTH (${bot.health}/20, food=${bot.food}/20)!`);
+      emitter.emit('survival_emergency', survival);
+    }
+  });
+
+  bot.on('death', () => {
+    const pos = bot.entity?.position
+      ? {
+          x: Math.round(bot.entity.position.x),
+          y: Math.round(bot.entity.position.y),
+          z: Math.round(bot.entity.position.z),
+        }
+      : null;
+    logger.warn(`Bot died${pos ? ` near (${pos.x}, ${pos.y}, ${pos.z})` : ''}. Waiting to respawn.`);
+    if (memoryManager && pos) {
+      memoryManager.saveLocation({
+        name: 'last_death',
+        category: 'hazard',
+        dimension: bot.game?.dimension || 'overworld',
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+        notes: `Died at ${new Date().toISOString()}`,
+      });
+    }
+    emitter.emit('bot_death', { position: pos, timestamp: new Date().toISOString() });
+  });
+
+  bot.on('respawn', () => {
+    logger.info('Bot respawned.');
+    emitter.emit('bot_respawn', {
+      position: bot.entity?.position
+        ? {
+            x: Math.round(bot.entity.position.x),
+            y: Math.round(bot.entity.position.y),
+            z: Math.round(bot.entity.position.z),
+          }
+        : null,
+    });
+  });
+
+  bot.on('entityHurt', (entity) => {
+    if (!bot.entity || entity !== bot.entity) return;
+    const nearestThreat = bot.nearestEntity((e) => {
+      if (!e || e === bot.entity || !e.position) return false;
+      const dist = bot.entity.position.distanceTo(e.position);
+      if (dist > 6) return false;
+      const name = normalizeMinecraftName(e.name || '');
+      return e.type === 'hostile' || HOSTILE_MOB_TYPES.has(name);
+    });
+
+    emitter.emit('bot_hurt', {
+      health: bot.health,
+      attacker: nearestThreat
+        ? { id: nearestThreat.id, name: nearestThreat.name, type: nearestThreat.type }
+        : null,
+    });
+  });
+
+  bot.on('playerJoined', (player) => {
+    if (!player || !player.username) return;
+    if (player.username === bot.username) return;
+    logger.debug(`Player joined: ${player.username}`);
+    if (memoryManager) {
+      memoryManager.upsertPlayer({
+        username: player.username,
+        position: player.entity?.position || null,
+      });
+    }
+    emitter.emit('player_joined', player.username);
+  });
+
+  bot.on('playerLeft', (player) => {
+    if (!player || !player.username) return;
+    if (player.username === bot.username) return;
+    logger.debug(`Player left: ${player.username}`);
+    emitter.emit('player_left', player.username);
+  });
+}
+
+function buildTelemetrySnapshot(bot, config) {
+  if (!bot || !bot.entity) return null;
+  const pos = bot.entity.position;
+  const items = (bot.inventory?.items() || []).map((item) => ({
+    name: item.name,
+    displayName: item.displayName,
+    count: item.count,
+    slot: item.slot,
+  }));
+  const held = bot.heldItem ? { name: bot.heldItem.name, count: bot.heldItem.count } : null;
+
+  return {
+    connected: true,
+    username: bot.username,
+    version: bot.version,
+    dimension: bot.game?.dimension || 'overworld',
+    gameMode: bot.game?.gameMode || 'survival',
+    health: Math.round((bot.health ?? 20) * 10) / 10,
+    food: Math.round((bot.food ?? 20) * 10) / 10,
+    oxygen: bot.oxygenLevel ?? 20,
+    timeOfDay: bot.time?.timeOfDay ?? 0,
+    isDay: bot.time ? bot.time.isDay : true,
+    position: {
+      x: Math.round(pos.x * 100) / 100,
+      y: Math.round(pos.y * 100) / 100,
+      z: Math.round(pos.z * 100) / 100,
+    },
+    heldItem: held,
+    inventoryCount: items.length,
+    inventorySlotsFree: 36 - items.length,
+    inventory: items,
+    survival: evaluateSurvivalState(bot, config),
+  };
+}
+
+function buildCompactPromptState(bot, config) {
+  if (!bot || !bot.entity) return null;
+  const pos = bot.entity.position;
+  const inventoryCounts = {};
+  for (const item of bot.inventory?.items() || []) {
+    inventoryCounts[item.name] = (inventoryCounts[item.name] || 0) + item.count;
+  }
+
+  const nearbyBlocks = {};
+  if (typeof bot.findBlocks === 'function' && bot.registry?.blocksByName) {
+    const interestingNames = [
+      'oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log',
+      'coal_ore', 'deepslate_coal_ore', 'iron_ore', 'deepslate_iron_ore',
+      'copper_ore', 'gold_ore', 'diamond_ore', 'deepslate_diamond_ore',
+      'crafting_table', 'furnace', 'blast_furnace', 'chest', 'barrel',
+    ];
+    const interestingIds = new Set(
+      interestingNames.map((n) => bot.registry.blocksByName[n]?.id).filter((id) => id !== undefined)
+    );
+    try {
+      const found = bot.findBlocks({ matching: (b) => interestingIds.has(b.type), maxDistance: 20, count: 40 });
+      for (const vec of found) {
+        const blk = bot.blockAt(vec);
+        if (blk) nearbyBlocks[blk.name] = (nearbyBlocks[blk.name] || 0) + 1;
+      }
+    } catch (_err) {
+      // Ignore in mocked bots
+    }
+  }
+
+  const nearbyPlayers = [];
+  for (const [username, p] of Object.entries(bot.players || {})) {
+    if (username === bot.username) continue;
+    const dist = p?.entity?.position ? Number(pos.distanceTo(p.entity.position).toFixed(1)) : null;
+    nearbyPlayers.push({ username, online: true, distance: dist });
+  }
+
+  const survival = evaluateSurvivalState(bot, config);
+  return {
+    position: {
+      x: Math.round(pos.x * 10) / 10,
+      y: Math.round(pos.y * 10) / 10,
+      z: Math.round(pos.z * 10) / 10,
+    },
+    dimension: bot.game?.dimension || 'overworld',
+    health: survival.health,
+    food: survival.food,
+    isDay: bot.time ? bot.time.isDay : true,
+    heldItem: bot.heldItem ? { name: bot.heldItem.name, count: bot.heldItem.count } : null,
+    inventoryCounts,
+    nearbyBlocks,
+    nearbyPlayers,
+    nearbyHostiles: survival.nearbyHostiles,
+  };
+}
+
+function findBestFoodInInventory(bot) {
+  const foodsByName = bot.registry?.foodsByName || {};
+  const items = bot.inventory?.items() || [];
+  const edible = items.filter((item) => {
+    if (item.name === 'rotten_flesh' || item.name === 'spider_eye' || item.name === 'poisonous_potato') {
+      return false;
+    }
+    return Boolean(foodsByName[item.name]);
+  });
+  if (edible.length === 0) return null;
+  edible.sort((a, b) => (foodsByName[b.name]?.foodPoints || 0) - (foodsByName[a.name]?.foodPoints || 0));
+  return edible[0];
+}
+
+module.exports = {
+  attachBotEvents,
+  buildTelemetrySnapshot,
+  buildCompactPromptState,
+  findBestFoodInInventory,
+};

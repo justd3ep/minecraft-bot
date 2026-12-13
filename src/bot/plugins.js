@@ -1,0 +1,133 @@
+'use strict';
+
+const { pathfinder, Movements } = require('mineflayer-pathfinder');
+const { plugin: collectBlock } = require('mineflayer-collectblock');
+const { plugin: pvp } = require('mineflayer-pvp');
+const { plugin: toolPlugin } = require('mineflayer-tool');
+
+/**
+ * Load required Mineflayer plugins onto the bot instance.
+ */
+function loadBotPlugins(bot) {
+  bot.loadPlugin(pathfinder);
+  bot.loadPlugin(toolPlugin);
+  bot.loadPlugin(collectBlock);
+  bot.loadPlugin(pvp);
+}
+
+/**
+ * Build safety-configured Movements for pathfinding, resource collection, and combat.
+ */
+function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
+  const movements = new Movements(bot);
+  const blocksByName = bot.registry?.blocksByName || {};
+
+  movements.canDig = Boolean(config?.safety?.allowBlockBreaking ?? true);
+  movements.canOpenDoors = true;
+  movements.dontCreateFlow = true;
+  movements.dontMineUnderFallingBlock = true;
+  movements.allow1by1towers = true;
+  movements.allowParkour = true;
+  movements.allowSprinting = true;
+  movements.allowEntityDetection = true;
+  movements.maxDropDown = 4;
+  movements.digCost = 2;
+  movements.placeCost = 2;
+  // Prefer navigating around water rather than wading through rivers/oceans
+  movements.liquidCost = 14;
+
+  const hazardNames = [
+    'lava',
+    'flowing_lava',
+    'fire',
+    'soul_fire',
+    'magma_block',
+    'cactus',
+    'sweet_berry_bush',
+    'campfire',
+    'soul_campfire',
+    'wither_rose',
+    'powder_snow',
+  ];
+  for (const name of hazardNames) {
+    if (blocksByName[name]) {
+      movements.blocksToAvoid.add(blocksByName[name].id);
+    }
+  }
+
+  // Protect storage containers and player-built zones during pathfinding
+  const protectedBlockNames = [
+    'chest',
+    'trapped_chest',
+    'barrel',
+    'ender_chest',
+    'furnace',
+    'blast_furnace',
+    'smoker',
+    'crafting_table',
+    'enchanting_table',
+    'anvil',
+    'bed',
+  ];
+  for (const name of protectedBlockNames) {
+    if (blocksByName[name]) {
+      movements.blocksCantBreak.add(blocksByName[name].id);
+    }
+  }
+
+  if (memoryManager && !config?.safety?.allowPlayerStructureBreaking) {
+    movements.exclusionAreasBreak.push((block) => {
+      if (!block || !block.position) return 0;
+      const check = memoryManager.isProtectedPosition(block.position);
+      return check.protected ? 1000 : 0;
+    });
+  }
+
+  bot.pathfinder.setMovements(movements);
+  bot.pathfinder.thinkTimeout = 3000;
+  bot.pathfinder.tickTimeout = 40;
+
+  if (bot.collectBlock) {
+    bot.collectBlock.movements = movements;
+  }
+  if (bot.pvp) {
+    bot.pvp.movements = movements;
+    bot.pvp.followRange = 2;
+    bot.pvp.attackRange = 3.2;
+    bot.pvp.viewDistance = 24;
+  }
+
+  if (logger) {
+    logger.debug('Configured Mineflayer pathfinder, collectBlock, tool, and pvp plugins.');
+  }
+
+  return movements;
+}
+
+/**
+ * Safely cancel any active pathfinder goal without leaving stopPathing=true
+ * armed to abort the next goto() call.
+ */
+function stopPathfinder(bot) {
+  if (!bot) return;
+  try {
+    if (bot.pathfinder) {
+      if (typeof bot.pathfinder.setGoal === 'function') {
+        bot.pathfinder.setGoal(null);
+      } else if (typeof bot.pathfinder.stop === 'function') {
+        bot.pathfinder.stop();
+      }
+    }
+    if (typeof bot.clearControlStates === 'function') {
+      bot.clearControlStates();
+    }
+  } catch (_err) {
+    // Best effort stop
+  }
+}
+
+module.exports = {
+  loadBotPlugins,
+  configureBotMovements,
+  stopPathfinder,
+};

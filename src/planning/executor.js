@@ -1,0 +1,267 @@
+'use strict';
+
+const { buildCompactPromptState } = require('../bot/events');
+
+function sleep(ms, abortSignal = null) {
+  return new Promise((resolve) => {
+    if (abortSignal?.aborted) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    if (abortSignal) {
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+/**
+ * Finite-state machine (FSM) task executor:
+ * IDLE -> PLANNING -> EXECUTING <-> RECOVERING -> COMPLETED | FAILED | PAUSED | CANCELLED
+ */
+class TaskExecutor {
+  constructor({ planner, recovery, memoryManager, config, logger, onUpdate } = {}) {
+    this.planner = planner;
+    this.recovery = recovery;
+    this.memoryManager = memoryManager;
+    this.config = config;
+    this.logger = logger;
+    this.onUpdate = onUpdate || (() => {});
+  }
+
+  /**
+   * Run a task from its current state until completion, failure, pause, or cancellation.
+   */
+  async executeTask(task, { getBot, abortController }) {
+    const abortSignal = abortController.signal;
+    const maxCycles = this.config.ai?.maxStepsPerTask || 25;
+    const decisionDelayMs = this.config.ai?.decisionIntervalMs || 2500;
+    const retryCounts = {};
+
+    const emitState = () => {
+      if (this.memoryManager) {
+        this.memoryManager.saveTask(task);
+      }
+      this.onUpdate(task);
+    };
+
+    try {
+      // FSM State: PLANNING
+      if (!Array.isArray(task.plan) || task.plan.length === 0) {
+        task.status = 'planning';
+        emitState();
+
+        const bot = getBot();
+        const snapshot = bot ? buildCompactPromptState(bot, this.config) : null;
+        const memCtx = this.memoryManager
+          ? this.memoryManager.getRelevantContext({
+              query: task.instruction,
+              position: snapshot?.position || null,
+            })
+          : null;
+
+        task.plan = await this.planner.decomposeObjective({
+          instruction: task.instruction,
+          stateSnapshot: snapshot,
+          memoryContext: memCtx,
+          abortSignal,
+        });
+        task.currentStep = 0;
+        emitState();
+      }
+
+      // FSM State: EXECUTING
+      task.status = 'running';
+      emitState();
+
+      const conversationHistory = Array.isArray(task.progress?.conversationHistory)
+        ? [...task.progress.conversationHistory]
+        : [];
+      let recoveryHint = null;
+      let cycleCount = task.progress?.cycleCount || 0;
+
+      while (cycleCount < maxCycles) {
+        if (abortSignal.aborted) {
+          task.status = task._pauseRequested ? 'paused' : 'cancelled';
+          task.errorMessage = task._pauseReason || 'Task cancelled.';
+          emitState();
+          return task;
+        }
+
+        const bot = getBot();
+        if (!bot || !bot.entity) {
+          task.status = 'paused';
+          task.errorMessage = 'Bot disconnected while executing task; waiting to resume on reconnect.';
+          emitState();
+          return task;
+        }
+
+        cycleCount += 1;
+        const snapshot = buildCompactPromptState(bot, this.config);
+
+        let cycleResult;
+        try {
+          cycleResult = await this.planner.runReasoningCycle({
+            task,
+            bot,
+            stateSnapshot: snapshot,
+            conversationHistory,
+            recoveryHint,
+            abortSignal,
+            onToolResult: ({ toolCall, result }) => {
+              if (!Array.isArray(task._toolHistory)) {
+                task._toolHistory = [];
+              }
+              task._toolHistory.push({
+                name: toolCall.name,
+                args: toolCall.arguments,
+                ok: result.ok,
+              });
+              if (task._toolHistory.length > 15) {
+                task._toolHistory.shift();
+              }
+              if (this.planner?.autoLearner) {
+                this.planner.autoLearner.observeToolOutcome({
+                  instruction: task.instruction,
+                  toolName: toolCall.name,
+                  args: toolCall.arguments,
+                  result,
+                });
+              }
+              task.progress = {
+                ...task.progress,
+                cycleCount,
+                lastTool: toolCall.name,
+                lastToolOk: result.ok,
+                lastToolAt: new Date().toISOString(),
+              };
+              emitState();
+            },
+          });
+        } catch (err) {
+          if (err.code === 'CANCELLED' || abortSignal.aborted) {
+            task.status = task._pauseRequested ? 'paused' : 'cancelled';
+            task.errorMessage = task._pauseReason || 'Cancelled.';
+            emitState();
+            return task;
+          }
+          // FSM State: RECOVERING from API/cycle exception
+          task.status = 'recovering';
+          const analysis = this.recovery.analyzeFailure({ error: err, retryCounts });
+          retryCounts[err.code || 'API_ERROR'] = (retryCounts[err.code || 'API_ERROR'] || 0) + 1;
+
+          if (!analysis.recoverable) {
+            task.status = 'failed';
+            task.errorCode = err.code || analysis.errorCode || 'TASK_ERROR';
+            task.errorMessage = analysis.reason;
+            emitState();
+            return task;
+          }
+
+          recoveryHint = analysis.hint;
+          emitState();
+          await sleep(analysis.backoffMs || 2000, abortSignal);
+          task.status = 'running';
+          continue;
+        }
+
+        // Persist trimmed history slice for resume continuity (ToolCaller trims safely)
+        conversationHistory.splice(
+          0,
+          conversationHistory.length,
+          ...cycleResult.messages.filter((m) => m.role !== 'system')
+        );
+        task.progress = {
+          ...task.progress,
+          cycleCount,
+          conversationHistory,
+        };
+
+        if (cycleResult.status === 'cancelled' || abortSignal.aborted) {
+          task.status = task._pauseRequested ? 'paused' : 'cancelled';
+          task.errorMessage = task._pauseReason || 'Cancelled.';
+          emitState();
+          return task;
+        }
+
+        // Check if any tool failed in this cycle -> trigger recovery guidance
+        const anyFailed = cycleResult.executedTools.some((t) => t.result && t.result.ok === false);
+        if (anyFailed) {
+          const analysis = this.recovery.analyzeFailure({
+            toolResults: cycleResult.executedTools,
+            retryCounts,
+          });
+          if (analysis.errorCode) {
+            retryCounts[analysis.errorCode] = (retryCounts[analysis.errorCode] || 0) + 1;
+          }
+
+          if (!analysis.recoverable) {
+            task.status = 'failed';
+            task.errorCode = analysis.errorCode || 'RECOVERY_EXHAUSTED';
+            task.errorMessage = analysis.reason;
+            emitState();
+            return task;
+          }
+
+          if (analysis.action === 'unstuck_and_replan' || analysis.action === 'emergency_survive') {
+            await this.recovery.executeLocalRecovery(analysis.action, {
+              bot,
+              memoryManager: this.memoryManager,
+            });
+          }
+          recoveryHint = analysis.hint;
+        } else {
+          recoveryHint = null;
+        }
+
+        // LLM completed reasoning with no more tool calls
+        if (cycleResult.status === 'completed' && !anyFailed) {
+          task.plan = (task.plan || []).map((step) => ({ ...step, status: 'done' }));
+          task.currentStep = Math.max(0, task.plan.length - 1);
+          task.status = 'completed';
+          task.resultSummary = cycleResult.finalText || 'Objective completed.';
+          task.completedAt = new Date().toISOString();
+          emitState();
+          return task;
+        }
+
+        // Advance visible checklist progress monotonically when cycles succeed
+        if (task.plan.length > 0 && !anyFailed) {
+          const nextStep = Math.min(task.plan.length - 1, task.currentStep + 1);
+          task.plan = task.plan.map((step, idx) => ({
+            ...step,
+            status: idx < nextStep ? 'done' : idx === nextStep ? 'in_progress' : 'pending',
+          }));
+          task.currentStep = nextStep;
+        }
+
+        emitState();
+        await sleep(decisionDelayMs, abortSignal);
+      }
+
+      task.status = 'failed';
+      task.errorMessage = `Reached maximum planning cycles (${maxCycles}) without finishing objective.`;
+      emitState();
+      return task;
+    } catch (unexpectedErr) {
+      task.status = 'failed';
+      task.errorMessage = unexpectedErr.message || String(unexpectedErr);
+      emitState();
+      if (this.logger) {
+        this.logger.error(`Unexpected TaskExecutor error: ${task.errorMessage}`);
+      }
+      return task;
+    }
+  }
+}
+
+module.exports = {
+  TaskExecutor,
+};

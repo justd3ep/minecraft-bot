@@ -1,0 +1,153 @@
+# Minecraft AI Bot
+
+
+## Requirements
+
+- Node.js 20+ (built and tested on v22.23.1)
+- An OpenRouter API key from [openrouter.ai](https://openrouter.ai/)
+- A Minecraft Java Edition server (Aternos with **Cracked** mode enabled, or any offline-mode local/private server)
+
+## Setup
+
+1. Install dependencies:
+   ```powershell
+   npm install
+   ```
+
+2. Create `.env` (copy `.env.example` if needed) and fill in your server, bot username, and OpenRouter model:
+   ```ini
+   OPENROUTER_API_KEY=sk-or-v1-...
+   OPENROUTER_MODEL=openai/gpt-4o-mini
+
+   MC_HOST=your-server.aternos.me
+   MC_PORT=25565
+   MC_VERSION=26.1
+   MC_AUTH=offline
+
+   MC_USERNAME=AI_Bot
+   BOT_CHAT_PREFIX=@AI_Bot
+   AUTHORIZED_PLAYERS=YourMinecraftUsername
+   ```
+   - `OPENROUTER_MODEL` is locked to the exact model string you enter (no auto/random model fallback).
+   - If you paste `host:port` into `MC_HOST`, the loader splits it automatically.
+
+3. Test the server connection first:
+   ```powershell
+   npm run test:connection
+   ```
+
+4. Start the bot in terminal mode:
+   ```powershell
+   npm start
+   ```
+   (Or run `npm run cli` to force terminal-only mode with the web dashboard disabled.)
+
+## Aternos Notes
+
+- In Aternos **Options**, turn on **Cracked** so offline authentication works without a Microsoft account.
+- If your server has a whitelist, add your `MC_USERNAME` to it.
+- **Version compatibility:** Mineflayer (`4.39.1`) currently supports Minecraft Java versions `1.8.8` through `26.1`. If your Aternos server runs `26.4`, use **Paper 26.4** with the **ViaVersion** and **ViaBackwards** plugins installed on Aternos and set `MC_VERSION=26.1` in `.env`.
+
+## Using the Terminal Prompt
+
+By default, `DASHBOARD_ENABLED=false` and `TERMINAL_PROMPT=true` so everything runs cleanly in your terminal without browser overhead. Your terminal prompts stay private and are not printed to Minecraft chat.
+
+Type any instruction directly at the prompt:
+- `collect 16 oak logs and return to base`
+- `mine 32 iron`
+- `prepare enough iron for a full set of iron armor`
+- `build a 9x9 house with hip roof facing east`
+- `write hello everyone in chat`
+
+Any new prompt you type immediately cancels and replaces whatever task is currently running (no waiting in a queue).
+
+### Terminal Commands
+
+| Command | What it does |
+| --- | --- |
+| `/status` | Show connection state, health, hunger, coordinates, and active step |
+| `/inv` | Show inventory counts and equipped gear |
+| `/stop` | Immediately cancel the current task and stop movement/mining/combat |
+| `/rerun` (or `rerun`) | Rerun the last command |
+| `/pause` / `/resume` | Pause the current task or resume paused tasks |
+| `/model [id]` | Show or change the active OpenRouter model |
+| `/usage` | Show OpenRouter request and token counts |
+| `/say <message>` | Send an exact message to Minecraft chat (also works via `say: <message>`) |
+| `/reconnect` | Reconnect to the server |
+| `/help` / `/quit` | List commands or disconnect and exit |
+
+## In-Game Chat Commands
+
+Players listed in `AUTHORIZED_PLAYERS` (or anyone if `ALLOW_ALL_PLAYERS=true`) can command the bot in-game using its prefix or `/msg`:
+
+- `@AI_Bot follow me` / `@AI_Bot come to me` / `@AI_Bot stop following`
+- `@AI_Bot collect 64 oak logs`
+- `@AI_Bot prepare enough iron for a full set of iron armor`
+- `@AI_Bot build a wooden bridge`
+- `@AI_Bot return to base`
+- `@AI_Bot status` / `@AI_Bot inventory` / `@AI_Bot stop` / `@AI_Bot rerun`
+
+## Autonomous Capabilities
+
+- **Navigation & Survival (`mineflayer-pathfinder`, `mineflayer-pvp`):** Avoids lava and hazards, prefers dry land over water, protects player-built zones/chests from accidental digging, auto-eats when hungry, and retreats when health drops critically low.
+- **Mining & Tunneling:** Searches for exposed cave/surface blocks first, checks tool harvest tier (`wood` -> `stone` -> `iron`), digs directly via `bot.dig` with block-break verification, and falls back to straight-line tunneling if pathfinding stalls on buried ores.
+- **Crafting & Smelting:** `CraftingPlanner` (`src/planning/crafting-planner.js`) resolves recursive recipes, smelting batches, furnace/fuel needs, and crafting tables using `minecraft-data`.
+- **Building & Structure Generators:** Includes survival building (`wooden_house`, `shelter`, `platform`, `custom`) plus 23 procedural generators adapted from [wzhaoMS/minecraft-builder-skill](https://github.com/wzhaoMS/minecraft-builder-skill) (`house`, `castle`, `tower`, `skyscraper`, `city`, `bridge`, `arch`, `dome`, `sphere`, `cylinder`, `cone`, `box`, `pyramid`, `wall`, `tree`, `road`, `text`, `fountain`, `lamppost`, `bench`, `obelisk`, `lighthouse`, `windmill`), with blueprint linting, facing rotation, and survival material checks.
+- **SQLite Memory (`data/memory.db`):** Remembers base coordinates, saved locations, chest contents, ore deposits, players, protected build zones, task history, and API usage, retrieving only relevant context per task.
+- **Error Recovery & Auto-Rerun:** Handles transient OpenRouter errors, rate limits, stuck paths, missing tools, and server disconnects. Non-fatal task failures automatically rerun up to `TASK_MAX_AUTO_RERUNS` times.
+
+## Optional Web Dashboard
+
+If you want a browser UI for live inventory, logs, model switching, and chat:
+
+1. Build the React frontend once:
+   ```powershell
+   npm run dashboard:install
+   npm run dashboard:build
+   ```
+2. Set `DASHBOARD_ENABLED=true` in `.env`.
+3. Run `npm start` and open `http://127.0.0.1:3001`.
+
+## Project Layout
+
+```text
+src/
+├── index.js                 # Main entry & lifecycle wiring
+├── ai/                      # OpenRouter client, prompts, planner, tool-caller
+├── bot/                     # Connection manager, plugins, telemetry & survival ticks
+├── builder/                 # Adapter + vendored wzhaoMS/minecraft-builder-skill core/generators
+├── chat/                    # In-game & instant command router
+├── cli/                     # Interactive terminal prompt REPL
+├── memory/                  # SQLite schema & selective context retrieval
+├── planning/                # Task manager, FSM executor, recovery, crafting & blueprints
+├── server/                  # Express + Socket.IO dashboard server
+├── tools/                   # AJV-validated tool registry & Minecraft gameplay tools
+└── utils/                   # Config, Winston logger (redacted), validation, safety rules
+dashboard/                   # Optional React + Vite + Tailwind CSS UI
+scripts/                     # test-connection.js and run-goal.js
+tests/                       # node:test unit & integration tests
+```
+
+## Testing
+
+Run the automated test suite:
+```powershell
+npm test
+```
+
+Run a standalone objective against the configured server:
+```powershell
+npm run test:objective
+```
+
+## Troubleshooting
+
+| Issue | Fix |
+| --- | --- |
+| `unsupported protocol version: 26.4` | Mineflayer supports up to `26.1`. Run Paper `26.4` with ViaVersion + ViaBackwards on Aternos and set `MC_VERSION=26.1`. |
+| `Invalid credentials` / verify username failed | Enable **Cracked** in Aternos **Options** and restart the server. |
+| `ECONNREFUSED` / `ETIMEDOUT` | Make sure the Aternos server is **Online** and `MC_HOST` / `MC_PORT` match the **Connect** address. |
+| Bot ignores your in-game chat | Add your exact Minecraft username to `AUTHORIZED_PLAYERS` in `.env`. |
+| OpenRouter `400 Provider returned error` | Some free/third-party providers fail occasionally or reject certain models; `/rerun` retries cleanly, or switch `OPENROUTER_MODEL` with `/model <id>`. |
+| `INSUFFICIENT_CREDITS` (402) | Add OpenRouter credits or switch to a `:free` tool-capable model in `.env` or via `/model`. |
+| `better-sqlite3` native error on another OS | Use Node 20/22 LTS and run `npm rebuild better-sqlite3`. |

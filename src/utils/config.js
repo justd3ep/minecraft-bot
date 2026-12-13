@@ -1,0 +1,223 @@
+'use strict';
+
+const path = require('path');
+const dotenv = require('dotenv');
+
+/**
+ * Load environment variables from .env in project root without throwing if missing.
+ */
+function loadEnv(envPath) {
+  const resolved = envPath || path.resolve(process.cwd(), '.env');
+  dotenv.config({ path: resolved });
+}
+
+function parseBool(value, defaultValue) {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  const normalized = String(value).trim().toLowerCase();
+  if (['true', '1', 'yes', 'on'].includes(normalized)) return true;
+  if (['false', '0', 'no', 'off'].includes(normalized)) return false;
+  return defaultValue;
+}
+
+function parseNumber(value, defaultValue, { min = -Infinity, max = Infinity } = {}) {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return defaultValue;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function parseList(value, defaultList = []) {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    return [...defaultList];
+  }
+  return String(value)
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Build a fresh validated configuration snapshot from process.env + optional overrides.
+ */
+function buildConfig(overrides = {}) {
+  const env = { ...process.env, ...overrides };
+
+  const botUsername = String(env.MC_USERNAME || 'AI_Bot').trim() || 'AI_Bot';
+  const chatPrefix = String(env.BOT_CHAT_PREFIX || `@${botUsername}`).trim();
+
+  let rawHost = String(env.MC_HOST || 'localhost').trim();
+  let extractedPort = null;
+  const hostPortMatch = rawHost.match(/^([^:\s]+):(\d{1,5})$/);
+  if (hostPortMatch) {
+    rawHost = hostPortMatch[1];
+    extractedPort = Number(hostPortMatch[2]);
+  }
+  const explicitPort = env.MC_PORT !== undefined && String(env.MC_PORT).trim() !== ''
+    ? env.MC_PORT
+    : extractedPort;
+
+  const config = {
+    minecraft: {
+      host: rawHost,
+      port: parseNumber(explicitPort, 25565, { min: 1, max: 65535 }),
+      username: botUsername,
+      version: env.MC_VERSION && String(env.MC_VERSION).trim() !== ''
+        ? String(env.MC_VERSION).trim()
+        : false, // false tells mineflayer to auto-negotiate server version
+      auth: 'offline', // Enforced offline/cracked mode for Aternos (no Microsoft auth)
+      connectTimeoutMs: parseNumber(env.MC_CONNECT_TIMEOUT_MS, 30000, { min: 3000 }),
+      reconnectInitialDelayMs: parseNumber(env.MC_RECONNECT_INITIAL_DELAY_MS, 5000, { min: 1000 }),
+      reconnectMaxDelayMs: parseNumber(env.MC_RECONNECT_MAX_DELAY_MS, 120000, { min: 5000 }),
+      reconnectMaxAttempts: parseNumber(env.MC_RECONNECT_MAX_ATTEMPTS, 12, { min: 0, max: 100 }),
+      resumeTasksOnReconnect: parseBool(env.MC_RESUME_TASKS_ON_RECONNECT, true),
+    },
+    openrouter: {
+      apiKey: String(env.OPENROUTER_API_KEY || '').trim(),
+      model: Object.prototype.hasOwnProperty.call(env, 'OPENROUTER_MODEL')
+        ? String(env.OPENROUTER_MODEL || '').trim()
+        : 'openai/gpt-4o-mini',
+      baseUrl: String(env.OPENROUTER_BASE_URL || 'https://openrouter.ai/api/v1').replace(/\/+$/, ''),
+      timeoutMs: parseNumber(env.OPENROUTER_TIMEOUT_MS, 45000, { min: 5000, max: 180000 }),
+      maxTokens: parseNumber(env.OPENROUTER_MAX_TOKENS, 1500, { min: 128, max: 16384 }),
+      temperature: parseNumber(env.OPENROUTER_TEMPERATURE, 0.2, { min: 0, max: 2 }),
+      maxRetries: parseNumber(env.OPENROUTER_MAX_RETRIES, 3, { min: 0, max: 10 }),
+      appName: String(env.OPENROUTER_APP_NAME || 'Minecraft-AI-Player').trim(),
+      siteUrl: String(env.OPENROUTER_SITE_URL || 'http://localhost:3001').trim(),
+    },
+    ai: {
+      maxToolCallsPerCycle: parseNumber(env.AI_MAX_TOOL_CALLS_PER_CYCLE, 5, { min: 1, max: 30 }),
+      maxStepsPerTask: parseNumber(env.AI_MAX_STEPS_PER_TASK, 25, { min: 1, max: 100 }),
+      decisionIntervalMs: parseNumber(env.AI_DECISION_INTERVAL_MS, 300, { min: 0, max: 60000 }),
+      contextHistoryLimit: parseNumber(env.AI_CONTEXT_HISTORY_LIMIT, 24, { min: 4, max: 100 }),
+      requestsPerMinuteLimit: parseNumber(env.AI_REQUESTS_PER_MINUTE_LIMIT, 20, { min: 1, max: 120 }),
+      llmDecompose: parseBool(env.AI_LLM_DECOMPOSE, false),
+      autoLearnEnabled: parseBool(env.AUTO_LEARN_ENABLED, true),
+      autoRerunOnError: parseBool(env.TASK_AUTO_RERUN_ON_ERROR, true),
+      maxAutoReruns: parseNumber(env.TASK_MAX_AUTO_RERUNS, 2, { min: 0, max: 10 }),
+      rerunDelayMs: parseNumber(env.TASK_RERUN_DELAY_MS, 3000, { min: 500, max: 30000 }),
+    },
+    chat: {
+      authorizedPlayers: parseList(env.AUTHORIZED_PLAYERS, []),
+      allowAllPlayers: parseBool(env.ALLOW_ALL_PLAYERS, false),
+      prefix: chatPrefix,
+      announceTasks: parseBool(env.CHAT_ANNOUNCE_TASKS, false),
+      cooldownMs: parseNumber(env.CHAT_COOLDOWN_MS, 1500, { min: 0, max: 30000 }),
+      maxMessageLength: parseNumber(env.CHAT_MAX_MESSAGE_LENGTH, 180, { min: 40, max: 256 }),
+    },
+    safety: {
+      maxNavigationDistance: parseNumber(env.MAX_NAVIGATION_DISTANCE, 250, { min: 10, max: 2000 }),
+      maxMiningDurationMs: parseNumber(env.MAX_MINING_DURATION_MS, 90000, { min: 5000, max: 600000 }),
+      maxBuildBlocks: parseNumber(env.MAX_BUILD_BLOCKS, 2500, { min: 1, max: 10000 }),
+      toolExecutionTimeoutMs: parseNumber(env.TOOL_EXECUTION_TIMEOUT_MS, 45000, { min: 2000, max: 300000 }),
+      allowBlockBreaking: parseBool(env.ALLOW_BLOCK_BREAKING, true),
+      allowPlayerStructureBreaking: parseBool(env.ALLOW_PLAYER_STRUCTURE_BREAKING, false),
+      allowPvp: parseBool(env.ALLOW_PVP, false),
+      allowHostileCombat: parseBool(env.ALLOW_HOSTILE_COMBAT, true),
+      allowDropItems: parseBool(env.ALLOW_DROP_ITEMS, false),
+      lowHealthThreshold: parseNumber(env.LOW_HEALTH_THRESHOLD, 8, { min: 1, max: 19 }),
+      criticalHealthThreshold: parseNumber(env.CRITICAL_HEALTH_THRESHOLD, 5, { min: 1, max: 18 }),
+      lowFoodThreshold: parseNumber(env.LOW_FOOD_THRESHOLD, 14, { min: 1, max: 19 }),
+      autoEatEnabled: parseBool(env.AUTO_EAT_ENABLED, true),
+      autoDefendEnabled: parseBool(env.AUTO_DEFEND_ENABLED, true),
+      protectedItems: parseList(env.PROTECTED_ITEMS, [
+        'diamond',
+        'diamond_pickaxe',
+        'diamond_sword',
+        'iron_pickaxe',
+        'iron_sword',
+        'crafting_table',
+        'furnace',
+        'torch',
+        'shield',
+        'cooked_beef',
+        'bread',
+      ]),
+    },
+    storage: {
+      sqliteDbPath: path.resolve(process.cwd(), String(env.SQLITE_DB_PATH || './data/memory.db')),
+      learningsMdPath: path.resolve(process.cwd(), String(env.LEARNINGS_MD_PATH || './data/learnings.md')),
+    },
+    logging: {
+      level: String(env.LOG_LEVEL || 'info').trim().toLowerCase(),
+      dir: path.resolve(process.cwd(), String(env.LOG_DIR || './logs')),
+    },
+    dashboard: {
+      enabled: parseBool(env.DASHBOARD_ENABLED, true),
+      port: parseNumber(env.DASHBOARD_PORT, 3001, { min: 1, max: 65535 }),
+      host: String(env.DASHBOARD_HOST || '127.0.0.1').trim(),
+    },
+    cli: {
+      terminalPrompt: parseBool(env.TERMINAL_PROMPT, true),
+    },
+  };
+
+  return config;
+}
+
+/**
+ * Return a sanitized copy of config safe to send to logs, chat, or web dashboard.
+ */
+function getPublicConfig(config) {
+  return {
+    minecraft: { ...config.minecraft },
+    openrouter: {
+      hasApiKey: Boolean(config.openrouter.apiKey),
+      model: config.openrouter.model,
+      baseUrl: config.openrouter.baseUrl,
+      timeoutMs: config.openrouter.timeoutMs,
+      maxTokens: config.openrouter.maxTokens,
+      temperature: config.openrouter.temperature,
+      maxRetries: config.openrouter.maxRetries,
+    },
+    ai: { ...config.ai },
+    chat: { ...config.chat },
+    safety: { ...config.safety },
+    dashboard: { ...config.dashboard },
+  };
+}
+
+/**
+ * Validate required runtime settings and return warnings/errors without crashing tests.
+ */
+function validateConfig(config) {
+  const errors = [];
+  const warnings = [];
+
+  if (!config.minecraft.host) {
+    errors.push('MC_HOST must be configured.');
+  }
+  if (!config.minecraft.username || config.minecraft.username.length > 16) {
+    errors.push('MC_USERNAME must be between 1 and 16 characters.');
+  }
+  if (config.minecraft.auth !== 'offline') {
+    errors.push('MC_AUTH must remain "offline" for Aternos cracked servers.');
+  }
+  if (!config.openrouter.apiKey) {
+    warnings.push('OPENROUTER_API_KEY is empty. LLM planning calls will fail until configured in .env.');
+  }
+  if (!config.openrouter.model) {
+    errors.push('OPENROUTER_MODEL must be specified.');
+  }
+  if (config.chat.authorizedPlayers.length === 0 && !config.chat.allowAllPlayers) {
+    warnings.push(
+      'AUTHORIZED_PLAYERS is empty and ALLOW_ALL_PLAYERS=false. No in-game player can command the bot via chat until authorized.'
+    );
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    warnings,
+  };
+}
+
+loadEnv();
+const defaultConfig = buildConfig();
+
+module.exports = {
+  loadEnv,
+  buildConfig,
+  getPublicConfig,
+  validateConfig,
+  defaultConfig,
+};

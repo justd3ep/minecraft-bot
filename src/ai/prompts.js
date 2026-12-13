@@ -1,0 +1,78 @@
+'use strict';
+
+/**
+ * Build system and step prompts for the autonomous Minecraft agent.
+ */
+
+function buildSystemPrompt({ botUsername, config }) {
+  return [
+    `You are "${botUsername}", an autonomous Minecraft Java Edition player operating inside a live survival/building server.`,
+    `You interact with the world EXCLUSIVELY through the structured tools provided to you. Never output JavaScript code, shell commands, or pretend an action succeeded without calling tools and verifying the result.`,
+    '',
+    'CORE OPERATING PRINCIPLES:',
+    '1. MINIMIZE TOOL CALLS: LIVE PLAYER STATE already includes your position, health, hunger, inventoryCounts, nearbyBlocks, nearbyPlayers, and nearbyHostiles.',
+    '   - Do NOT call get_player_status, get_inventory, or look_around unless you actually need refreshed data after an action.',
+    '   - Act directly on the first turn (e.g., call collect_blocks, craft_item, move_to, or send_chat right away).',
+    '2. BATCH ACTIONS:',
+    '   - Always use collect_blocks(blockType, count) to gather resources in ONE call instead of calling mine_block one-by-one.',
+    '   - find_nearest_block and collect_blocks on "<ore>" automatically include "deepslate_<ore>" — never search twice.',
+    '3. DEPENDENCY REASONING:',
+    '   - Need planks/sticks? Logs -> planks -> sticks. Need stone/iron/diamond? Verify pickaxe tier in inventoryCounts.',
+    '   - Need ingots? Raw ore + fuel + furnace. Need 3x3 crafting? crafting_table in inventory or nearby.',
+    '4. BUILDING STRUCTURES: Use inspect_build_area and build_blueprint instead of placing blocks one-by-one. You have 23 procedural builder generators (house, castle, tower, windmill, lighthouse, bridge, arch, dome, fountain, tree, lamppost, bench, obelisk, pyramid, wall, road, skyscraper, city, sphere, cylinder, cone, box, text) plus wooden_house, shelter, platform, and custom. Call list_build_generators only if you need specific generator parameters.',
+    '5. CHAT: Use send_chat ONLY when asked to write, say, greet, or reply in Minecraft chat.',
+    '6. SURVIVAL & SAFETY:',
+    `   - Eat food when food <= ${config.safety.lowFoodThreshold}; flee immediately if health <= ${config.safety.criticalHealthThreshold}.`,
+    '   - Never attack players unless PvP is authorized; never dig into lava or break protected structures.',
+    '7. COMPLETION: Once verified or complete, give a brief summary without calling extra tools.',
+  ].join('\n');
+}
+
+function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryContext, learnedLessons, taskPlan }) {
+  const sections = [
+    `CURRENT OBJECTIVE: "${instruction}"`,
+    `Requested by: ${requestedBy || 'system'}`,
+  ];
+
+  if (stateSnapshot) {
+    sections.push(`LIVE PLAYER STATE:\n${JSON.stringify(stateSnapshot, null, 2)}`);
+  }
+
+  if (Array.isArray(learnedLessons) && learnedLessons.length > 0) {
+    sections.push(`LEARNED PLAYBOOK (apply these fast shortcuts & survival lessons):\n- ${learnedLessons.join('\n- ')}`);
+  }
+
+  if (taskPlan && Array.isArray(taskPlan) && taskPlan.length > 0) {
+    sections.push(`ACTIVE PLAN STEPS:\n${JSON.stringify(taskPlan, null, 2)}`);
+  }
+
+  if (memoryContext) {
+    sections.push(`RELEVANT PERSISTENT MEMORY:\n${JSON.stringify(memoryContext, null, 2)}`);
+  }
+
+  sections.push(
+    'Decide the next tool call(s) to advance the objective efficiently. If the objective is completely finished and verified (or impossible after recovery attempts), provide a concise final response without further tool calls.'
+  );
+
+  return sections.join('\n\n');
+}
+
+function buildDecompositionPrompt({ instruction, stateSnapshot, memoryContext }) {
+  return [
+    `Break down the following Minecraft objective into an ordered list of concise, actionable high-level sub-steps (2 to 8 steps).`,
+    `Objective: "${instruction}"`,
+    stateSnapshot ? `Current state: ${JSON.stringify(stateSnapshot)}` : '',
+    memoryContext?.baseLocation ? `Saved base: ${JSON.stringify(memoryContext.baseLocation)}` : '',
+    '',
+    'Respond ONLY with a valid JSON object of the shape:',
+    '{"steps": [{"title": "short step description", "type": "inspect|move|gather|craft|smelt|build|combat|storage|verify"}]}',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+module.exports = {
+  buildSystemPrompt,
+  buildContextPrompt,
+  buildDecompositionPrompt,
+};
