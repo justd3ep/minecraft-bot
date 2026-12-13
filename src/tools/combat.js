@@ -110,19 +110,47 @@ function createCombatTools({ config, memoryManager }) {
     {
       name: 'eat_food',
       category: 'combat',
-      description: 'Eat the best edible food from inventory to restore hunger and health regeneration.',
+      description: 'Eat safe food (preferably cooked) from inventory to restore hunger and health regeneration. Rejects rotten_flesh/poisonous food unless allowUnsafe=true.',
       parameters: {
         type: 'object',
         properties: {
           foodName: { type: 'string', description: 'Optional specific food item name.' },
+          allowUnsafe: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true only during critical starvation if unsafe/raw food is the sole option.',
+          },
         },
         additionalProperties: false,
       },
-      async execute({ foodName }, { bot }) {
+      async execute({ foodName, allowUnsafe = false }, { bot }) {
+        const UNSAFE_FOODS = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish']);
+        const RAW_MEATS = new Set(['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon']);
+
         let item = null;
         if (foodName) {
           const norm = normalizeMinecraftName(foodName);
-          item = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
+          if (UNSAFE_FOODS.has(norm) && !allowUnsafe) {
+            return {
+              ok: false,
+              errorCode: 'UNSAFE_FOOD',
+              error: `Refusing unsafe food "${norm}" (causes hunger/poison). Gather, hunt, or cook safe food instead.`,
+            };
+          }
+          if (RAW_MEATS.has(norm) && !allowUnsafe) {
+            const safeAlternative = findBestFoodInInventory(bot);
+            if (safeAlternative && !RAW_MEATS.has(normalizeMinecraftName(safeAlternative.name))) {
+              item = safeAlternative;
+            } else {
+              return {
+                ok: false,
+                errorCode: 'UNSAFE_FOOD',
+                error: `Prefer cooking "${norm}" in a furnace with coal/wood first for much higher saturation before eating.`,
+              };
+            }
+          } else {
+            item = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
+          }
         } else {
           item = findBestFoodInInventory(bot);
         }

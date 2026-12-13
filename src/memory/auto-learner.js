@@ -491,17 +491,22 @@ class AutoLearner extends EventEmitter {
   _buildTaskReview(task) {
     const history = Array.isArray(task._toolHistory) ? task._toolHistory : [];
     const lowerInstr = String(task.instruction || '').toLowerCase();
-    const skippedReadOnly = new Set([
+    const metaTools = new Set([
       'get_player_status',
       'get_inventory',
       'look_around',
       'inspect_block',
+      'get_recent_chat',
+      'recall_memory',
+      'remember_fact',
+      'save_skill',
       'stop_current_task',
       'get_task_status',
     ]);
+    const hasMemorySave = history.some((t) => t.ok && (t.name === 'save_skill' || t.name === 'remember_fact'));
 
     const actionTools = history.filter((t) => {
-      if (!t.ok || skippedReadOnly.has(t.name)) return false;
+      if (!t.ok || metaTools.has(t.name)) return false;
       if (t.name === 'place_block') {
         const blk = String(t.args?.blockType || '').toLowerCase();
         if (TRANSIENT_FOLIAGE.has(blk) && !lowerInstr.includes(blk)) {
@@ -511,12 +516,60 @@ class AutoLearner extends EventEmitter {
       return true;
     });
 
-    // Pair mid-task tool errors with the subsequent tool that fixed/moved past them
+    // Only pair a failed tool with a CAUSALLY related fix (never unrelated actions like eat_food after mine_block failure)
+    const CAUSAL_FIX_BY_ERROR = {
+      INSUFFICIENT_TOOL_TIER: new Set(['craft_item', 'plan_crafting_dependencies', 'equip_item', 'retrieve_items', 'smelt_item']),
+      MISSING_INGREDIENTS: new Set(['collect_blocks', 'craft_item', 'smelt_item', 'retrieve_items', 'mine_block', 'open_chest']),
+      ITEM_NOT_IN_INVENTORY: new Set(['unequip_item', 'collect_blocks', 'collect_items', 'craft_item', 'smelt_item', 'retrieve_items', 'place_block']),
+      MISSING_ITEM: new Set(['unequip_item', 'collect_blocks', 'collect_items', 'craft_item', 'smelt_item', 'retrieve_items', 'place_block']),
+      CHEST_NOT_FOUND: new Set(['craft_item', 'place_block', 'move_to', 'explore_area']),
+      MISSING_BUILD_MATERIALS: new Set(['collect_blocks', 'craft_item', 'smelt_item', 'retrieve_items']),
+      NO_WEAPON_AVAILABLE: new Set(['craft_item', 'equip_item', 'equip_weapon', 'retrieve_items']),
+      NO_FOOD_IN_INVENTORY: new Set(['hunt_food', 'collect_items', 'retrieve_items', 'smelt_item', 'craft_item']),
+      UNSAFE_FOOD: new Set(['hunt_food', 'collect_items', 'retrieve_items', 'smelt_item', 'craft_item']),
+      BLOCK_NOT_FOUND: new Set(['move_to', 'explore_area', 'find_nearest_block', 'collect_blocks', 'mine_block']),
+      RESOURCE_NOT_FOUND: new Set(['move_to', 'explore_area', 'find_nearest_block', 'collect_blocks', 'mine_block']),
+      TOO_FAR: new Set(['move_to', 'place_block']),
+      TARGET_TOO_FAR: new Set(['move_to', 'place_block']),
+      BREAK_NOT_PERMITTED: new Set(['mine_block']),
+      CRITICAL_HEALTH: new Set(['flee', 'eat_food', 'hunt_food', 'equip_weapon', 'move_to']),
+      HAZARD_DETECTED: new Set(['flee', 'move_to', 'explore_area']),
+    };
+    const CAUSAL_FIX_BY_FAILED_TOOL = {
+      mine_block: new Set(['move_to', 'place_block', 'craft_item', 'equip_item', 'mine_block', 'collect_blocks']),
+      collect_blocks: new Set(['move_to', 'explore_area', 'craft_item', 'equip_item', 'collect_blocks']),
+      smelt_item: new Set(['place_block', 'craft_item', 'collect_blocks', 'retrieve_items', 'smelt_item']),
+      place_block: new Set(['move_to', 'collect_blocks', 'retrieve_items', 'place_block']),
+      hunt_food: new Set(['explore_area', 'move_to', 'hunt_food']),
+      follow_player: new Set(['move_to', 'follow_player']),
+      attack_entity: new Set(['move_to', 'equip_weapon', 'attack_entity']),
+      eat_food: new Set(['hunt_food', 'smelt_item', 'retrieve_items']),
+      store_items: new Set(['unequip_item', 'place_block', 'move_to', 'store_items']),
+      drop_items: new Set(['unequip_item', 'drop_items']),
+    };
+    const NEVER_CAUSAL_FIX = new Set(['eat_food', 'send_chat', 'get_nearby_players', 'remember_fact', 'save_skill', 'recall_memory']);
+
+    const isValidRecoveryFix = (failedEntry, candidate) => {
+      if (!candidate || candidate.ok !== true || metaTools.has(candidate.name)) return false;
+      if (NEVER_CAUSAL_FIX.has(candidate.name) && failedEntry.errorCode !== 'CRITICAL_HEALTH') {
+        return false;
+      }
+      const allowedByCode = failedEntry.errorCode ? CAUSAL_FIX_BY_ERROR[failedEntry.errorCode] : null;
+      if (allowedByCode) {
+        return allowedByCode.has(candidate.name);
+      }
+      const allowedByTool = CAUSAL_FIX_BY_FAILED_TOOL[failedEntry.name];
+      if (allowedByTool) {
+        return allowedByTool.has(candidate.name);
+      }
+      return false;
+    };
+
     const recoveredFailures = [];
     for (let i = 0; i < history.length; i += 1) {
       const entry = history[i];
-      if (entry.ok !== false) continue;
-      const fix = history.slice(i + 1).find((next) => next.ok && !skippedReadOnly.has(next.name));
+      if (entry.ok !== false || metaTools.has(entry.name)) continue;
+      const fix = history.slice(i + 1).find((next) => isValidRecoveryFix(entry, next));
       if (fix) {
         recoveredFailures.push({
           failedTool: entry.name,
@@ -566,12 +619,15 @@ class AutoLearner extends EventEmitter {
     let verified = 'verified';
     let checkNote = `Verified: ${actionTools.length} action(s) succeeded${deltaSummary ? `; changes: ${deltaSummary}` : '.'}`;
 
-    if (actionTools.length === 0 && deltas.length === 0 && !isQuestionOnly && history.length > 0) {
+    if (actionTools.length === 0 && deltas.length === 0 && !isQuestionOnly && !hasMemorySave && history.length > 0) {
       verified = 'warning';
       checkNote = 'Warning: completed without state-changing gameplay tools or item deltas.';
     } else if (actionTools.length === 0 && history.length === 0 && !isQuestionOnly) {
       verified = 'warning';
       checkNote = 'Warning: completed without calling any gameplay tools; verify in-game.';
+    } else if (hasMemorySave && actionTools.length === 0) {
+      verified = 'verified';
+      checkNote = 'Verified: updated bot skills/memory playbook.';
     } else if (
       /(store|deposit|empty|drop|remove)/.test(lowerInstr) &&
       actionTools.length === 1 &&

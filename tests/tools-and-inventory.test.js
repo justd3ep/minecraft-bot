@@ -5,8 +5,8 @@ const assert = require('node:assert/strict');
 const { ToolRegistry } = require('../src/tools/registry');
 const { summarizeInventory, countItem, getEquippedSlots, createInventoryTools } = require('../src/tools/inventory');
 const { createStorageTools } = require('../src/tools/storage');
-const { equipBestWeaponAndShield } = require('../src/tools/combat');
-const { buildCompactPromptState } = require('../src/bot/events');
+const { equipBestWeaponAndShield, createCombatTools } = require('../src/tools/combat');
+const { buildCompactPromptState, findBestFoodInInventory } = require('../src/bot/events');
 const { checkDropPermission, checkCombatPermission, isPlayerAuthorized } = require('../src/utils/safety');
 const { buildConfig } = require('../src/utils/config');
 const { stopPathfinder } = require('../src/bot/plugins');
@@ -280,4 +280,47 @@ test('equipBestWeaponAndShield supports off-hand shield and swaps totem_of_undyi
   const lowHpGear = await equipBestWeaponAndShield(mockBot);
   assert.equal(lowHpGear.offHand, 'totem_of_undying');
   assert.ok(equippedCalls.some((c) => c.name === 'totem_of_undying' && c.dest === 'off-hand'));
+});
+
+test('eat_food and findBestFoodInInventory reject rotten_flesh and prefer cooked food over raw meat', async () => {
+  const cfg = buildConfig();
+  const registry = new ToolRegistry({ config: cfg });
+  registry.registerMany(createCombatTools({ config: cfg, memoryManager: null }));
+
+  const rotten = { name: 'rotten_flesh', count: 5, slot: 9 };
+  const rawBeef = { name: 'beef', count: 2, slot: 10 };
+  const cookedBeef = { name: 'cooked_beef', count: 2, slot: 11 };
+
+  let ateItem = null;
+  const mockBot = {
+    health: 12,
+    food: 10,
+    entity: { position: new Vec3(0, 64, 0) },
+    registry: {
+      foodsByName: {
+        rotten_flesh: { foodPoints: 4 },
+        beef: { foodPoints: 3 },
+        cooked_beef: { foodPoints: 8 },
+      },
+    },
+    inventory: {
+      slots: new Array(46).fill(null),
+      items: () => [rotten, rawBeef, cookedBeef],
+    },
+    equip: async (it) => {
+      ateItem = it.name;
+    },
+    consume: async () => {},
+  };
+
+  assert.equal(findBestFoodInInventory(mockBot).name, 'cooked_beef');
+
+  const rottenRes = await registry.executeTool('eat_food', { foodName: 'rotten_flesh' }, { bot: mockBot });
+  assert.equal(rottenRes.ok, false);
+  assert.equal(rottenRes.errorCode, 'UNSAFE_FOOD');
+
+  // Calling eat_food with raw beef when cooked_beef is available automatically switches to cooked_beef
+  const beefRes = await registry.executeTool('eat_food', { foodName: 'beef' }, { bot: mockBot });
+  assert.equal(beefRes.ok, true);
+  assert.equal(ateItem, 'cooked_beef');
 });

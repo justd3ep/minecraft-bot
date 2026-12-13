@@ -176,6 +176,10 @@ class TerminalPrompt {
       }
     });
 
+    bind(this.skillLoader, 'skill_updated', (info) => {
+      this.printLine(`[SKILL UPDATED] [${info.skillName}] (${info.relativePath}) -> ${info.rule}`);
+    });
+
     bind(this.connectionManager, 'bot_ready', ({ bot, isReconnect }) => {
       const pos = bot?.entity?.position;
       const coords = pos ? `(${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)})` : '';

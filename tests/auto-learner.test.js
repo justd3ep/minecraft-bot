@@ -179,5 +179,20 @@ test('AutoLearner checks, summarizes, learns recovered fixes, and runs LLM refle
   });
   assert.match(fs.readFileSync(mdPath, 'utf8'), /Task "smelt 16 gold ore" failed/);
 
+  // Verify unrelated eat_food(rotten_flesh) after mine_block failure is NEVER paired as a recovery fix
+  const badReview = await learner.observeTaskCompletion({
+    status: 'completed',
+    instruction: 'mine stone',
+    createdAt: new Date(Date.now() - 3000).toISOString(),
+    _toolHistory: [
+      { name: 'mine_block', args: { x: 1, y: 70, z: 1 }, ok: false, errorCode: 'BLOCK_NOT_FOUND', error: 'missing' },
+      { name: 'eat_food', args: { foodName: 'rotten_flesh' }, ok: true },
+      { name: 'mine_block', args: { x: 2, y: 64, z: 1 }, ok: true },
+    ],
+  });
+  const mdAfter = fs.readFileSync(mdPath, 'utf8');
+  assert.doesNotMatch(mdAfter, /fixed it by running eat_food/);
+  assert.equal(badReview.recoveredFailures.some((r) => r.fixTool === 'eat_food'), false);
+
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

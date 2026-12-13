@@ -52,6 +52,7 @@ const EXPECTED_TOOLS = [
   'save_location',
   'remember_fact',
   'recall_memory',
+  'save_skill',
   'send_chat',
   'get_recent_chat',
   'teleport_action',

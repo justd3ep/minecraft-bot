@@ -14,7 +14,7 @@ const { createSystemTools } = require('./system');
 /**
  * Create and populate the complete validated tool registry for the AI agent.
  */
-function createDefaultToolRegistry({ config, logger, memoryManager, autoLearner, getTaskManager, getChatHandler }) {
+function createDefaultToolRegistry({ config, logger, memoryManager, autoLearner, skillLoader, getTaskManager, getChatHandler }) {
   const registry = new ToolRegistry({ config, logger });
 
   registry.registerMany([
@@ -26,7 +26,7 @@ function createDefaultToolRegistry({ config, logger, memoryManager, autoLearner,
     ...createCombatTools({ config, memoryManager }),
     ...createBuildingTools({ config, memoryManager, logger }),
     ...createStorageTools({ config, memoryManager }),
-    ...createSystemTools({ config, memoryManager, autoLearner, getTaskManager, getChatHandler }),
+    ...createSystemTools({ config, memoryManager, autoLearner, skillLoader, getTaskManager, getChatHandler }),
   ]);
 
   return registry;

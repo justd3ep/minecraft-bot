@@ -70,6 +70,7 @@ async function createApplication(customConfig = null) {
     logger: logger.childModule('tools'),
     memoryManager,
     autoLearner,
+    skillLoader,
     getTaskManager: () => taskManager,
     getChatHandler: () => chatHandler,
   });

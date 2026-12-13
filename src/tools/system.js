@@ -3,7 +3,7 @@
 const { stopPathfinder } = require('../bot/plugins');
 const { redactSecrets } = require('../utils/logger');
 
-function createSystemTools({ config, memoryManager, autoLearner, getTaskManager, getChatHandler }) {
+function createSystemTools({ config, memoryManager, autoLearner, skillLoader, getTaskManager, getChatHandler }) {
   return [
     {
       name: 'stop_current_task',
@@ -275,6 +275,57 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
               : `/${action} ${targetPlayer}`;
         bot.chat(cmd);
         return { ok: true, action, commandSent: cmd };
+      },
+    },
+    {
+      name: 'save_skill',
+      category: 'system',
+      description: 'Add or update a permanent gameplay rule inside a Markdown skill file in skills/ (e.g. mining-and-ores, combat-and-survival, armor-and-offhand, builder-generators, social-chat-and-tp, or a new skill name). Always use this when the user asks to add/edit something in skills or skill files.',
+      requiresBot: false,
+      parameters: {
+        type: 'object',
+        properties: {
+          skillName: {
+            type: 'string',
+            description: 'Existing skill name (mining-and-ores, combat-and-survival, armor-and-offhand, builder-generators, social-chat-and-tp) or new skill slug.',
+          },
+          rule: {
+            type: 'string',
+            minLength: 3,
+            maxLength: 400,
+            description: 'Concise actionable rule/workflow to append into the skill Markdown file.',
+          },
+          triggers: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'Optional trigger keywords when creating a new skill file.',
+          },
+        },
+        required: ['skillName', 'rule'],
+        additionalProperties: false,
+      },
+      async execute({ skillName, rule, triggers = [] }) {
+        if (!skillLoader || typeof skillLoader.saveSkillRule !== 'function') {
+          return {
+            ok: false,
+            errorCode: 'SKILL_LOADER_UNAVAILABLE',
+            error: 'SkillLoader is not configured or disabled.',
+          };
+        }
+        const saved = skillLoader.saveSkillRule({ skillName, rule, triggers });
+        if (autoLearner) {
+          autoLearner.recordLesson({
+            category: 'notes',
+            key: `skill ${saved.skillName} ${saved.rule.slice(0, 40)}`,
+            text: `Skill [${saved.skillName}]: ${saved.rule}`,
+            emitLearned: false,
+          });
+        }
+        return {
+          ok: true,
+          ...saved,
+          message: `Saved rule into ${saved.relativePath} and reloaded skills immediately.`,
+        };
       },
     },
   ];

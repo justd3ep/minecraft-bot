@@ -99,7 +99,7 @@ class Planner {
       : [];
 
     const matchedSkills = this.skillLoader
-      ? this.skillLoader.getRelevantSkills(task.instruction, { maxSkills: 2, maxCharsPerSkill: 900 })
+      ? this.skillLoader.getRelevantSkills(task.instruction, { maxSkills: 2, maxCharsPerSkill: 1600 })
       : [];
 
     const messages = Array.isArray(conversationHistory) ? [...conversationHistory] : [];

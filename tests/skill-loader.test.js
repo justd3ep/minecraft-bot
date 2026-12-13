@@ -95,3 +95,30 @@ test('SkillLoader loads repository starter skills/ and Planner injects matched s
   assert.ok(capturedMessages[0].content.includes('armor-and-offhand'));
   assert.ok(thoughts.some((t) => t.kind === 'skill' && t.thought.includes('armor-and-offhand')));
 });
+
+test('SkillLoader.saveSkillRule writes directly to Markdown skill file, emits skill_updated, and deduplicates', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-skills-save-'));
+  const loader = new SkillLoader(tmpDir);
+  const events = [];
+  loader.on('skill_updated', (ev) => events.push(ev));
+
+  const saved = loader.saveSkillRule({
+    skillName: 'mining-and-ores',
+    rule: 'Use an axe for wood and a pickaxe for stone.',
+    triggers: ['axe', 'pickaxe', 'wood', 'stone'],
+  });
+  assert.equal(saved.skillName, 'mining-and-ores');
+  assert.ok(fs.existsSync(saved.filePath));
+  assert.equal(events.length, 1);
+
+  // Saving the exact same rule twice should not duplicate the bullet
+  loader.saveSkillRule({
+    skillName: 'mining-and-ores',
+    rule: 'Use an axe for wood and a pickaxe for stone.',
+  });
+  const content = fs.readFileSync(saved.filePath, 'utf8');
+  assert.equal(content.match(/Use an axe for wood/g).length, 1);
+  assert.ok(loader.getSkill('mining-and-ores').body.includes('Use an axe for wood'));
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
