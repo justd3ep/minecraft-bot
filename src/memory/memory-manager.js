@@ -31,6 +31,8 @@ class MemoryManager {
   constructor(dbPath, logger) {
     this.db = openDatabase(dbPath);
     this.logger = logger;
+    this._protectedZonesCache = null;
+    this._chestCoordCache = null;
   }
 
   close() {
@@ -116,6 +118,7 @@ class MemoryManager {
       last_inspected_at: nowIso(),
     });
 
+    this._chestCoordCache = null;
     return this.getChestAt(ix, iy, iz, dimension);
   }
 
@@ -269,6 +272,23 @@ class MemoryManager {
         reason,
         created_at: nowIso(),
       });
+    this._protectedZonesCache = null;
+  }
+
+  _ensureProtectionCache() {
+    if (!this._protectedZonesCache) {
+      this._protectedZonesCache = this.db
+        .prepare('SELECT name, dimension, min_x, min_y, min_z, max_x, max_y, max_z, reason FROM protected_zones')
+        .all();
+    }
+    if (!this._chestCoordCache) {
+      const rows = this.db.prepare('SELECT label, dimension, x, y, z FROM chests').all();
+      const map = new Map();
+      for (const r of rows) {
+        map.set(`${r.dimension}:${r.x},${r.y},${r.z}`, r.label || '');
+      }
+      this._chestCoordCache = map;
+    }
   }
 
   isProtectedPosition(pos, dimension = 'overworld') {
@@ -276,26 +296,28 @@ class MemoryManager {
     const x = Math.floor(pos.x);
     const y = Math.floor(pos.y);
     const z = Math.floor(pos.z);
+    const dim = String(dimension);
 
-    const zone = this.db
-      .prepare(`
-        SELECT * FROM protected_zones
-        WHERE dimension = ?
-          AND ? BETWEEN min_x AND max_x
-          AND ? BETWEEN min_y AND max_y
-          AND ? BETWEEN min_z AND max_z
-        LIMIT 1
-      `)
-      .get(dimension, x, y, z);
+    this._ensureProtectionCache();
 
-    if (zone) {
-      return { protected: true, reason: `${zone.name}: ${zone.reason}` };
+    for (const zone of this._protectedZonesCache) {
+      if (
+        zone.dimension === dim &&
+        x >= zone.min_x &&
+        x <= zone.max_x &&
+        y >= zone.min_y &&
+        y <= zone.max_y &&
+        z >= zone.min_z &&
+        z <= zone.max_z
+      ) {
+        return { protected: true, reason: `${zone.name}: ${zone.reason}` };
+      }
     }
 
-    // Also protect registered storage chests from accidental breaking
-    const chest = this.getChestAt(x, y, z, dimension);
-    if (chest) {
-      return { protected: true, reason: `registered chest${chest.label ? ` (${chest.label})` : ''}` };
+    const chestKey = `${dim}:${x},${y},${z}`;
+    if (this._chestCoordCache.has(chestKey)) {
+      const label = this._chestCoordCache.get(chestKey);
+      return { protected: true, reason: `registered chest${label ? ` (${label})` : ''}` };
     }
 
     return { protected: false };

@@ -17,6 +17,7 @@ function redactSecrets(value, secretHints = []) {
 
   const patterns = [
     /sk-or-v1-[a-zA-Z0-9_-]+/g,
+    /sk-nous-[a-zA-Z0-9_-]+/g,
     /Bearer\s+[a-zA-Z0-9._-]+/gi,
   ];
   for (const hint of secretHints) {
@@ -61,6 +62,8 @@ function createLogger(options = {}) {
   const logDir = options.logDir || path.resolve(process.cwd(), 'logs');
   const level = options.level || process.env.LOG_LEVEL || 'info';
   const apiKeyHint = options.apiKeyHint || process.env.OPENROUTER_API_KEY || '';
+  const extraHints = Array.isArray(options.apiKeyHints) ? options.apiKeyHints : [];
+  const defaultHints = [apiKeyHint, process.env.NOUS_API_KEY || '', ...extraHints].filter(Boolean);
   const silent = Boolean(options.silent);
 
   if (!fs.existsSync(logDir)) {
@@ -68,7 +71,7 @@ function createLogger(options = {}) {
   }
 
   const secretRedactor = winston.format((info) => {
-    const hints = apiKeyHint ? [apiKeyHint] : [];
+    const hints = defaultHints;
     info.message = redactSecrets(info.message, hints);
     for (const key of Object.keys(info)) {
       if (key !== 'level' && key !== 'timestamp' && key !== 'message' && typeof key !== 'symbol') {

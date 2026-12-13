@@ -115,13 +115,13 @@ class TerminalPrompt {
     this.printLine('');
     this.printLine('=== Minecraft AI Terminal Prompt ===');
     this.printLine('Type any natural-language instruction (e.g. "collect 16 oak logs and return to base")');
-    this.printLine('Commands: /help  /status  /inv  /stop  /pause  /resume  /rerun  /thoughts  /skills  /learnings  /learn <rule>  /model  /usage  /say <msg>  /reconnect  /quit');
+    this.printLine('Commands: /help  /status  /inv  /stop  /pause  /resume  /rerun  /thoughts  /skills  /learnings  /learn <rule>  /provider  /model  /usage  /say <msg>  /reconnect  /quit');
     this.printLine('====================================');
   }
 
   _bindEvents() {
     const bind = (emitter, event, fn) => {
-      if (!emitter || typeof emitter.on !== 'function') return;
+      if (!emitter) return;
       emitter.on(event, fn);
       this._boundListeners.push({ emitter, event, fn });
     };
@@ -176,35 +176,10 @@ class TerminalPrompt {
       }
     });
 
-    bind(this.skillLoader, 'skill_updated', (info) => {
-      this.printLine(`[SKILL UPDATED] [${info.skillName}] (${info.relativePath}) -> ${info.rule}`);
-    });
-
     bind(this.connectionManager, 'bot_ready', ({ bot, isReconnect }) => {
       const pos = bot?.entity?.position;
       const coords = pos ? `(${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)})` : '';
       this.printLine(`[CONNECTED] ${isReconnect ? 'Reconnected' : 'Spawned'} as "${bot.username}" at ${coords}`);
-    });
-
-    bind(this.chatHandler, 'chat_message', (msg) => {
-      if (msg.direction === 'incoming') {
-        const tag = msg.channel === 'system' ? 'SERVER' : msg.channel === 'whisper' ? 'WHISPER' : 'MC CHAT';
-        this.printLine(`[${tag}] ${msg.sender}: ${msg.message}`);
-      } else if (msg.direction === 'outgoing') {
-        this.printLine(`[MC REPLY] ${msg.sender}: ${msg.message}`);
-      }
-    });
-
-    bind(this.chatHandler, 'tpa_received', (tpa) => {
-      this.printLine(`[TPA] Request detected from "${tpa.from}" (${tpa.direction})`);
-    });
-
-    bind(this.chatHandler, 'auto_action', (act) => {
-      if (act.type === 'auto_chat_reply') {
-        this.printLine(`[AUTO-CHAT] Replied to ${act.target}: "${act.reply}"`);
-      } else {
-        this.printLine(`[AUTO-TP] ${act.type} -> ${act.commandSent || act.target}`);
-      }
     });
 
     bind(this.connectionManager, 'disconnected', ({ reason }) => {
@@ -244,7 +219,8 @@ class TerminalPrompt {
           '  /skills [name]      List loaded Markdown skills (or /skills reload, /skills <name>)',
           '  /learnings          Show saved survival & shortcut lessons from learnings.md',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
-          '  /model [id]         Show or switch the exact OpenRouter model ID',
+          '  /provider [name]    Show or switch active API provider (openrouter | nous)',
+          '  /model [id]         Show or switch the exact active model ID',
           '  /usage              Show OpenRouter token & request usage',
           '  /say <text>         Send a chat message to the Minecraft server',
           '  /reconnect          Reconnect to the Minecraft server',
@@ -427,13 +403,31 @@ class TerminalPrompt {
       return { handled: true, command: 'usage' };
     }
 
+    if (lower === '/provider' || lower.startsWith('/provider ') || lower === '/api' || lower.startsWith('/api ')) {
+      const arg = line.replace(/^\/(provider|api)\b/i, '').trim().toLowerCase();
+      if (!arg) {
+        const cur = this.openrouter?.getProviderConfig();
+        const altName = cur?.name === 'nous' ? 'openrouter' : 'nous';
+        const alt = this.openrouter?.getProviderConfig(altName);
+        this.printLine(
+          `Active API: ${cur?.name} (${cur?.baseUrl}, model=${cur?.model}) | 2nd API: ${alt?.name} (${alt?.apiKey ? 'configured' : 'no key'}, model=${alt?.model || 'none'})`
+        );
+      } else {
+        const updated = this.openrouter?.setProvider(arg);
+        this.printLine(`Switched active API to ${updated.label} (${updated.baseUrl}, model=${updated.model})`);
+      }
+      return { handled: true, command: 'provider' };
+    }
+
     if (lower === '/model' || lower.startsWith('/model ')) {
       const nextModel = line.slice('/model'.length).trim();
+      const provider = this.openrouter?.getProvider?.() || 'openrouter';
+      const providerLabel = provider === 'nous' ? 'Nous' : 'OpenRouter';
       if (!nextModel) {
-        this.printLine(`Current OpenRouter model: ${this.openrouter?.getModel()}`);
+        this.printLine(`Current ${providerLabel} model: ${this.openrouter?.getModel()}`);
       } else {
         const updated = this.openrouter?.setModel(nextModel);
-        this.printLine(`Switched active OpenRouter model to: ${updated}`);
+        this.printLine(`Switched active ${providerLabel} model to: ${updated}`);
       }
       return { handled: true, command: 'model' };
     }

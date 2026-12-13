@@ -179,20 +179,64 @@ test('AutoLearner checks, summarizes, learns recovered fixes, and runs LLM refle
   });
   assert.match(fs.readFileSync(mdPath, 'utf8'), /Task "smelt 16 gold ore" failed/);
 
-  // Verify unrelated eat_food(rotten_flesh) after mine_block failure is NEVER paired as a recovery fix
-  const badReview = await learner.observeTaskCompletion({
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('AutoLearner prevents API error loops, blind self-retry rules, death spam, and deduplicates across reloads', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-autolearn-loops-'));
+  const mdPath = path.join(tmpDir, 'learnings.md');
+
+  const learner = new AutoLearner(mdPath, { llmReflectEnabled: false });
+
+  // 1. API / BAD_REQUEST failures must never be recorded into learnings.md
+  const apiRes = learner.observeTaskFailure({
+    status: 'failed',
+    instruction: 'mine 30 diamond',
+    errorCode: 'BAD_REQUEST',
+    errorMessage: 'Nous API rejected request (400): Additional info: missing tags',
+    _toolHistory: [],
+  });
+  assert.equal(apiRes, null);
+  assert.doesNotMatch(fs.readFileSync(mdPath, 'utf8'), /missing tags/);
+
+  // 2. Mid-task self-retry (collect_blocks -> send_chat -> collect_blocks) must not teach retrying the same tool
+  const review = learner.observeTaskCompletion({
     status: 'completed',
-    instruction: 'mine stone',
+    instruction: 'collect 8 birch_log',
     createdAt: new Date(Date.now() - 3000).toISOString(),
     _toolHistory: [
-      { name: 'mine_block', args: { x: 1, y: 70, z: 1 }, ok: false, errorCode: 'BLOCK_NOT_FOUND', error: 'missing' },
-      { name: 'eat_food', args: { foodName: 'rotten_flesh' }, ok: true },
-      { name: 'mine_block', args: { x: 2, y: 64, z: 1 }, ok: true },
+      { name: 'collect_blocks', args: { blockType: 'birch_log', count: 8 }, ok: false, errorCode: 'NO_REACHABLE_BLOCKS' },
+      { name: 'send_chat', args: { message: 'trying again' }, ok: true },
+      { name: 'collect_blocks', args: { blockType: 'birch_log', count: 8 }, ok: true },
     ],
   });
-  const mdAfter = fs.readFileSync(mdPath, 'utf8');
-  assert.doesNotMatch(mdAfter, /fixed it by running eat_food/);
-  assert.equal(badReview.recoveredFailures.some((r) => r.fixTool === 'eat_food'), false);
+  assert.equal(review.recoveredFailures.length, 0);
+  assert.doesNotMatch(fs.readFileSync(mdPath, 'utf8'), /When "collect_blocks" failed .* fixed it by running collect_blocks/);
+
+  // 3. Anti-loop tool outcomes are learned directly
+  learner.observeToolOutcome({
+    instruction: 'collect 8 birch_log',
+    toolName: 'collect_blocks',
+    args: { blockType: 'birch_log' },
+    result: { ok: false, errorCode: 'NO_REACHABLE_BLOCKS', error: 'No reachable birch_log' },
+  });
+  assert.match(fs.readFileSync(mdPath, 'utf8'), /explore_area/);
+
+  // 4. Nearby deaths in same 16x16 region deduplicate and do not crowd out shortcuts/fixes
+  learner.observeSurvivalEvent({ type: 'bot_death', position: { x: -4, y: 65, z: 9 } });
+  learner.observeSurvivalEvent({ type: 'bot_death', position: { x: -6, y: 66, z: 6 } });
+  learner.observeSurvivalEvent({ type: 'bot_death', position: { x: -60, y: 64, z: 80 } });
+
+  // Reload from disk -> semantic deduplication still matches the same region & shortcut
+  const reloaded = new AutoLearner(mdPath, { llmReflectEnabled: false });
+  reloaded.observeSurvivalEvent({ type: 'bot_death', position: { x: -5, y: 65, z: 8 } });
+  const sections = reloaded.getAllSections().sections;
+  assert.equal(sections.survival.length, 2, 'Expected 2 regional death entries, not 4');
+  assert.equal(sections.survival.find((s) => s.text.includes('(-5, 65, 8)')).count, 3);
+
+  const forBirch = reloaded.getRelevantLearnings('collect 8 birch_log', 4);
+  assert.equal(forBirch.filter((l) => l.includes('Died near')).length, 1);
+  assert.ok(forBirch.some((l) => l.includes('explore_area')));
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });

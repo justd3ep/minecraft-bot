@@ -84,7 +84,7 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
   }
 
   bot.pathfinder.setMovements(movements);
-  bot.pathfinder.thinkTimeout = 3000;
+  bot.pathfinder.thinkTimeout = 5000;
   bot.pathfinder.tickTimeout = 40;
 
   if (bot.collectBlock) {

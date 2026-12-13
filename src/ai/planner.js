@@ -80,6 +80,7 @@ class Planner {
     abortSignal = null,
     onToolResult = null,
     onThought = null,
+    onChecklistUpdate = null,
   }) {
     const systemPrompt = buildSystemPrompt({
       botUsername: this.config.minecraft.username,
@@ -99,7 +100,7 @@ class Planner {
       : [];
 
     const matchedSkills = this.skillLoader
-      ? this.skillLoader.getRelevantSkills(task.instruction, { maxSkills: 2, maxCharsPerSkill: 1600 })
+      ? this.skillLoader.getRelevantSkills(task.instruction, { maxSkills: 3, maxCharsPerSkill: 1150 })
       : [];
 
     const messages = Array.isArray(conversationHistory) ? [...conversationHistory] : [];
@@ -132,12 +133,19 @@ class Planner {
         }),
       });
     } else {
+      const checklistSummary =
+        Array.isArray(task.plan) && task.plan.length > 0
+          ? `Checklist status: ${task.plan.map((s, idx) => `${idx + 1}.[${s.status}] ${s.title}`).join(' | ')}`
+          : '';
       const updateLines = [
         `CYCLE UPDATE (step ${task.currentStep + 1}/${Math.max(1, task.plan.length)}):`,
+        checklistSummary,
         stateSnapshot
           ? `Pos: ${JSON.stringify(stateSnapshot.position)}, HP: ${stateSnapshot.health}/20, Food: ${stateSnapshot.food}/20, Equipped: ${JSON.stringify(stateSnapshot.equipped || {})}, Inventory: ${JSON.stringify(stateSnapshot.inventoryCounts || {})}`
           : '',
-        recoveryHint ? `RECOVERY GUIDANCE: ${recoveryHint}` : 'Continue executing the objective or finish with a brief summary.',
+        recoveryHint
+          ? `RECOVERY GUIDANCE: ${recoveryHint}`
+          : 'Continue remaining checklist steps via run_checklist or finish cleanly once verified.',
       ].filter(Boolean);
 
       messages.push({
@@ -156,11 +164,32 @@ class Planner {
         logger: this.logger,
         abortSignal,
         task,
+        onChecklistUpdate,
       },
       maxToolCalls: this.config.ai.maxToolCallsPerCycle,
-      onToolResult,
+      onToolResult: async (event) => {
+        task.progress = task.progress || {};
+        if (['edit_structure', 'build_blueprint', 'place_block', 'mine_block', 'excavate_pattern'].includes(event.toolCall.name)) {
+          task.progress.structureVerification = null;
+        }
+        if (event.toolCall.name === 'scan_structure') {
+          task.progress.structureVerification = event.result.ok ? event.result.damageReport : null;
+        }
+        if (onToolResult) await onToolResult(event);
+      },
       onThought,
     });
+
+    const repairObjective = /\b(fix|repair|patch|finish|restore)\b/i.test(task.instruction) &&
+      /\b(house|building|structure|shelter|roof|walls?|cottage)\b/i.test(task.instruction);
+    if (repairObjective && cycleResult.status === 'completed' && !task.progress?.structureVerification?.isIntact) {
+      cycleResult.status = 'budget_exhausted';
+      cycleResult.finalText = 'Structure repair has not been verified.';
+      cycleResult.messages.push({
+        role: 'user',
+        content: 'Repair completion is not verified. Scan the full target structure after the latest edits. Address confirmed defects and missing materials; do not claim the house is fine without evidence. Preserve intentional openings and roof design.',
+      });
+    }
 
     return cycleResult;
   }
@@ -188,12 +217,32 @@ class Planner {
     const lower = String(instruction || '').toLowerCase();
     const steps = [{ title: 'Inspect status, inventory, and surroundings', type: 'inspect' }];
 
+    const isRepairTask =
+      lower.includes('fix') ||
+      lower.includes('repair') ||
+      lower.includes('patch') ||
+      lower.includes('damage') ||
+      lower.includes('broken') ||
+      lower.includes('hole') ||
+      lower.includes('remodel') ||
+      lower.includes('cluster') ||
+      lower.includes('clean') ||
+      ((lower.includes('house') || lower.includes('roof') || lower.includes('wall') || lower.includes('shelter')) &&
+        (lower.includes('finish') || lower.includes('complete') || lower.includes('check') || lower.includes('inspect')));
+
     if (lower.includes('armor') || lower.includes('smelt') || lower.includes('ingot')) {
       steps.push(
         { title: 'Check crafting and smelting dependencies', type: 'craft' },
         { title: 'Gather missing raw ores, stone, and fuel', type: 'gather' },
         { title: 'Smelt ores in furnace and craft items', type: 'smelt' },
         { title: 'Verify crafted result in inventory', type: 'verify' }
+      );
+    } else if (isRepairTask) {
+      steps.push(
+        { title: 'Scan full 3D structure layers, gaps, and debris via scan_structure', type: 'inspect' },
+        { title: 'Gather or craft matching materials missing for repairs', type: 'gather' },
+        { title: 'Clear debris and patch missing walls/roof/floor via edit_structure', type: 'build' },
+        { title: 'Re-scan structure to confirm repairs are complete', type: 'verify' }
       );
     } else if (lower.includes('build') || lower.includes('house') || lower.includes('base') || lower.includes('shelter')) {
       steps.push(

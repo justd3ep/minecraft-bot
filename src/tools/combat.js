@@ -45,7 +45,9 @@ async function equipBestWeaponAndShield(bot) {
   for (const name of WEAPON_PRIORITY) {
     const found = items.find((i) => normalizeMinecraftName(i.name) === name);
     if (found) {
-      await bot.equip(found, 'hand');
+      if (!bot.heldItem || bot.heldItem.type !== found.type || bot.heldItem.slot !== found.slot) {
+        await bot.equip(found, 'hand');
+      }
       equippedWeapon = found.name;
       break;
     }
@@ -110,47 +112,27 @@ function createCombatTools({ config, memoryManager }) {
     {
       name: 'eat_food',
       category: 'combat',
-      description: 'Eat safe food (preferably cooked) from inventory to restore hunger and health regeneration. Rejects rotten_flesh/poisonous food unless allowUnsafe=true.',
+      description: 'Eat the best edible food from inventory to restore hunger and health regeneration.',
       parameters: {
         type: 'object',
         properties: {
           foodName: { type: 'string', description: 'Optional specific food item name.' },
-          allowUnsafe: {
-            type: 'boolean',
-            default: false,
-            description: 'Set true only during critical starvation if unsafe/raw food is the sole option.',
-          },
         },
         additionalProperties: false,
       },
-      async execute({ foodName, allowUnsafe = false }, { bot }) {
-        const UNSAFE_FOODS = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish']);
-        const RAW_MEATS = new Set(['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon']);
+      async execute({ foodName }, { bot }) {
+        if ((bot.food ?? 20) >= 20) {
+          return {
+            ok: false,
+            errorCode: 'FOOD_FULL',
+            error: 'Hunger bar is already full (20/20).',
+          };
+        }
 
         let item = null;
         if (foodName) {
           const norm = normalizeMinecraftName(foodName);
-          if (UNSAFE_FOODS.has(norm) && !allowUnsafe) {
-            return {
-              ok: false,
-              errorCode: 'UNSAFE_FOOD',
-              error: `Refusing unsafe food "${norm}" (causes hunger/poison). Gather, hunt, or cook safe food instead.`,
-            };
-          }
-          if (RAW_MEATS.has(norm) && !allowUnsafe) {
-            const safeAlternative = findBestFoodInInventory(bot);
-            if (safeAlternative && !RAW_MEATS.has(normalizeMinecraftName(safeAlternative.name))) {
-              item = safeAlternative;
-            } else {
-              return {
-                ok: false,
-                errorCode: 'UNSAFE_FOOD',
-                error: `Prefer cooking "${norm}" in a furnace with coal/wood first for much higher saturation before eating.`,
-              };
-            }
-          } else {
-            item = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
-          }
+          item = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
         } else {
           item = findBestFoodInInventory(bot);
         }
@@ -462,10 +444,19 @@ function createCombatTools({ config, memoryManager }) {
           targetVec = new Vec3(Math.round(pos.x + distance), pos.y, Math.round(pos.z));
         }
 
+        let timer = null;
         try {
           bot.setControlState('sprint', true);
-          await bot.pathfinder.goto(new goals.GoalNearXZ(targetVec.x, targetVec.z, 3));
+          await Promise.race([
+            bot.pathfinder.goto(new goals.GoalNearXZ(targetVec.x, targetVec.z, 3)),
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error('Flee path timed out')), 8000);
+            }),
+          ]);
+        } catch (_err) {
+          stopPathfinder(bot);
         } finally {
+          if (timer) clearTimeout(timer);
           bot.setControlState('sprint', false);
         }
 

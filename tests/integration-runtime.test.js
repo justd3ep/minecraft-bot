@@ -18,6 +18,7 @@ const EXPECTED_TOOLS = [
   'get_inventory',
   'look_around',
   'inspect_block',
+  'scan_structure',
   'find_nearest_block',
   'find_nearest_entity',
   'get_nearby_players',
@@ -29,6 +30,7 @@ const EXPECTED_TOOLS = [
   'mine_block',
   'collect_blocks',
   'collect_items',
+  'excavate_pattern',
   'plan_crafting_dependencies',
   'craft_item',
   'smelt_item',
@@ -40,6 +42,7 @@ const EXPECTED_TOOLS = [
   'eat_food',
   'equip_weapon',
   'place_block',
+  'edit_structure',
   'build_blueprint',
   'inspect_build_area',
   'list_build_generators',
@@ -52,10 +55,8 @@ const EXPECTED_TOOLS = [
   'save_location',
   'remember_fact',
   'recall_memory',
-  'save_skill',
   'send_chat',
-  'get_recent_chat',
-  'teleport_action',
+  'run_checklist',
 ];
 
 test('createDefaultToolRegistry registers every required gameplay tool with valid OpenAI schema', () => {

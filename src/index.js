@@ -26,7 +26,7 @@ async function createApplication(customConfig = null) {
   const logger = createLogger({
     logDir: config.logging.dir,
     level: config.logging.level,
-    apiKeyHint: config.openrouter.apiKey,
+    apiKeyHints: [config.openrouter.apiKey, config.nous?.apiKey].filter(Boolean),
   });
 
   const validation = validateConfig(config);
@@ -40,8 +40,11 @@ async function createApplication(customConfig = null) {
     throw new Error(`Invalid configuration: ${validation.errors.join('; ')}`);
   }
 
+  const activeProvider = config.ai?.llmProvider === 'nous' ? 'nous' : 'openrouter';
+  const activeModel = activeProvider === 'nous' ? config.nous?.model : config.openrouter.model;
+  const secondaryStatus = config.nous?.apiKey ? ` | 2nd API (nous): "${config.nous.model}"` : '';
   logger.info(
-    `Loaded config -> Server: ${config.minecraft.host}:${config.minecraft.port} | Username: "${config.minecraft.username}" | OpenRouter Model: "${config.openrouter.model}"`
+    `Loaded config -> Server: ${config.minecraft.host}:${config.minecraft.port} | Username: "${config.minecraft.username}" | Active LLM: ${activeProvider} ("${activeModel}")${secondaryStatus}`
   );
 
   const memoryManager = new MemoryManager(config.storage.sqliteDbPath, logger.childModule('memory'));
@@ -70,7 +73,6 @@ async function createApplication(customConfig = null) {
     logger: logger.childModule('tools'),
     memoryManager,
     autoLearner,
-    skillLoader,
     getTaskManager: () => taskManager,
     getChatHandler: () => chatHandler,
   });
@@ -144,8 +146,6 @@ async function createApplication(customConfig = null) {
     registry,
     connectionManager,
     memoryManager,
-    openrouter,
-    autoLearner,
   });
   chatHandler.bindTaskUpdates();
 
@@ -225,8 +225,8 @@ async function createApplication(customConfig = null) {
   appInstance = {
     config,
     logger,
-    openrouter,
     memoryManager,
+    openrouter,
     autoLearner,
     skillLoader,
     registry,

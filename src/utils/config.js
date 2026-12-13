@@ -81,11 +81,50 @@ function buildConfig(overrides = {}) {
       maxTokens: parseNumber(env.OPENROUTER_MAX_TOKENS, 1500, { min: 128, max: 16384 }),
       temperature: parseNumber(env.OPENROUTER_TEMPERATURE, 0.2, { min: 0, max: 2 }),
       maxRetries: parseNumber(env.OPENROUTER_MAX_RETRIES, 3, { min: 0, max: 10 }),
+      requestsPerMinuteLimit: parseNumber(
+        env.OPENROUTER_REQUESTS_PER_MINUTE_LIMIT,
+        parseNumber(env.AI_REQUESTS_PER_MINUTE_LIMIT, 20, { min: 1, max: 120 }),
+        { min: 1, max: 120 }
+      ),
+      minRequestIntervalMs: parseNumber(env.OPENROUTER_MIN_REQUEST_INTERVAL_MS, 0, { min: 0, max: 60000 }),
       appName: String(env.OPENROUTER_APP_NAME || 'Minecraft-AI-Player').trim(),
       siteUrl: String(env.OPENROUTER_SITE_URL || 'http://localhost:3001').trim(),
     },
+    nous: {
+      apiKey: String(env.NOUS_API_KEY || '').trim(),
+      model: Object.prototype.hasOwnProperty.call(env, 'NOUS_MODEL')
+        ? String(env.NOUS_MODEL || '').trim()
+        : 'upstage/solar-mini-4-5:free',
+      baseUrl: String(env.NOUS_BASE_URL || 'https://inference-api.nousresearch.com/v1').replace(/\/+$/, ''),
+      timeoutMs: parseNumber(
+        env.NOUS_TIMEOUT_MS,
+        parseNumber(env.OPENROUTER_TIMEOUT_MS, 45000, { min: 5000, max: 180000 }),
+        { min: 5000, max: 180000 }
+      ),
+      maxTokens: parseNumber(
+        env.NOUS_MAX_TOKENS,
+        parseNumber(env.OPENROUTER_MAX_TOKENS, 1500, { min: 128, max: 16384 }),
+        { min: 128, max: 16384 }
+      ),
+      temperature: parseNumber(
+        env.NOUS_TEMPERATURE,
+        parseNumber(env.OPENROUTER_TEMPERATURE, 0.2, { min: 0, max: 2 }),
+        { min: 0, max: 2 }
+      ),
+      maxRetries: parseNumber(
+        env.NOUS_MAX_RETRIES,
+        parseNumber(env.OPENROUTER_MAX_RETRIES, 3, { min: 0, max: 10 }),
+        { min: 0, max: 10 }
+      ),
+      requestsPerMinuteLimit: parseNumber(env.NOUS_REQUESTS_PER_MINUTE_LIMIT, 14, { min: 1, max: 19 }),
+      minRequestIntervalMs: parseNumber(env.NOUS_MIN_REQUEST_INTERVAL_MS, 4000, { min: 0, max: 60000 }),
+    },
     ai: {
-      maxToolCallsPerCycle: parseNumber(env.AI_MAX_TOOL_CALLS_PER_CYCLE, 5, { min: 1, max: 30 }),
+      llmProvider: String(env.LLM_PROVIDER || 'openrouter').trim().toLowerCase() === 'nous'
+        ? 'nous'
+        : 'openrouter',
+      llmFallbackEnabled: parseBool(env.LLM_FALLBACK_ENABLED, false),
+      maxToolCallsPerCycle: parseNumber(env.AI_MAX_TOOL_CALLS_PER_CYCLE, 10, { min: 1, max: 30 }),
       maxStepsPerTask: parseNumber(env.AI_MAX_STEPS_PER_TASK, 25, { min: 1, max: 100 }),
       decisionIntervalMs: parseNumber(env.AI_DECISION_INTERVAL_MS, 300, { min: 0, max: 60000 }),
       contextHistoryLimit: parseNumber(env.AI_CONTEXT_HISTORY_LIMIT, 24, { min: 4, max: 100 }),
@@ -105,12 +144,6 @@ function buildConfig(overrides = {}) {
       announceTasks: parseBool(env.CHAT_ANNOUNCE_TASKS, false),
       cooldownMs: parseNumber(env.CHAT_COOLDOWN_MS, 1500, { min: 0, max: 30000 }),
       maxMessageLength: parseNumber(env.CHAT_MAX_MESSAGE_LENGTH, 180, { min: 40, max: 256 }),
-      autoReply: parseBool(env.CHAT_AUTO_REPLY, true),
-      autoReplyCooldownMs: parseNumber(env.CHAT_AUTO_REPLY_COOLDOWN_MS, 5000, { min: 500, max: 120000 }),
-      autoAcceptTpa: parseBool(env.AUTO_ACCEPT_TPA, true),
-      autoAcceptTpaOnlyAuthorized: parseBool(env.AUTO_ACCEPT_TPA_ONLY_AUTHORIZED, false),
-      autoTpRequests: parseBool(env.CHAT_AUTO_TP_REQUESTS, true),
-      autoTpOnlyAuthorized: parseBool(env.CHAT_AUTO_TP_ONLY_AUTHORIZED, false),
     },
     safety: {
       maxNavigationDistance: parseNumber(env.MAX_NAVIGATION_DISTANCE, 250, { min: 10, max: 2000 }),
@@ -178,7 +211,22 @@ function getPublicConfig(config) {
       maxTokens: config.openrouter.maxTokens,
       temperature: config.openrouter.temperature,
       maxRetries: config.openrouter.maxRetries,
+      requestsPerMinuteLimit: config.openrouter.requestsPerMinuteLimit,
+      minRequestIntervalMs: config.openrouter.minRequestIntervalMs,
     },
+    nous: config.nous
+      ? {
+          hasApiKey: Boolean(config.nous.apiKey),
+          model: config.nous.model,
+          baseUrl: config.nous.baseUrl,
+          timeoutMs: config.nous.timeoutMs,
+          maxTokens: config.nous.maxTokens,
+          temperature: config.nous.temperature,
+          maxRetries: config.nous.maxRetries,
+          requestsPerMinuteLimit: config.nous.requestsPerMinuteLimit,
+          minRequestIntervalMs: config.nous.minRequestIntervalMs,
+        }
+      : null,
     ai: { ...config.ai },
     chat: { ...config.chat },
     safety: { ...config.safety },
@@ -202,11 +250,21 @@ function validateConfig(config) {
   if (config.minecraft.auth !== 'offline') {
     errors.push('MC_AUTH must remain "offline" for Aternos cracked servers.');
   }
-  if (!config.openrouter.apiKey) {
-    warnings.push('OPENROUTER_API_KEY is empty. LLM planning calls will fail until configured in .env.');
-  }
-  if (!config.openrouter.model) {
-    errors.push('OPENROUTER_MODEL must be specified.');
+  const activeProvider = config.ai?.llmProvider === 'nous' ? 'nous' : 'openrouter';
+  if (activeProvider === 'nous') {
+    if (!config.nous?.apiKey) {
+      warnings.push('NOUS_API_KEY is empty. LLM planning calls will fail until configured in .env.');
+    }
+    if (!config.nous?.model) {
+      errors.push('NOUS_MODEL must be specified when LLM_PROVIDER=nous.');
+    }
+  } else {
+    if (!config.openrouter.apiKey) {
+      warnings.push('OPENROUTER_API_KEY is empty. LLM planning calls will fail until configured in .env.');
+    }
+    if (!config.openrouter.model) {
+      errors.push('OPENROUTER_MODEL must be specified.');
+    }
   }
   if (config.chat.authorizedPlayers.length === 0 && !config.chat.allowAllPlayers) {
     warnings.push(

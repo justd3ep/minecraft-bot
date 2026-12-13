@@ -3,7 +3,47 @@
 const { stopPathfinder } = require('../bot/plugins');
 const { redactSecrets } = require('../utils/logger');
 
-function createSystemTools({ config, memoryManager, autoLearner, skillLoader, getTaskManager, getChatHandler }) {
+function compactStepResult(res) {
+  if (!res || typeof res !== 'object') return res;
+  const keepKeys = [
+    'ok',
+    'errorCode',
+    'error',
+    'collected',
+    'crafted',
+    'smelted',
+    'equipped',
+    'unequipped',
+    'deposited',
+    'withdrawn',
+    'clearedCount',
+    'placedCount',
+    'failedCount',
+    'missingMaterials',
+    'bounds',
+    'dominantPalette',
+    'damageReport',
+    'stationsFound',
+    'canCraftImmediately',
+    'missingRawMaterials',
+    'items',
+    'counts',
+    'countFound',
+    'nearest',
+    'placedBlock',
+    'sentMessage',
+  ];
+  const out = {};
+  for (const key of keepKeys) {
+    if (res[key] !== undefined) out[key] = res[key];
+  }
+  if (Object.keys(out).length <= 1) {
+    return res;
+  }
+  return out;
+}
+
+function createSystemTools({ config, memoryManager, autoLearner, getTaskManager, getChatHandler, getRegistry }) {
   return [
     {
       name: 'stop_current_task',
@@ -180,7 +220,10 @@ function createSystemTools({ config, memoryManager, autoLearner, skillLoader, ge
         additionalProperties: false,
       },
       async execute({ message }, { bot }) {
-        const clean = redactSecrets(String(message || ''), [config?.openrouter?.apiKey || ''])
+        const clean = redactSecrets(
+          String(message || ''),
+          [config?.openrouter?.apiKey, config?.nous?.apiKey].filter(Boolean)
+        )
           .replace(/[\r\n]+/g, ' ')
           .trim();
         if (!clean) {
@@ -199,132 +242,189 @@ function createSystemTools({ config, memoryManager, autoLearner, skillLoader, ge
       },
     },
     {
-      name: 'get_recent_chat',
-      category: 'perception',
-      description: 'Read recent Minecraft server chat, whispers, and system/TPA messages.',
-      requiresBot: false,
-      parameters: {
-        type: 'object',
-        properties: {
-          limit: { type: 'integer', minimum: 1, maximum: 50, default: 15 },
-          channel: {
-            type: 'string',
-            enum: ['all', 'chat', 'whisper', 'system'],
-            default: 'all',
-          },
-        },
-        additionalProperties: false,
-      },
-      async execute({ limit = 15, channel = 'all' }) {
-        const ch = typeof getChatHandler === 'function' ? getChatHandler() : null;
-        if (!ch || typeof ch.getRecentMessages !== 'function') {
-          return { ok: true, count: 0, messages: [], pendingTpa: null };
-        }
-        const all = ch.getRecentMessages(50);
-        const filtered =
-          channel === 'all' ? all : all.filter((m) => m.channel === channel);
-        const slice = filtered.slice(-limit);
-        return {
-          ok: true,
-          count: slice.length,
-          pendingTpa: ch.pendingTpa || null,
-          messages: slice,
-        };
-      },
-    },
-    {
-      name: 'teleport_action',
+      name: 'run_checklist',
       category: 'system',
-      description: 'Handle teleport or TPA requests safely: accept (/tpaccept), deny (/tpdeny), request tpa (/tpa <player>), tpahere (/tpahere <player>), or tp (/tp <player> with automatic /tpa fallback).',
-      parameters: {
-        type: 'object',
-        properties: {
-          action: {
-            type: 'string',
-            enum: ['accept', 'deny', 'tpa', 'tpahere', 'tp'],
-            description: 'Teleport action to perform.',
-          },
-          targetPlayer: {
-            type: 'string',
-            pattern: '^[A-Za-z0-9_]{1,16}$',
-            description: 'Target Minecraft player username (required for tpa, tpahere, tp).',
-          },
-        },
-        required: ['action'],
-        additionalProperties: false,
-      },
-      async execute({ action, targetPlayer }, { bot }) {
-        if (['tpa', 'tpahere', 'tp'].includes(action) && !targetPlayer) {
-          return {
-            ok: false,
-            errorCode: 'MISSING_TARGET_PLAYER',
-            error: `targetPlayer is required for teleport action "${action}".`,
-          };
-        }
-
-        const ch = typeof getChatHandler === 'function' ? getChatHandler() : null;
-        if (ch && typeof ch.executeTeleportAction === 'function') {
-          return ch.executeTeleportAction({ action, targetPlayer, bot });
-        }
-
-        const cmd =
-          action === 'accept'
-            ? '/tpaccept'
-            : action === 'deny'
-              ? '/tpdeny'
-              : `/${action} ${targetPlayer}`;
-        bot.chat(cmd);
-        return { ok: true, action, commandSent: cmd };
-      },
-    },
-    {
-      name: 'save_skill',
-      category: 'system',
-      description: 'Add or update a permanent gameplay rule inside a Markdown skill file in skills/ (e.g. mining-and-ores, combat-and-survival, armor-and-offhand, builder-generators, social-chat-and-tp, or a new skill name). Always use this when the user asks to add/edit something in skills or skill files.',
       requiresBot: false,
+      timeoutMs: 300000,
+      description:
+        'Execute an ordered multi-step checklist of tool calls in ONE API turn without stopping to re-think between steps. Marks each step done/failed live and moves directly to the next step.',
       parameters: {
         type: 'object',
         properties: {
-          skillName: {
-            type: 'string',
-            description: 'Existing skill name (mining-and-ores, combat-and-survival, armor-and-offhand, builder-generators, social-chat-and-tp) or new skill slug.',
-          },
-          rule: {
-            type: 'string',
-            minLength: 3,
-            maxLength: 400,
-            description: 'Concise actionable rule/workflow to append into the skill Markdown file.',
-          },
-          triggers: {
+          goal: { type: 'string', description: 'Short label for this checklist batch.' },
+          steps: {
             type: 'array',
-            items: { type: 'string' },
-            description: 'Optional trigger keywords when creating a new skill file.',
+            minItems: 1,
+            maxItems: 12,
+            description: 'Ordered checklist steps to run sequentially in one go.',
+            items: {
+              type: 'object',
+              properties: {
+                title: { type: 'string', description: 'Short step description.' },
+                tool: { type: 'string', description: 'Tool name to execute (must not be run_checklist).' },
+                args: { type: 'object', additionalProperties: true, description: 'Arguments passed to the tool.' },
+                onError: {
+                  type: 'string',
+                  enum: ['stop', 'skip'],
+                  default: 'stop',
+                  description: 'Stop checklist on failure ("stop") or continue to next item ("skip").',
+                },
+              },
+              required: ['title', 'tool'],
+              additionalProperties: false,
+            },
           },
         },
-        required: ['skillName', 'rule'],
+        required: ['steps'],
         additionalProperties: false,
       },
-      async execute({ skillName, rule, triggers = [] }) {
-        if (!skillLoader || typeof skillLoader.saveSkillRule !== 'function') {
+      async execute({ goal = '', steps = [] }, context) {
+        if (context?._inChecklist) {
           return {
             ok: false,
-            errorCode: 'SKILL_LOADER_UNAVAILABLE',
-            error: 'SkillLoader is not configured or disabled.',
+            errorCode: 'NESTED_CHECKLIST_FORBIDDEN',
+            error: 'Cannot invoke run_checklist inside another checklist step.',
           };
         }
-        const saved = skillLoader.saveSkillRule({ skillName, rule, triggers });
-        if (autoLearner) {
-          autoLearner.recordLesson({
-            category: 'notes',
-            key: `skill ${saved.skillName} ${saved.rule.slice(0, 40)}`,
-            text: `Skill [${saved.skillName}]: ${saved.rule}`,
-            emitLearned: false,
-          });
+
+        const runner =
+          typeof context?.executeTool === 'function'
+            ? context.executeTool
+            : (() => {
+                const reg = typeof getRegistry === 'function' ? getRegistry() : null;
+                return reg
+                  ? (toolName, toolArgs, subCtx) => reg.executeTool(toolName, toolArgs, subCtx)
+                  : null;
+              })();
+
+        if (!runner) {
+          return {
+            ok: false,
+            errorCode: 'NO_TOOL_RUNNER',
+            error: 'Checklist executor is unavailable in this context.',
+          };
         }
+
+        const task = context?.task || null;
+        const planItems = steps.map((s, idx) => ({
+          index: idx,
+          title: String(s.title || `Step ${idx + 1}`).slice(0, 120),
+          tool: String(s.tool || '').trim(),
+          status: idx === 0 ? 'in_progress' : 'pending',
+        }));
+
+        if (task) {
+          task._checklistManaged = true;
+          task.plan = planItems;
+          task.currentStep = 0;
+          if (typeof context?.onChecklistUpdate === 'function') {
+            context.onChecklistUpdate(task);
+          }
+        }
+
+        const stepResults = [];
+        let completedCount = 0;
+        let failedStep = null;
+
+        for (let i = 0; i < steps.length; i++) {
+          if (context?.abortSignal?.aborted) {
+            return {
+              ok: false,
+              errorCode: 'CANCELLED',
+              error: 'Checklist cancelled.',
+              goal,
+              completedCount,
+              totalSteps: steps.length,
+              stepResults,
+            };
+          }
+
+          const step = steps[i];
+          const toolName = String(step.tool || '').trim();
+          const toolArgs = step.args && typeof step.args === 'object' ? step.args : {};
+          const onError = step.onError === 'skip' ? 'skip' : 'stop';
+
+          planItems[i].status = 'in_progress';
+          if (task) {
+            task.plan = planItems.map((p) => ({ ...p }));
+            task.currentStep = i;
+            if (typeof context?.onChecklistUpdate === 'function') {
+              context.onChecklistUpdate(task);
+            }
+          }
+
+          if (toolName === 'run_checklist') {
+            const nestedErr = {
+              ok: false,
+              errorCode: 'NESTED_CHECKLIST_FORBIDDEN',
+              error: 'Nested run_checklist is not allowed.',
+            };
+            planItems[i].status = 'failed';
+            stepResults.push({ step: i + 1, title: planItems[i].title, tool: toolName, ...nestedErr });
+            if (onError === 'stop') {
+              failedStep = stepResults[stepResults.length - 1];
+              break;
+            }
+            continue;
+          }
+
+          const subResult = await runner(toolName, toolArgs, { ...context, _inChecklist: true });
+
+          if (typeof context?.onSubStepResult === 'function') {
+            await context.onSubStepResult({
+              toolCall: { name: toolName, arguments: toolArgs },
+              result: subResult,
+              stepIndex: i,
+              stepTitle: planItems[i].title,
+              ignoredByChecklist: Boolean(subResult && subResult.ok === false && onError === 'skip'),
+            });
+          }
+
+          const compact = compactStepResult(subResult);
+          stepResults.push({
+            step: i + 1,
+            title: planItems[i].title,
+            tool: toolName,
+            ...compact,
+          });
+
+          if (subResult && subResult.ok === false) {
+            planItems[i].status = onError === 'skip' ? 'skipped' : 'failed';
+            if (onError === 'stop') {
+              failedStep = stepResults[stepResults.length - 1];
+              break;
+            }
+          } else {
+            planItems[i].status = 'done';
+            completedCount += 1;
+          }
+
+          if (task) {
+            task.plan = planItems.map((p) => ({ ...p }));
+            task.currentStep = Math.min(steps.length - 1, i + 1);
+            if (typeof context?.onChecklistUpdate === 'function') {
+              context.onChecklistUpdate(task);
+            }
+          }
+        }
+
+        if (task) {
+          task.plan = planItems.map((p) => ({ ...p }));
+          if (typeof context?.onChecklistUpdate === 'function') {
+            context.onChecklistUpdate(task);
+          }
+        }
+
+        const allDone = !failedStep;
         return {
-          ok: true,
-          ...saved,
-          message: `Saved rule into ${saved.relativePath} and reloaded skills immediately.`,
+          ok: allDone,
+          ...(failedStep ? { errorCode: failedStep.errorCode || 'CHECKLIST_STEP_FAILED', error: `Checklist stopped at step ${failedStep.step} ("${failedStep.title}"): ${failedStep.error || failedStep.errorCode || 'failed'}` } : {}),
+          goal: goal || null,
+          checklistCompleted: allDone,
+          completedCount,
+          totalSteps: steps.length,
+          checklist: planItems.map((p) => `${p.index + 1}. [${p.status}] ${p.title}`),
+          stepResults,
         };
       },
     },

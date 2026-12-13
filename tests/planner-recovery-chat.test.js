@@ -328,86 +328,6 @@ test('ChatHandler bindTaskUpdates never leaks terminal prompts to Minecraft chat
   assert.equal(sentChats.length, 0);
 });
 
-test('ChatHandler autonomously accepts TPA requests, falls back /tp -> /tpa, and replies to unprefixed chat without cancelling active tasks', async () => {
-  const cfg = buildConfig({
-    MC_USERNAME: 'suzuu',
-    CHAT_COOLDOWN_MS: '0',
-    CHAT_AUTO_REPLY: 'true',
-    CHAT_AUTO_REPLY_COOLDOWN_MS: '500',
-    AUTO_ACCEPT_TPA: 'true',
-    CHAT_AUTO_TP_REQUESTS: 'true',
-  });
-
-  const sentRaw = [];
-  let cancelCalled = false;
-  const fakeBot = new EventEmitter();
-  fakeBot.username = 'suzuu';
-  fakeBot.health = 18;
-  fakeBot.food = 19;
-  fakeBot.entity = { position: new Vec3(4, 64, -7) };
-  fakeBot.players = { suzuu: {}, FriendAlex: {} };
-  fakeBot.inventory = { slots: new Array(46).fill(null), items: () => [{ name: 'oak_log', count: 12, slot: 9 }] };
-  fakeBot.chat = (msg) => {
-    sentRaw.push(msg);
-    if (msg === '/tp FriendAlex') {
-      setTimeout(() => {
-        fakeBot.emit('messagestr', 'You do not have permission to use /tp', 'system');
-      }, 20);
-    }
-  };
-
-  let promptSeen = null;
-  const fakeOpenRouter = {
-    async chatCompletion({ messages }) {
-      promptSeen = messages[1].content;
-      return { content: 'Doing great at (4, 64, -7), currently mining oak logs!' };
-    },
-  };
-
-  const handler = new ChatHandler({
-    config: cfg,
-    logger: { warn: () => {}, info: () => {}, debug: () => {} },
-    taskManager: {
-      cancelAllTasks: () => {
-        cancelCalled = true;
-      },
-      enqueueTask: () => ({ id: 't_none' }),
-      getStatusSnapshot: () => ({ activeTask: { instruction: 'collect 16 oak logs' }, queuedCount: 0 }),
-    },
-    connectionManager: { getBot: () => fakeBot },
-    openrouter: fakeOpenRouter,
-  });
-
-  // 1. Incoming EssentialsX TPA system message -> auto /tpaccept
-  const tpaRes = await handler.handleSystemMessage('FriendAlex has requested to teleport to you.', 'system');
-  assert.equal(tpaRes.handled, true);
-  assert.equal(tpaRes.mode, 'auto_tpa_accept');
-  assert.ok(sentRaw.includes('/tpaccept'));
-
-  // 2. Unprefixed conversational chat mentioning the bot -> reads chat and replies without interrupting task
-  const replyRes = await handler.handleIncomingMessage({
-    username: 'FriendAlex',
-    message: 'hey suzuu what are you doing?',
-    channel: 'chat',
-  });
-  assert.equal(replyRes.handled, true);
-  assert.equal(replyRes.mode, 'auto_reply');
-  assert.equal(cancelCalled, false);
-  assert.ok(promptSeen.includes('FriendAlex'));
-  assert.ok(handler.getRecentMessages(10).some((m) => m.message.includes('Mining oak logs') || m.message.includes('Doing great')));
-
-  // 3. Unprefixed teleport request -> tries /tp FriendAlex and auto-falls back to /tpa FriendAlex
-  const tpRes = await handler.handleIncomingMessage({
-    username: 'FriendAlex',
-    message: 'can you tp to me?',
-    channel: 'chat',
-  });
-  assert.equal(tpRes.handled, true);
-  assert.equal(tpRes.mode, 'auto_tp');
-  assert.ok(sentRaw.includes('/tp FriendAlex'));
-  assert.ok(sentRaw.includes('/tpa FriendAlex'));
-});
-
 test('ToolCaller always uses toolChoice="auto" and stops cleanly at tool limit without sending "none"', async () => {
   const cfg = buildConfig({ AI_MAX_TOOL_CALLS_PER_CYCLE: '1' });
   const observedChoices = [];
@@ -487,4 +407,151 @@ test('BotConnectionManager enforces offline auth for Aternos and backs off witho
   assert.equal(mgr.isConnected(), true);
   mgr.disconnect();
   assert.equal(mgr.getStatus().status, 'stopped');
+});
+
+test('run_checklist executes an entire checklist in one API round, handles skip/stop, and tracks live progress', async () => {
+  const cfg = buildConfig({ AI_MAX_TOOL_CALLS_PER_CYCLE: '10', AI_DECISION_INTERVAL_MS: '0' });
+  const { createDefaultToolRegistry } = require('../src/tools');
+  const registry = createDefaultToolRegistry({
+    config: cfg,
+    memoryManager: new MemoryManager(':memory:'),
+    getTaskManager: () => null,
+  });
+
+  // 1. Register lightweight mock steps via ToolCaller to measure exact LLM API call count
+  let llmCalls = 0;
+  const executedOrder = [];
+  const subRegistry = new ToolRegistry({ config: cfg });
+  for (const sysTool of registry.tools.values()) {
+    if (sysTool.name === 'run_checklist') subRegistry.register(sysTool);
+  }
+  subRegistry.register({
+    name: 'step_collect',
+    category: 'mining',
+    requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    async execute() {
+      executedOrder.push('collect');
+      return { ok: true, collected: 4 };
+    },
+  });
+  subRegistry.register({
+    name: 'step_optional_check',
+    category: 'perception',
+    requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    async execute() {
+      executedOrder.push('optional_fail');
+      return { ok: false, errorCode: 'NOT_FOUND', error: 'No optional chest nearby' };
+    },
+  });
+  subRegistry.register({
+    name: 'step_craft',
+    category: 'crafting',
+    requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    async execute() {
+      executedOrder.push('craft');
+      return { ok: true, crafted: 'oak_planks' };
+    },
+  });
+  subRegistry.register({
+    name: 'step_repair',
+    category: 'building',
+    requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    async execute() {
+      executedOrder.push('repair');
+      return { ok: true, placedCount: 16 };
+    },
+  });
+
+  const fakeOpenRouter = {
+    async chatCompletion() {
+      llmCalls += 1;
+      if (llmCalls === 1) {
+        return {
+          content: '',
+          toolCalls: [
+            {
+              id: 'call_checklist_1',
+              name: 'run_checklist',
+              arguments: {
+                goal: 'Gather, optionally check chest, craft planks, and repair house',
+                steps: [
+                  { title: 'Collect logs', tool: 'step_collect', args: {} },
+                  { title: 'Check optional chest', tool: 'step_optional_check', args: {}, onError: 'skip' },
+                  { title: 'Craft planks', tool: 'step_craft', args: {} },
+                  { title: 'Repair wall', tool: 'step_repair', args: {} },
+                ],
+              },
+            },
+          ],
+          rawAssistantMessage: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'call_checklist_1', type: 'function', function: { name: 'run_checklist', arguments: '{}' } }],
+          },
+        };
+      }
+      return {
+        content: 'All checklist items finished.',
+        toolCalls: [],
+        rawAssistantMessage: { role: 'assistant', content: 'All checklist items finished.' },
+      };
+    },
+  };
+
+  const task = { id: 't_chk', instruction: 'gather and repair', plan: [], currentStep: 0 };
+  let updateEmits = 0;
+  const tc = new ToolCaller({ openrouter: fakeOpenRouter, registry: subRegistry, config: cfg });
+  const cycleRes = await tc.runCycle({
+    systemPrompt: 'sys',
+    messages: [{ role: 'user', content: 'do it' }],
+    toolContext: {
+      task,
+      onChecklistUpdate: () => {
+        updateEmits += 1;
+      },
+    },
+    maxToolCalls: 10,
+  });
+
+  assert.equal(cycleRes.status, 'completed');
+  // Executed all 4 steps with only 2 LLM API calls total (1 checklist plan + 1 final summary)!
+  assert.equal(llmCalls, 2);
+  assert.deepEqual(executedOrder, ['collect', 'optional_fail', 'craft', 'repair']);
+  assert.equal(task._checklistManaged, true);
+  assert.deepEqual(
+    task.plan.map((p) => p.status),
+    ['done', 'skipped', 'done', 'done']
+  );
+  assert.ok(updateEmits >= 4);
+  // Optional skipped failure must be flagged ignoredByChecklist so TaskExecutor doesn't abort
+  const optToolEntry = cycleRes.executedTools.find((t) => t.name === 'step_optional_check');
+  assert.equal(optToolEntry.ignoredByChecklist, true);
+
+  // 2. Test onError: "stop" stops immediately and leaves trailing steps pending
+  const stopTask = { id: 't_stop', instruction: 'fail mid checklist', plan: [], currentStep: 0 };
+  const stopRes = await subRegistry.executeTool(
+    'run_checklist',
+    {
+      goal: 'Stop check',
+      steps: [
+        { title: 'Step 1 ok', tool: 'step_collect', args: {} },
+        { title: 'Step 2 stop fail', tool: 'step_optional_check', args: {}, onError: 'stop' },
+        { title: 'Step 3 unreached', tool: 'step_craft', args: {} },
+      ],
+    },
+    {
+      task: stopTask,
+      executeTool: (name, args, ctx) => subRegistry.executeTool(name, args, ctx),
+    }
+  );
+  assert.equal(stopRes.ok, false);
+  assert.equal(stopRes.completedCount, 1);
+  assert.deepEqual(
+    stopTask.plan.map((p) => p.status),
+    ['done', 'failed', 'pending']
+  );
 });

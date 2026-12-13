@@ -3,6 +3,7 @@
 const { Vec3 } = require('vec3');
 const { evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { detectStructureBounds, scanStructureRegion } = require('../planning/structure-inspector');
 const { getEquippedSlots } = require('./inventory');
 
 function createPerceptionTools({ config, memoryManager }) {
@@ -64,6 +65,7 @@ function createPerceptionTools({ config, memoryManager }) {
           'coal_ore', 'deepslate_coal_ore', 'iron_ore', 'deepslate_iron_ore',
           'copper_ore', 'gold_ore', 'diamond_ore', 'deepslate_diamond_ore',
           'crafting_table', 'furnace', 'blast_furnace', 'chest', 'barrel', 'water', 'lava',
+          'oak_door', 'spruce_door', 'birch_door', 'dark_oak_door', 'white_bed', 'red_bed',
         ];
         const blockCounts = {};
         const notableBlocks = [];
@@ -84,7 +86,22 @@ function createPerceptionTools({ config, memoryManager }) {
           const blk = bot.blockAt(vec);
           if (!blk) continue;
           blockCounts[blk.name] = (blockCounts[blk.name] || 0) + 1;
-          if (['crafting_table', 'furnace', 'chest', 'barrel', 'iron_ore', 'diamond_ore', 'coal_ore'].includes(blk.name)) {
+          if (
+            [
+              'crafting_table',
+              'furnace',
+              'chest',
+              'barrel',
+              'iron_ore',
+              'diamond_ore',
+              'coal_ore',
+              'oak_door',
+              'spruce_door',
+              'birch_door',
+              'white_bed',
+              'red_bed',
+            ].includes(blk.name)
+          ) {
             if (notableBlocks.length < 20) {
               notableBlocks.push({
                 name: blk.name,
@@ -170,6 +187,63 @@ function createPerceptionTools({ config, memoryManager }) {
           protected: protectedInfo.protected,
           protectionReason: protectedInfo.reason || null,
         };
+      },
+    },
+    {
+      name: 'scan_structure',
+      category: 'perception',
+      description:
+        'Scan an entire building or house in 3D (auto-detected near centerX/Y/Z or explicit min/max bounds). Returns layer-by-layer ASCII maps, wall/roof completeness %, missing block coordinates, stations (doors/chests/beds), and debris/obstructions.',
+      parameters: {
+        type: 'object',
+        properties: {
+          centerX: { type: 'integer', description: 'Optional center X near target structure (defaults to bot X).' },
+          centerY: { type: 'integer', description: 'Optional center Y near target structure (defaults to bot Y).' },
+          centerZ: { type: 'integer', description: 'Optional center Z near target structure (defaults to bot Z).' },
+          searchRadius: { type: 'integer', minimum: 4, maximum: 24, default: 14 },
+          minX: { type: 'integer' },
+          minY: { type: 'integer' },
+          minZ: { type: 'integer' },
+          maxX: { type: 'integer' },
+          maxY: { type: 'integer' },
+          maxZ: { type: 'integer' },
+          maxLayers: { type: 'integer', minimum: 1, maximum: 12, default: 8 },
+        },
+        additionalProperties: false,
+      },
+      async execute(args, { bot }) {
+        let bounds = null;
+        const hasExplicitBounds =
+          args.minX !== undefined &&
+          args.minY !== undefined &&
+          args.minZ !== undefined &&
+          args.maxX !== undefined &&
+          args.maxY !== undefined &&
+          args.maxZ !== undefined;
+
+        if (hasExplicitBounds) {
+          bounds = {
+            minX: args.minX,
+            minY: args.minY,
+            minZ: args.minZ,
+            maxX: args.maxX,
+            maxY: args.maxY,
+            maxZ: args.maxZ,
+          };
+        } else {
+          const detected = detectStructureBounds(bot, {
+            centerX: args.centerX,
+            centerY: args.centerY,
+            centerZ: args.centerZ,
+            searchRadius: args.searchRadius ?? 14,
+          });
+          if (!detected.ok) {
+            return detected;
+          }
+          bounds = detected.bounds;
+        }
+
+        return scanStructureRegion(bot, bounds, { maxLayers: args.maxLayers ?? 8 });
       },
     },
     {

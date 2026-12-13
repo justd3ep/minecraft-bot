@@ -2,7 +2,6 @@
 
 const fs = require('fs');
 const path = require('path');
-const EventEmitter = require('events');
 
 function tokenize(text) {
   if (!text || typeof text !== 'string') return [];
@@ -11,6 +10,26 @@ function tokenize(text) {
     .replace(/[^a-z0-9_\s]/g, ' ')
     .split(/\s+/)
     .filter((w) => w.length >= 2);
+}
+
+function stemToken(word) {
+  const w = String(word || '').toLowerCase();
+  if (w.length <= 3) return w;
+  if (w.endsWith('ies') && w.length > 4) return `${w.slice(0, -3)}y`;
+  if (w.endsWith('ing') && w.length > 5) return w.slice(0, -3);
+  if (w.endsWith('ed') && w.length > 4) return w.slice(0, -2);
+  if (w.endsWith('es') && w.length > 4) return w.slice(0, -2);
+  if (w.endsWith('s') && !w.endsWith('ss') && w.length > 3) return w.slice(0, -1);
+  return w;
+}
+
+function buildStemSet(tokens) {
+  const set = new Set();
+  for (const t of tokens) {
+    set.add(t);
+    set.add(stemToken(t));
+  }
+  return set;
 }
 
 function parseScalar(raw) {
@@ -119,9 +138,8 @@ function parseSkillMarkdown(raw, fallbackId) {
  * - `skills/<name>/SKILL.md`
  * Watches file mtimes so users can add or edit skills live without restarting.
  */
-class SkillLoader extends EventEmitter {
+class SkillLoader {
   constructor(skillsDir, { enabled = true, logger } = {}) {
-    super();
     this.skillsDir = path.resolve(skillsDir || './skills');
     this.enabled = enabled;
     this.logger = logger;
@@ -235,31 +253,42 @@ class SkillLoader extends EventEmitter {
    * Return only enabled skills matching the current objective (or marked always: true),
    * bounded tightly so LLM token cost stays low.
    */
-  getRelevantSkills(query = '', { maxSkills = 2, maxCharsPerSkill = 900 } = {}) {
+  getRelevantSkills(query = '', { maxSkills = 3, maxCharsPerSkill = 1200 } = {}) {
     if (!this.enabled) return [];
     this.reloadIfChanged();
 
-    const lowerQuery = String(query || '').toLowerCase();
-    const queryTokens = new Set(tokenize(query));
+    const normalizedQuery = ` ${tokenize(query).join(' ')} `;
+    const queryTokens = tokenize(query);
+    const queryStems = buildStemSet(queryTokens);
     const scored = [];
 
     for (const skill of this._skills) {
       if (!skill.enabled || !skill.body) continue;
 
       let score = 0;
+      const matchedTrigs = new Set();
       for (const trig of skill.triggers) {
         if (!trig) continue;
-        if (lowerQuery.includes(trig)) {
-          score += 10;
+        if (normalizedQuery.includes(` ${tokenize(trig).join(' ')} `)) {
+          if (!matchedTrigs.has(trig)) {
+            score += 10;
+            matchedTrigs.add(trig);
+          }
           continue;
         }
         for (const t of tokenize(trig)) {
-          if (queryTokens.has(t)) score += 4;
+          const stem = stemToken(t);
+          if (queryStems.has(t) || (stem.length >= 3 && queryStems.has(stem))) {
+            score += 5;
+          }
         }
       }
 
       for (const t of tokenize(`${skill.name} ${skill.description}`)) {
-        if (queryTokens.has(t)) score += 2;
+        const stem = stemToken(t);
+        if (queryStems.has(t) || (stem.length >= 3 && queryStems.has(stem))) {
+          score += 2;
+        }
       }
 
       if (skill.always) {
@@ -283,98 +312,6 @@ class SkillLoader extends EventEmitter {
 
     scored.sort((a, b) => b.score - a.score);
     return scored.slice(0, maxSkills);
-  }
-
-  /**
-   * Append or update a rule directly inside `skills/<skillName>/SKILL.md` (or `.md`)
-   * so user instructions like "add this to your skills" persist directly in `skills/`.
-   */
-  saveSkillRule({ skillName = 'general-rules', rule, triggers = [], description = '' }) {
-    const cleanRule = String(rule || '').replace(/[\r\n]+/g, ' ').trim();
-    if (!cleanRule) {
-      throw new Error('Skill rule cannot be empty.');
-    }
-
-    const slug = String(skillName || 'general-rules')
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'general-rules';
-
-    if (!fs.existsSync(this.skillsDir)) {
-      fs.mkdirSync(this.skillsDir, { recursive: true });
-    }
-
-    const existing = this.getSkill(slug);
-    let targetPath;
-    if (existing?.filePath) {
-      targetPath = existing.filePath;
-    } else {
-      const flatCandidate = path.join(this.skillsDir, `${slug}.md`);
-      if (fs.existsSync(flatCandidate)) {
-        targetPath = flatCandidate;
-      } else {
-        const subDir = path.join(this.skillsDir, slug);
-        if (!fs.existsSync(subDir)) {
-          fs.mkdirSync(subDir, { recursive: true });
-        }
-        targetPath = path.join(subDir, 'SKILL.md');
-      }
-    }
-
-    // Security check: keep target strictly inside skillsDir
-    const resolvedTarget = path.resolve(targetPath);
-    if (!resolvedTarget.startsWith(this.skillsDir)) {
-      throw new Error('Invalid skill path outside skills directory.');
-    }
-
-    if (!fs.existsSync(resolvedTarget)) {
-      const trigList = Array.from(
-        new Set(
-          (Array.isArray(triggers) ? triggers : [])
-            .map((t) => String(t).trim().toLowerCase())
-            .filter(Boolean)
-        )
-      );
-      const initialContent = [
-        '---',
-        `name: ${slug}`,
-        `description: ${description || `Custom gameplay rules and strategies for ${slug}`}`,
-        `triggers: [${trigList.join(', ')}]`,
-        `always: ${trigList.length === 0 ? 'true' : 'false'}`,
-        'enabled: true',
-        '---',
-        '',
-        `# ${slug}`,
-        '',
-        '## Learned Rules & Updates',
-        `- ${cleanRule}`,
-        '',
-      ].join('\n');
-      fs.writeFileSync(resolvedTarget, initialContent, 'utf8');
-    } else {
-      let current = fs.readFileSync(resolvedTarget, 'utf8');
-      const normRule = cleanRule.toLowerCase().replace(/[^a-z0-9_]+/g, ' ').trim();
-      const normCurrent = current.toLowerCase().replace(/[^a-z0-9_]+/g, ' ');
-      if (!normCurrent.includes(normRule)) {
-        if (!/## Learned Rules & Updates/i.test(current)) {
-          current = `${current.replace(/\s*$/, '')}\n\n## Learned Rules & Updates\n- ${cleanRule}\n`;
-        } else {
-          current = `${current.replace(/\s*$/, '')}\n- ${cleanRule}\n`;
-        }
-        fs.writeFileSync(resolvedTarget, current, 'utf8');
-      }
-    }
-
-    this.reloadIfChanged(true);
-    const relPath = path.relative(process.cwd(), resolvedTarget);
-    const payload = {
-      skillName: slug,
-      filePath: resolvedTarget,
-      relativePath: relPath,
-      rule: cleanRule,
-    };
-    this.emit('skill_updated', payload);
-    return payload;
   }
 }
 

@@ -9,7 +9,6 @@ const { buildConfig } = require('../src/utils/config');
 const { OpenRouterClient } = require('../src/ai/openrouter');
 const { TerminalPrompt } = require('../src/cli/terminal-prompt');
 const { AutoLearner } = require('../src/memory/auto-learner');
-const { SkillLoader } = require('../src/skills/skill-loader');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -80,7 +79,6 @@ test('TerminalPrompt executes slash commands, switches model, and routes natural
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-term-learn-'));
   const autoLearner = new AutoLearner(path.join(tmpDir, 'learnings.md'));
-  const skillLoader = new SkillLoader(path.join(__dirname, '..', 'skills'));
 
   const cli = new TerminalPrompt({
     config: cfg,
@@ -89,7 +87,6 @@ test('TerminalPrompt executes slash commands, switches model, and routes natural
     chatHandler: fakeChatHandler,
     openrouter,
     autoLearner,
-    skillLoader,
     input,
     output,
     onExit: async () => {
@@ -138,13 +135,6 @@ test('TerminalPrompt executes slash commands, switches model, and routes natural
 
   await cli.handleLine('/thoughts');
   assert.match(printed, /Unequipping iron armor before depositing into base chest\./);
-
-  await cli.handleLine('/skills');
-  assert.match(printed, /builder-generators/);
-  assert.match(printed, /armor-and-offhand/);
-
-  await cli.handleLine('/skills reload');
-  assert.match(printed, /Reloaded/);
 
   autoLearner.emit('task_reviewed', {
     source: 'local',

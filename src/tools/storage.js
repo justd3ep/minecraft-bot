@@ -3,12 +3,31 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { stopPathfinder } = require('../bot/plugins');
 const {
   ARMOR_DESTINATIONS,
   getEquippedGearEntries,
   resolveGroupDestinations,
   summarizeInventory,
 } = require('./inventory');
+
+async function navigateNearChest(bot, pos, timeoutMs = 8000) {
+  if (bot.entity.position.distanceTo(pos) <= 4.0) return;
+  let timer = null;
+  try {
+    await Promise.race([
+      bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 3)),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Navigation to chest timed out')), timeoutMs);
+      }),
+    ]);
+  } catch (err) {
+    stopPathfinder(bot);
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 function isArmorItemName(name) {
   return (
@@ -74,7 +93,7 @@ function createStorageTools({ config, memoryManager }) {
           return { ok: false, errorCode: 'CHEST_NOT_FOUND', error: resolved.error };
         }
         const blk = resolved.block;
-        await bot.pathfinder.goto(new goals.GoalNear(blk.position.x, blk.position.y, blk.position.z, 3));
+        await navigateNearChest(bot, blk.position);
 
         const container = await bot.openContainer(blk);
         try {
@@ -127,7 +146,7 @@ function createStorageTools({ config, memoryManager }) {
           return { ok: false, errorCode: 'CHEST_NOT_FOUND', error: resolved.error };
         }
         const blk = resolved.block;
-        await bot.pathfinder.goto(new goals.GoalNear(blk.position.x, blk.position.y, blk.position.z, 3));
+        await navigateNearChest(bot, blk.position);
 
         const protectedSet = new Set((config.safety.protectedItems || []).map(normalizeMinecraftName));
         const target = itemName ? normalizeMinecraftName(itemName) : 'excess';
@@ -243,7 +262,20 @@ function createStorageTools({ config, memoryManager }) {
           return { ok: false, errorCode: 'CHEST_NOT_FOUND', error: resolved.error };
         }
         const blk = resolved.block;
-        await bot.pathfinder.goto(new goals.GoalNear(blk.position.x, blk.position.y, blk.position.z, 3));
+        await navigateNearChest(bot, blk.position);
+
+        if (summarizeInventory(bot).isFull) {
+          const hasPartialStack = (bot.inventory?.items() || []).some(
+            (i) => normalizeMinecraftName(i.name) === target && i.count < (i.stackSize || 64)
+          );
+          if (!hasPartialStack) {
+            return {
+              ok: false,
+              errorCode: 'INVENTORY_FULL',
+              error: `Cannot withdraw "${target}" because inventory is full.`,
+            };
+          }
+        }
 
         const container = await bot.openContainer(blk);
         try {

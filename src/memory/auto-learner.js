@@ -50,6 +50,34 @@ function normalizeEntryKey(text) {
     .trim();
 }
 
+function stemToken(word) {
+  const w = String(word || '').toLowerCase();
+  if (w.length <= 3) return w;
+  if (w.endsWith('ies') && w.length > 4) return `${w.slice(0, -3)}y`;
+  if (w.endsWith('ing') && w.length > 5) return w.slice(0, -3);
+  if (w.endsWith('ed') && w.length > 4) return w.slice(0, -2);
+  if (w.endsWith('es') && w.length > 4) return w.slice(0, -2);
+  if (w.endsWith('s') && !w.endsWith('ss') && w.length > 3) return w.slice(0, -1);
+  return w;
+}
+
+function parseDeathCoords(text) {
+  const m = String(text || '').trim().match(/^Died near \((-?\d+),\s*(-?\d+),\s*(-?\d+)\)/i);
+  if (!m) return null;
+  return { x: Number(m[1]), y: Number(m[2]), z: Number(m[3]) };
+}
+
+function extractSemanticSignature(text) {
+  const clean = String(text || '').trim();
+  const shortcutMatch = clean.match(/^For "([^"]+)":/i);
+  if (shortcutMatch) return `shortcut:${normalizeEntryKey(shortcutMatch[1]).replace(/\b\d+\b/g, '<n>')}`;
+  const recoverMatch = clean.match(/^When "([^"]+)" failed \(([^)]+)\), fixed it by running ([^(]+)\(/i);
+  if (recoverMatch) return `recover:${recoverMatch[1].toLowerCase()}:${recoverMatch[2].toLowerCase()}:${recoverMatch[3].trim().toLowerCase()}`;
+  const summaryMatch = clean.match(/^\[(?:AI REVIEW|VERIFIED[^\]]*|WARNING)\]\s*"([^"]+)"/i);
+  if (summaryMatch) return `summary:${normalizeEntryKey(summaryMatch[1]).replace(/\b\d+\b/g, '<n>')}`;
+  return null;
+}
+
 /**
  * Persistent Markdown auto-learning engine (`data/learnings.md`).
  * Records survival experiences, fast winning tool paths, and failure fixes
@@ -217,9 +245,23 @@ class AutoLearner extends EventEmitter {
     this.reloadIfChanged();
     const targetCat = SECTION_HEADERS[category] ? category : 'notes';
     const normKey = key ? normalizeEntryKey(key) : normalizeEntryKey(cleanText);
+    const normFull = normalizeEntryKey(cleanText);
+    const semSig = extractSemanticSignature(cleanText);
+    const deathCoords = parseDeathCoords(cleanText);
     const list = this._sections[targetCat];
 
-    const existingIdx = list.findIndex((item) => item.key === normKey);
+    const existingIdx = list.findIndex((item) => {
+      if (item.key === normKey || item.key === normFull) return true;
+      if (normalizeEntryKey(item.text) === normFull) return true;
+      if (semSig && extractSemanticSignature(item.text) === semSig) return true;
+      if (deathCoords) {
+        const itemDeath = parseDeathCoords(item.text);
+        if (itemDeath && Math.hypot(deathCoords.x - itemDeath.x, deathCoords.z - itemDeath.z) <= 24) {
+          return true;
+        }
+      }
+      return false;
+    });
     if (existingIdx >= 0) {
       const existing = list[existingIdx];
       existing.date = todayStamp();
@@ -297,6 +339,36 @@ class AutoLearner extends EventEmitter {
           category: 'failures',
           key: `tool tier ${args?.blockType || ''}`,
           text: `${result.error} — craft/equip the required pickaxe tier first before attempting to mine it.`,
+        });
+      } else if (code === 'NO_REACHABLE_BLOCKS' || code === 'RESOURCE_NOT_FOUND') {
+        this.recordLesson({
+          category: 'failures',
+          key: `unreachable ${args?.blockType || 'resource'}`,
+          text: `When collect_blocks returns ${code} for "${args?.blockType || 'resource'}", call explore_area(distance=32) to move to new terrain instead of retrying the same spot.`,
+        });
+      } else if (code === 'MISSING_INGREDIENTS') {
+        this.recordLesson({
+          category: 'failures',
+          key: `missing ingredients ${args?.itemName || ''}`,
+          text: `Check plan_crafting_dependencies and gather missing ingredients (1 log = 4 planks, 2 planks = 4 sticks) before calling craft_item("${args?.itemName || 'item'}").`,
+        });
+      } else if (code === 'INVENTORY_FULL') {
+        this.recordLesson({
+          category: 'failures',
+          key: 'inventory full',
+          text: 'When inventory is full, return_to_base and call store_items(itemName="excess") before gathering more blocks.',
+        });
+      } else if (code === 'CRAFTING_TABLE_REQUIRED') {
+        this.recordLesson({
+          category: 'failures',
+          key: 'crafting table required',
+          text: 'Craft or place a crafting_table (4 planks) before running 3x3 craft_item recipes.',
+        });
+      } else if (code === 'FURNACE_REQUIRED' || code === 'MISSING_FUEL') {
+        this.recordLesson({
+          category: 'failures',
+          key: `smelt prereq ${code.toLowerCase()}`,
+          text: 'Ensure a furnace (8 cobblestone) and fuel (coal, charcoal, or planks/logs) exist in inventory before calling smelt_item.',
         });
       } else if (code === 'HAZARD_DETECTED') {
         this.recordLesson({
@@ -438,14 +510,19 @@ class AutoLearner extends EventEmitter {
       deltas: review.deltas,
     });
 
-    // Optional async LLM reflection for non-trivial gameplay tasks
+    // Optional async LLM reflection for non-trivial gameplay tasks (skip when provider is rate-limited/on cooldown)
     const isTrivialChatOnly =
       review.actionTools.length === 1 && review.actionTools[0].name === 'send_chat';
+    const activeProvider = typeof this.openrouter?.getProvider === 'function' ? this.openrouter.getProvider() : null;
+    const providerOnCooldown =
+      activeProvider &&
+      (this.openrouter?._providerCooldownUntil?.[activeProvider] || 0) > Date.now();
     if (
       this.llmReflectEnabled &&
       this.openrouter &&
       review.actionTools.length > 0 &&
-      !isTrivialChatOnly
+      !isTrivialChatOnly &&
+      !providerOnCooldown
     ) {
       return this._reflectWithLLM(task, review).catch((err) => {
         if (this.logger) {
@@ -459,7 +536,7 @@ class AutoLearner extends EventEmitter {
   }
 
   /**
-   * Learn from failed tasks (excluding transient auth/rate-limit API failures).
+   * Learn from failed tasks (excluding API, auth, rate-limit, and cancellation failures).
    */
   observeTaskFailure(task) {
     if (!this.enabled || !task || task.status !== 'failed') return null;
@@ -469,9 +546,21 @@ class AutoLearner extends EventEmitter {
       'INSUFFICIENT_CREDITS',
       'MISSING_MODEL',
       'RATE_LIMITED',
+      'BAD_REQUEST',
+      'INVALID_PROVIDER',
+      'TIMEOUT',
+      'NETWORK_ERROR',
+      'PROVIDER_ERROR',
+      'SERVER_ERROR',
+      'MALFORMED_RESPONSE',
+      'READ_ERROR',
+      'HTTP_ERROR',
       'CANCELLED',
     ]);
     if (task.errorCode && ignoredCodes.has(task.errorCode)) return null;
+    if (/openrouter|nous api|rejected request|rate limit|api key|missing tags/i.test(String(task.errorMessage || ''))) {
+      return null;
+    }
 
     const history = Array.isArray(task._toolHistory) ? task._toolHistory : [];
     const lastFailed = [...history].reverse().find((t) => t.ok === false);
@@ -491,22 +580,22 @@ class AutoLearner extends EventEmitter {
   _buildTaskReview(task) {
     const history = Array.isArray(task._toolHistory) ? task._toolHistory : [];
     const lowerInstr = String(task.instruction || '').toLowerCase();
-    const metaTools = new Set([
+    const skippedReadOnly = new Set([
       'get_player_status',
       'get_inventory',
       'look_around',
       'inspect_block',
-      'get_recent_chat',
+      'scan_structure',
+      'find_nearest_block',
+      'find_nearest_entity',
+      'get_nearby_players',
       'recall_memory',
-      'remember_fact',
-      'save_skill',
       'stop_current_task',
       'get_task_status',
     ]);
-    const hasMemorySave = history.some((t) => t.ok && (t.name === 'save_skill' || t.name === 'remember_fact'));
 
     const actionTools = history.filter((t) => {
-      if (!t.ok || metaTools.has(t.name)) return false;
+      if (!t.ok || skippedReadOnly.has(t.name)) return false;
       if (t.name === 'place_block') {
         const blk = String(t.args?.blockType || '').toLowerCase();
         if (TRANSIENT_FOLIAGE.has(blk) && !lowerInstr.includes(blk)) {
@@ -516,60 +605,30 @@ class AutoLearner extends EventEmitter {
       return true;
     });
 
-    // Only pair a failed tool with a CAUSALLY related fix (never unrelated actions like eat_food after mine_block failure)
-    const CAUSAL_FIX_BY_ERROR = {
-      INSUFFICIENT_TOOL_TIER: new Set(['craft_item', 'plan_crafting_dependencies', 'equip_item', 'retrieve_items', 'smelt_item']),
-      MISSING_INGREDIENTS: new Set(['collect_blocks', 'craft_item', 'smelt_item', 'retrieve_items', 'mine_block', 'open_chest']),
-      ITEM_NOT_IN_INVENTORY: new Set(['unequip_item', 'collect_blocks', 'collect_items', 'craft_item', 'smelt_item', 'retrieve_items', 'place_block']),
-      MISSING_ITEM: new Set(['unequip_item', 'collect_blocks', 'collect_items', 'craft_item', 'smelt_item', 'retrieve_items', 'place_block']),
-      CHEST_NOT_FOUND: new Set(['craft_item', 'place_block', 'move_to', 'explore_area']),
-      MISSING_BUILD_MATERIALS: new Set(['collect_blocks', 'craft_item', 'smelt_item', 'retrieve_items']),
-      NO_WEAPON_AVAILABLE: new Set(['craft_item', 'equip_item', 'equip_weapon', 'retrieve_items']),
-      NO_FOOD_IN_INVENTORY: new Set(['hunt_food', 'collect_items', 'retrieve_items', 'smelt_item', 'craft_item']),
-      UNSAFE_FOOD: new Set(['hunt_food', 'collect_items', 'retrieve_items', 'smelt_item', 'craft_item']),
-      BLOCK_NOT_FOUND: new Set(['move_to', 'explore_area', 'find_nearest_block', 'collect_blocks', 'mine_block']),
-      RESOURCE_NOT_FOUND: new Set(['move_to', 'explore_area', 'find_nearest_block', 'collect_blocks', 'mine_block']),
-      TOO_FAR: new Set(['move_to', 'place_block']),
-      TARGET_TOO_FAR: new Set(['move_to', 'place_block']),
-      BREAK_NOT_PERMITTED: new Set(['mine_block']),
-      CRITICAL_HEALTH: new Set(['flee', 'eat_food', 'hunt_food', 'equip_weapon', 'move_to']),
-      HAZARD_DETECTED: new Set(['flee', 'move_to', 'explore_area']),
-    };
-    const CAUSAL_FIX_BY_FAILED_TOOL = {
-      mine_block: new Set(['move_to', 'place_block', 'craft_item', 'equip_item', 'mine_block', 'collect_blocks']),
-      collect_blocks: new Set(['move_to', 'explore_area', 'craft_item', 'equip_item', 'collect_blocks']),
-      smelt_item: new Set(['place_block', 'craft_item', 'collect_blocks', 'retrieve_items', 'smelt_item']),
-      place_block: new Set(['move_to', 'collect_blocks', 'retrieve_items', 'place_block']),
-      hunt_food: new Set(['explore_area', 'move_to', 'hunt_food']),
-      follow_player: new Set(['move_to', 'follow_player']),
-      attack_entity: new Set(['move_to', 'equip_weapon', 'attack_entity']),
-      eat_food: new Set(['hunt_food', 'smelt_item', 'retrieve_items']),
-      store_items: new Set(['unequip_item', 'place_block', 'move_to', 'store_items']),
-      drop_items: new Set(['unequip_item', 'drop_items']),
-    };
-    const NEVER_CAUSAL_FIX = new Set(['eat_food', 'send_chat', 'get_nearby_players', 'remember_fact', 'save_skill', 'recall_memory']);
-
-    const isValidRecoveryFix = (failedEntry, candidate) => {
-      if (!candidate || candidate.ok !== true || metaTools.has(candidate.name)) return false;
-      if (NEVER_CAUSAL_FIX.has(candidate.name) && failedEntry.errorCode !== 'CRITICAL_HEALTH') {
-        return false;
-      }
-      const allowedByCode = failedEntry.errorCode ? CAUSAL_FIX_BY_ERROR[failedEntry.errorCode] : null;
-      if (allowedByCode) {
-        return allowedByCode.has(candidate.name);
-      }
-      const allowedByTool = CAUSAL_FIX_BY_FAILED_TOOL[failedEntry.name];
-      if (allowedByTool) {
-        return allowedByTool.has(candidate.name);
-      }
-      return false;
-    };
-
+    // Pair mid-task tool errors with the subsequent constructive recovery tool (never blind retries or unrelated tools)
+    const nonRecoveryTools = new Set([
+      'send_chat',
+      'remember_fact',
+      'recall_memory',
+      'get_nearby_players',
+      'find_nearest_block',
+      'find_nearest_entity',
+      'stop_following',
+      'save_location',
+      'get_task_status',
+      'stop_current_task',
+    ]);
     const recoveredFailures = [];
     for (let i = 0; i < history.length; i += 1) {
       const entry = history[i];
-      if (entry.ok !== false || metaTools.has(entry.name)) continue;
-      const fix = history.slice(i + 1).find((next) => isValidRecoveryFix(entry, next));
+      if (entry.ok !== false) continue;
+      if (entry.errorCode === 'FOOD_FULL' || entry.errorCode === 'CANCELLED') continue;
+      const fix = history.slice(i + 1).find((next) => {
+        if (!next.ok || skippedReadOnly.has(next.name) || nonRecoveryTools.has(next.name)) return false;
+        // Ignore retrying the exact same tool (especially with identical args), which would teach a loop
+        if (next.name === entry.name) return false;
+        return true;
+      });
       if (fix) {
         recoveredFailures.push({
           failedTool: entry.name,
@@ -619,15 +678,12 @@ class AutoLearner extends EventEmitter {
     let verified = 'verified';
     let checkNote = `Verified: ${actionTools.length} action(s) succeeded${deltaSummary ? `; changes: ${deltaSummary}` : '.'}`;
 
-    if (actionTools.length === 0 && deltas.length === 0 && !isQuestionOnly && !hasMemorySave && history.length > 0) {
+    if (actionTools.length === 0 && deltas.length === 0 && !isQuestionOnly && history.length > 0) {
       verified = 'warning';
       checkNote = 'Warning: completed without state-changing gameplay tools or item deltas.';
     } else if (actionTools.length === 0 && history.length === 0 && !isQuestionOnly) {
       verified = 'warning';
       checkNote = 'Warning: completed without calling any gameplay tools; verify in-game.';
-    } else if (hasMemorySave && actionTools.length === 0) {
-      verified = 'verified';
-      checkNote = 'Verified: updated bot skills/memory playbook.';
     } else if (
       /(store|deposit|empty|drop|remove)/.test(lowerInstr) &&
       actionTools.length === 1 &&
@@ -665,7 +721,7 @@ class AutoLearner extends EventEmitter {
 
   async _reflectWithLLM(task, review) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), 25000);
     try {
       const compactTrace = (task._toolHistory || []).slice(-12).map((t) => ({
         tool: t.name,
@@ -771,7 +827,9 @@ class AutoLearner extends EventEmitter {
     if (!this.enabled) return [];
     this.reloadIfChanged();
 
+    const lowerQuery = String(query || '').toLowerCase();
     const queryTokens = tokenize(query);
+    const mentionsDeath = /\b(death|die|died|corpse|grave|hazard|recover)\b/i.test(lowerQuery);
     const scored = [];
 
     const categoryWeights = {
@@ -784,20 +842,30 @@ class AutoLearner extends EventEmitter {
 
     for (const [cat, entries] of Object.entries(this._sections)) {
       for (const entry of entries) {
+        // Ignore stale API rejection error entries if any remain in learnings.md
+        if (/openrouter rejected request|nous api rejected request|missing tags|rate limit exceeded/i.test(entry.text)) {
+          continue;
+        }
         const textLower = entry.text.toLowerCase();
+        const entryStems = new Set(tokenize(entry.text).flatMap((t) => [t, stemToken(t)]));
         let matchScore = 0;
         for (const t of queryTokens) {
-          if (textLower.includes(t)) matchScore += 4;
+          const stem = stemToken(t);
+          if (textLower.includes(t) || entryStems.has(t) || (stem.length >= 3 && entryStems.has(stem))) {
+            matchScore += 4;
+          }
         }
-        // Always allow high-frequency survival rules & user notes a small baseline score
+        const isDeathNote = /^died near\b/i.test(entry.text);
         const baseScore =
           (categoryWeights[cat] || 1) +
           Math.min(4, entry.count - 1) +
-          (cat === 'survival' || cat === 'notes' ? 2 : 0);
+          (cat === 'survival' || cat === 'notes' ? 2 : 0) -
+          (isDeathNote && !mentionsDeath ? 2 : 0);
 
         if (matchScore > 0 || cat === 'survival' || cat === 'notes') {
           scored.push({
             category: cat,
+            isDeathNote,
             text: `[${cat}] ${entry.text}`,
             score: matchScore * 2 + baseScore,
           });
@@ -806,7 +874,20 @@ class AutoLearner extends EventEmitter {
     }
 
     scored.sort((a, b) => b.score - a.score);
-    return scored.slice(0, limit).map((s) => s.text);
+
+    // Prevent repetitive "Died near ..." entries from crowding out actionable shortcuts & fixes
+    const selected = [];
+    let deathNotesIncluded = 0;
+    const maxDeathNotes = mentionsDeath ? 3 : 1;
+    for (const item of scored) {
+      if (selected.length >= limit) break;
+      if (item.isDeathNote) {
+        if (deathNotesIncluded >= maxDeathNotes) continue;
+        deathNotesIncluded += 1;
+      }
+      selected.push(item.text);
+    }
+    return selected;
   }
 
   getAllSections() {

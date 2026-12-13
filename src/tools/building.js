@@ -4,6 +4,7 @@ const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { BlueprintEngine } = require('../planning/blueprint-engine');
+const { executeStructureEdits } = require('../planning/structure-inspector');
 const { SKILL_GENERATOR_NAMES, listSkillGenerators } = require('../builder/skill-adapter');
 const { summarizeInventory } = require('./inventory');
 
@@ -107,6 +108,82 @@ function createBuildingTools({ config, memoryManager, logger }) {
           placedBlock: placed?.name || targetName,
           position: { x, y, z },
         };
+      },
+    },
+    {
+      name: 'edit_structure',
+      category: 'building',
+      description:
+        'Repair, patch, finish, or clean up an existing structure in one batch call. Supports operations: walls (preserves existing doors/logs/blocks), roof, floor, fill_air, place, and clear (removes doorway/interior debris like cobblestone or dirt).',
+      timeoutMs: 180000,
+      parameters: {
+        type: 'object',
+        properties: {
+          operations: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 30,
+            description: 'Ordered list of clear/repair/build operations.',
+            items: {
+              type: 'object',
+              properties: {
+                op: {
+                  type: 'string',
+                  enum: ['walls', 'roof', 'floor', 'fill_air', 'clear', 'place'],
+                  description: 'Edit action: walls fills missing border air gaps; roof/floor/fill_air fill air spans; clear digs debris; place sets one block.',
+                },
+                block: {
+                  type: 'string',
+                  description: 'Minecraft block name to place (required for walls, roof, floor, fill_air, place).',
+                },
+                pillarMaterial: {
+                  type: 'string',
+                  description: 'Optional corner pillar block (e.g. oak_log) for op="walls".',
+                },
+                minX: { type: 'integer' },
+                minY: { type: 'integer' },
+                minZ: { type: 'integer' },
+                maxX: { type: 'integer' },
+                maxY: { type: 'integer' },
+                maxZ: { type: 'integer' },
+                x: { type: 'integer' },
+                y: { type: 'integer' },
+                z: { type: 'integer' },
+                onlyBlocks: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'For op="clear", restrict digging to these block types (e.g. ["cobblestone","dirt","grass_block"]).',
+                },
+                replaceNaturalGround: {
+                  type: 'boolean',
+                  default: false,
+                  description: 'For op="floor", allow replacing dirt/grass_block/stone under the floor.',
+                },
+                replaceExisting: {
+                  type: 'boolean',
+                  default: false,
+                  description: 'Allow replacing existing non-station blocks instead of only filling air.',
+                },
+              },
+              required: ['op'],
+              additionalProperties: false,
+            },
+          },
+          authorizedStructureBreak: {
+            type: 'boolean',
+            default: false,
+            description: 'Set true when user explicitly asked to remodel/remove blocks in a protected build.',
+          },
+        },
+        required: ['operations'],
+        additionalProperties: false,
+      },
+      async execute({ operations, authorizedStructureBreak = false }, { bot, abortSignal }) {
+        return executeStructureEdits(
+          bot,
+          { operations, authorizedStructureBreak },
+          { config, memoryManager, logger, abortSignal }
+        );
       },
     },
     {

@@ -302,7 +302,14 @@ class TaskManager extends EventEmitter {
     const autoRerun = this.config?.ai?.autoRerunOnError ?? true;
     const maxReruns = this.config?.ai?.maxAutoReruns ?? 2;
     const delayMs = this.config?.ai?.rerunDelayMs ?? 3000;
-    const nonRerunnable = new Set(['MISSING_API_KEY', 'INVALID_API_KEY', 'INSUFFICIENT_CREDITS', 'MISSING_MODEL']);
+    const nonRerunnable = new Set([
+      'MISSING_API_KEY',
+      'INVALID_API_KEY',
+      'INSUFFICIENT_CREDITS',
+      'MISSING_MODEL',
+      'BAD_REQUEST',
+      'INVALID_PROVIDER',
+    ]);
 
     if (!autoRerun || maxReruns <= 0) return;
     if (failedTask.errorCode && nonRerunnable.has(failedTask.errorCode)) return;

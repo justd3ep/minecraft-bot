@@ -32,11 +32,19 @@ enabled: true
 
 ## Built-in Skills vs. Underlying JavaScript Modules
 
-| Skill Playbook (`.md`) | Backing JS Module(s) |
+| Skill Playbook (`.md`) | Focus & Source / Backing JS Module(s) |
 | --- | --- |
-| [builder-generators/SKILL.md](builder-generators/SKILL.md) | `src/builder/skill-adapter.js`, `src/builder/vendor/generators/*.js`, `src/tools/building.js` |
+| [early-survival/SKILL.md](early-survival/SKILL.md) | Day-one wood/stone/shelter survival loop (adapted from `ClawCraft-bot` & `clawic/skills`) |
+| [crafting-and-smelting/SKILL.md](crafting-and-smelting/SKILL.md) | `CraftingPlanner`, 3x3 stations, and batch smelting (`src/tools/crafting.js`, `src/planning/crafting-planner.js`) |
 | [mining-and-ores/SKILL.md](mining-and-ores/SKILL.md) | `src/tools/mining.js`, `src/tools/crafting.js`, `src/planning/crafting-planner.js` |
-| [armor-and-offhand/SKILL.md](armor-and-offhand/SKILL.md) | `src/tools/inventory.js`, `src/tools/storage.js`, `src/tools/combat.js` |
 | [combat-and-survival/SKILL.md](combat-and-survival/SKILL.md) | `src/survival/survival-manager.js`, `src/bot/events.js`, `src/tools/combat.js` |
+| [armor-and-offhand/SKILL.md](armor-and-offhand/SKILL.md) | `src/tools/inventory.js`, `src/tools/storage.js`, `src/tools/combat.js` |
+| [builder-generators/SKILL.md](builder-generators/SKILL.md) | `src/builder/skill-adapter.js`, `src/builder/vendor/generators/*.js`, `src/tools/building.js` |
+| [build-design-and-architecture/SKILL.md](build-design-and-architecture/SKILL.md) | Palettes, depth, roofs & lighting (adapted from `wzhaoMS/minecraft-builder-skill` & `clawic/skills`) |
+| [storage-and-base-logistics/SKILL.md](storage-and-base-logistics/SKILL.md) | Chests, base waypoints & memory (`src/tools/storage.js`, `src/tools/system.js`, `src/memory/memory-manager.js`) |
+| [exploration-and-navigation/SKILL.md](exploration-and-navigation/SKILL.md) | Safe pathing, following & loot collection (`src/tools/movement.js`, `src/tools/perception.js`) |
+| [nether-and-midgame-prep/SKILL.md](nether-and-midgame-prep/SKILL.md) | Midgame gear & Nether prep checklist (adapted from `clawic/skills/survival-routes.md`) |
+| [farming-and-food-production/SKILL.md](farming-and-food-production/SKILL.md) | Sustainable hunting, cooking meat, and bread production (`src/tools/combat.js`, `src/tools/crafting.js`) |
+| [error-recovery-and-stuck-handling/SKILL.md](error-recovery-and-stuck-handling/SKILL.md) | Anti-loop error recovery across mining, crafting, building & navigation (`src/planning/recovery.js`) |
 
 Tip: Copy `custom-template.md.example` to `my-skill.md` to create your own skill in seconds.

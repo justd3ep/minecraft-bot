@@ -1,17 +1,18 @@
 ---
 name: combat-and-survival
-description: Stay alive at low health, defend with tools/weapons + off-hand shield/totem, and hunt food mobs when starving.
-triggers: [fight, attack, kill, mob, zombie, skeleton, creeper, spider, hunt, food, meat, cook, sheep, cow, pig, goat, heal, health, hurt, defend, survive, flee, water, drown, swim]
+description: Stay alive at low health, defend with best weapon + shield/totem, kite creepers, and hunt food mobs when starving.
+triggers: [fight, fighting, attack, kill, mob, mobs, zombie, skeleton, creeper, spider, hunt, hunting, food, meat, sheep, cow, pig, chicken, rabbit, goat, heal, health, hurt, defend, survive, flee, danger]
 always: false
 enabled: true
+priority: 2
 ---
 
 # Combat & Survival Rules
 
-- Use the strongest **sword** (for combat/mobs via `equip_weapon`) + off-hand (`shield` normally, `totem_of_undying` when HP <= 8) — do not cut wood or mine stone with a sword.
-- If health is critically low near hostiles, `flee` first toward base before eating.
-- **Water safety / avoid drowning:** never stay idle or submerged in water too long; swim up and return to dry shore immediately before oxygen runs low.
-- **Eat safe cooked food when HP or hunger is low (`food <= 14` or low HP):**
-  - Never eat `rotten_flesh`, `spider_eye`, or `poisonous_potato`.
-  - Avoid eating raw meat directly when cooking is possible — gather/hunt meat with `hunt_food`, craft/place a `furnace`, collect `coal` or wood fuel, `smelt_item` into cooked meat (`cooked_beef`, `cooked_porkchop`, `cooked_mutton`, etc.), and eat cooked food for maximum saturation & health regeneration.
-- Never attack players unless authorized (`ALLOW_PVP`), and avoid fighting creepers at melee range if low HP.
+1. **Gear up before fighting:** Call `equip_weapon` to equip your strongest sword/axe (or tool fallback) in main hand and `shield` in off-hand (`totem_of_undying` automatically prioritized when `HP <= 8`).
+2. **Critical health reflex:** If `health <= 5` near hostiles, call `flee` first toward `base`, then `eat_food` so natural regeneration starts safely.
+3. **Mob tactics:**
+   - **Creeper:** Back up / kite carefully; never melee a creeper at low HP or next to base chests/builds.
+   - **Skeleton:** Close distance behind cover or keep shield raised in off-hand.
+   - **Players:** Never attack players unless `ALLOW_PVP=true` and explicitly authorized.
+4. **Empty food inventory:** When `food <= 14` or injured with no food in `inventoryCounts`, call `hunt_food` (targets `sheep`, `cow`, `pig`, `chicken`, `rabbit`, `goat`) and smelt raw meat into cooked meat when near a furnace.

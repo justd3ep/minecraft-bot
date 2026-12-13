@@ -167,6 +167,7 @@ class TaskExecutor {
             recoveryHint,
             abortSignal,
             onThought,
+            onChecklistUpdate: () => emitState(),
             onToolResult: ({ toolCall, result }) => {
               if (!Array.isArray(task._toolHistory)) {
                 task._toolHistory = [];
@@ -246,8 +247,10 @@ class TaskExecutor {
           return task;
         }
 
-        // Check if any tool failed in this cycle -> trigger recovery guidance
-        const anyFailed = cycleResult.executedTools.some((t) => t.result && t.result.ok === false);
+        // Check if any non-skipped tool failed in this cycle -> trigger recovery guidance
+        const anyFailed = cycleResult.executedTools.some(
+          (t) => !t.ignoredByChecklist && t.result && t.result.ok === false
+        );
         if (anyFailed) {
           const analysis = this.recovery.analyzeFailure({
             toolResults: cycleResult.executedTools,
@@ -291,8 +294,8 @@ class TaskExecutor {
           return task;
         }
 
-        // Advance visible checklist progress monotonically when cycles succeed
-        if (task.plan.length > 0 && !anyFailed) {
+        // Advance visible checklist progress monotonically when cycles succeed (unless run_checklist manages plan live)
+        if (task.plan.length > 0 && !anyFailed && !task._checklistManaged) {
           const nextStep = Math.min(task.plan.length - 1, task.currentStep + 1);
           task.plan = task.plan.map((step, idx) => ({
             ...step,

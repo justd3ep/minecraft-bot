@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CraftingPlanner } = require('../src/planning/crafting-planner');
+const { CraftingPlanner, FUEL_ITEMS, SMELTING_SOURCES } = require('../src/planning/crafting-planner');
+const { Vec3 } = require('vec3');
 const { BlueprintEngine } = require('../src/planning/blueprint-engine');
 const { listSkillGenerators, blockStateToSurvivalItem } = require('../src/builder/skill-adapter');
 
@@ -123,4 +124,29 @@ test('Integrated minecraft-builder-skill provides 23 generators with lint, facin
 
   const bridgeBp = await BlueprintEngine.resolveBlueprint({ template: 'bridge', length: 12 }, '1.21.11');
   assert.ok(bridgeBp.blocks.length > 40);
+});
+
+test('CraftingPlanner includes all wood fuels/charcoal logs and inspectBuildArea detects flowing_lava/flowing_water hazards', () => {
+  assert.ok(SMELTING_SOURCES.charcoal.includes('cherry_log'));
+  assert.ok(FUEL_ITEMS.some((f) => f.name === 'cherry_planks'));
+  assert.ok(FUEL_ITEMS.some((f) => f.name === 'birch_log'));
+
+  const mockBot = {
+    blockAt: (p) => {
+      if (p.x === 1 && p.y === 64 && p.z === 1) {
+        return { name: 'flowing_lava', boundingBox: 'empty' };
+      }
+      if (p.y === 63) {
+        return { name: 'grass_block', boundingBox: 'block' };
+      }
+      return { name: 'air', boundingBox: 'empty' };
+    },
+  };
+  const area = BlueprintEngine.inspectBuildArea(
+    mockBot,
+    new Vec3(0, 64, 0),
+    { dimensions: { width: 3, height: 2, length: 3 }, blocks: [] }
+  );
+  assert.equal(area.hazardCount, 1);
+  assert.equal(area.suitable, false);
 });

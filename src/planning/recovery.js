@@ -42,10 +42,12 @@ class RecoveryEngine {
         error.code === 'PROVIDER_ERROR')
     ) {
       const count = (retryCounts[error.code] || 0) + 1;
+      const defaultBackoff = error.code === 'RATE_LIMITED' ? 20000 : 2000 * count;
+      const backoffMs = Math.min(30000, Math.max(defaultBackoff, Number(error.details?.retryAfterMs) || 0));
       return {
         recoverable: count <= 3,
         action: count <= 3 ? 'backoff_retry' : 'abort',
-        backoffMs: Math.min(15000, 2000 * count),
+        backoffMs,
         errorCode: error.code,
         reason: error.message,
         hint: 'Transient AI API error; retrying after brief delay.',
@@ -85,6 +87,7 @@ class RecoveryEngine {
         };
 
       case 'RESOURCE_NOT_FOUND':
+      case 'NO_REACHABLE_BLOCKS':
       case 'BLOCK_NOT_FOUND':
         return {
           recoverable: true,
@@ -123,6 +126,55 @@ class RecoveryEngine {
           action: 'replan',
           errorCode: code,
           hint: 'Furnace fuel is missing. Mine coal_ore or collect logs/craft planks to use as fuel.',
+        };
+
+      case 'MISSING_INGREDIENTS':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: `${lastFail.result.error}. Inspect dependencyPlan.missingRawMaterials and gather or smelt missing items before calling craft_item again.`,
+        };
+
+      case 'MISSING_SMELT_INPUT':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: `${lastFail.result.error}. Gather the raw ore/food/sand first before calling smelt_item.`,
+        };
+
+      case 'CHEST_NOT_FOUND':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: 'No chest found within 32 blocks. Craft a chest (8 planks) and place it via place_block, or return_to_base.',
+        };
+
+      case 'ITEM_NOT_IN_CHEST':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: `${lastFail.result.error}. Gather/craft the missing item or check another saved chest.`,
+        };
+
+      case 'PROTECTED_AREA_CONFLICT':
+      case 'BUILD_AREA_HAZARD':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: `${lastFail.result.error}. Shift originX/originY/originZ to an open, flat, non-protected spot using inspect_build_area.`,
+        };
+
+      case 'FOOD_FULL':
+        return {
+          recoverable: true,
+          action: 'continue',
+          errorCode: code,
+          hint: 'Hunger is already full (20/20); no need to eat right now.',
         };
 
       case 'MISSING_BUILD_MATERIALS':

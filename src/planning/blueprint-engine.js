@@ -294,7 +294,7 @@ class BlueprintEngine {
           }
           const blk = bot.blockAt(p);
           if (!blk) continue;
-          if (blk.name === 'lava' || blk.name === 'water' || blk.name === 'fire') {
+          if (['lava', 'flowing_lava', 'water', 'flowing_water', 'fire', 'soul_fire'].includes(blk.name)) {
             hazardCount += 1;
           } else if (blk.boundingBox !== 'empty') {
             obstructionCount += 1;
@@ -385,13 +385,21 @@ class BlueprintEngine {
         continue;
       }
 
-      // Move within placement range (3.5 blocks)
+      // Move within placement range (3.5 blocks) with bounded timeout
       const dist = bot.entity.position.distanceTo(targetPos);
       if (dist > 4.2 || dist < 1.3) {
+        let navTimer = null;
         try {
-          await bot.pathfinder.goto(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 3));
+          await Promise.race([
+            bot.pathfinder.goto(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 3)),
+            new Promise((_, reject) => {
+              navTimer = setTimeout(() => reject(new Error('Build step nav timed out')), 5000);
+            }),
+          ]);
         } catch (_navErr) {
-          // Try placing from current position if still reachable
+          stopPathfinder(bot);
+        } finally {
+          if (navTimer) clearTimeout(navTimer);
         }
       }
 
@@ -402,10 +410,18 @@ class BlueprintEngine {
         (botFeet.y === targetPos.y || botFeet.y + 1 === targetPos.y) &&
         botFeet.z === targetPos.z
       ) {
+        let stepTimer = null;
         try {
-          await bot.pathfinder.goto(new goals.GoalNear(targetPos.x + 2, targetPos.y, targetPos.z + 2, 1));
+          await Promise.race([
+            bot.pathfinder.goto(new goals.GoalNear(targetPos.x + 2, targetPos.y, targetPos.z + 2, 1)),
+            new Promise((_, reject) => {
+              stepTimer = setTimeout(() => reject(new Error('Step-out timed out')), 3500);
+            }),
+          ]);
         } catch (_err) {
-          // Best effort step out
+          stopPathfinder(bot);
+        } finally {
+          if (stepTimer) clearTimeout(stepTimer);
         }
       }
 

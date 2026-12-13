@@ -19,6 +19,13 @@ async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal 
       if (stuckTimer) clearInterval(stuckTimer);
       bot.removeListener('goal_reached', onGoalReached);
       bot.removeListener('path_update', onPathUpdate);
+      if (typeof bot.setControlState === 'function') {
+        try {
+          bot.setControlState('jump', false);
+        } catch (_e) {
+          // Ignore
+        }
+      }
       if (abortSignal) {
         abortSignal.removeEventListener('abort', onAbort);
       }
@@ -242,34 +249,55 @@ function createMovementTools({ config, memoryManager }) {
           east: new Vec3(1, 0, 0),
           west: new Vec3(-1, 0, 0),
         };
-        let dirVec = dirVectors[direction];
-        if (!dirVec) {
-          const angle = Math.random() * Math.PI * 2;
-          dirVec = new Vec3(Math.cos(angle), 0, Math.sin(angle));
+        const baseAngle = dirVec
+          ? Math.atan2(dirVec.z, dirVec.x)
+          : Math.random() * Math.PI * 2;
+        const candidateAngles = direction === 'random'
+          ? [baseAngle, baseAngle + (Math.PI * 2) / 3, baseAngle - (Math.PI * 2) / 3]
+          : [baseAngle];
+
+        let lastErr = null;
+        let blockedReason = null;
+        const attemptTimeout = Math.min(config.safety.toolExecutionTimeoutMs || 30000, 16000);
+
+        for (const angle of candidateAngles) {
+          if (abortSignal?.aborted) break;
+          const dx = Math.cos(angle);
+          const dz = Math.sin(angle);
+          const targetX = Math.round(start.x + dx * distance);
+          const targetZ = Math.round(start.z + dz * distance);
+          const safety = checkNavigationSafety(bot, new Vec3(targetX, start.y, targetZ), config);
+          if (!safety.allowed) {
+            blockedReason = safety.reason;
+            continue;
+          }
+          try {
+            await navigateWithRecovery(bot, new goals.GoalNearXZ(targetX, targetZ, 3), {
+              timeoutMs: attemptTimeout,
+              abortSignal,
+            });
+            const pos = bot.entity.position;
+            return {
+              ok: true,
+              direction,
+              newPosition: {
+                x: Math.round(pos.x * 100) / 100,
+                y: Math.round(pos.y * 100) / 100,
+                z: Math.round(pos.z * 100) / 100,
+              },
+              distanceTraveled: Number(start.distanceTo(pos).toFixed(2)),
+            };
+          } catch (err) {
+            lastErr = err;
+            if (err.code === 'CANCELLED') throw err;
+          }
         }
 
-        const targetX = Math.round(start.x + dirVec.x * distance);
-        const targetZ = Math.round(start.z + dirVec.z * distance);
-        const safety = checkNavigationSafety(bot, new Vec3(targetX, start.y, targetZ), config);
-        if (!safety.allowed) {
-          return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
-        }
-
-        await navigateWithRecovery(bot, new goals.GoalNearXZ(targetX, targetZ, 3), {
-          timeoutMs: config.safety.toolExecutionTimeoutMs,
-          abortSignal,
-        });
-
-        const pos = bot.entity.position;
+        if (lastErr) throw lastErr;
         return {
-          ok: true,
-          direction,
-          newPosition: {
-            x: Math.round(pos.x * 100) / 100,
-            y: Math.round(pos.y * 100) / 100,
-            z: Math.round(pos.z * 100) / 100,
-          },
-          distanceTraveled: Number(start.distanceTo(pos).toFixed(2)),
+          ok: false,
+          errorCode: 'NAVIGATION_BLOCKED',
+          error: blockedReason || 'No safe exploration path available.',
         };
       },
     },

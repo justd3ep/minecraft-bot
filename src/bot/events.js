@@ -28,22 +28,9 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
 
     const survival = evaluateSurvivalState(bot, config);
 
-    // Underwater drowning prevention: surface immediately when air bubbles run low
-    if (bot.oxygenLevel !== undefined && bot.oxygenLevel <= 6) {
-      bot.setControlState('jump', true);
-      logger.warn(`Low oxygen underwater (${bot.oxygenLevel}/20) — swimming up to avoid drowning.`);
-      setTimeout(() => {
-        try {
-          bot.setControlState('jump', false);
-        } catch (_err) {
-          // Ignore disconnect
-        }
-      }, 1000);
-    }
-
-    // Local auto-eat reflex: eat if food <= threshold OR low health needs food >= 18 for regeneration
-    const needsFoodToHeal = survival.isLowHealth && survival.food < 19;
-    if (config.safety.autoEatEnabled && (survival.isLowFood || needsFoodToHeal) && !bot.pvp?.target) {
+    // Local auto-eat reflex (fast, zero LLM cost); avoid interrupting active digging unless food <= 6
+    const busyDigging = Boolean(bot.targetDigBlock) && (bot.food ?? 20) > 6;
+    if (config.safety.autoEatEnabled && survival.isLowFood && !bot.pvp?.target && !busyDigging) {
       const edible = findBestFoodInInventory(bot);
       if (edible) {
         survivalActionRunning = true;
@@ -117,7 +104,7 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
     const nearestThreat = bot.nearestEntity((e) => {
       if (!e || e === bot.entity || !e.position) return false;
       const dist = bot.entity.position.distanceTo(e.position);
-      if (dist > 6) return false;
+      if (dist > 20) return false;
       const name = normalizeMinecraftName(e.name || '');
       return e.type === 'hostile' || HOSTILE_MOB_TYPES.has(name);
     });
@@ -279,11 +266,9 @@ function buildCompactPromptState(bot, config) {
 
 function findBestFoodInInventory(bot) {
   const foodsByName = bot.registry?.foodsByName || {};
-  const unsafeFoods = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'pufferfish']);
-  const rawMeats = new Set(['beef', 'porkchop', 'chicken', 'mutton', 'rabbit', 'cod', 'salmon']);
   const items = bot.inventory?.items() || [];
   const edible = items.filter((item) => {
-    if (unsafeFoods.has(item.name)) {
+    if (item.name === 'rotten_flesh' || item.name === 'spider_eye' || item.name === 'poisonous_potato') {
       return false;
     }
     return Boolean(foodsByName[item.name]);
@@ -292,9 +277,9 @@ function findBestFoodInInventory(bot) {
 
   const scoreFood = (item) => {
     const pts = foodsByName[item.name]?.foodPoints || 0;
-    const isCooked = item.name.startsWith('cooked_') || item.name === 'bread' || item.name === 'baked_potato' || item.name === 'golden_carrot';
-    const isRawMeat = rawMeats.has(item.name);
-    return pts + (isCooked ? 12 : 0) - (isRawMeat ? 20 : 0);
+    const isCooked = item.name.startsWith('cooked_') || item.name === 'bread' || item.name === 'baked_potato';
+    const isRawChicken = item.name === 'chicken';
+    return pts + (isCooked ? 10 : 0) - (isRawChicken ? 20 : 0);
   };
 
   edible.sort((a, b) => scoreFood(b) - scoreFood(a));

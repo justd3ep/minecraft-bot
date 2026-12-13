@@ -131,7 +131,23 @@ class ToolCaller {
           if (this.logger) {
             this.logger.info(`Executing tool "${tc.name}" args=${JSON.stringify(tc.arguments)}`);
           }
-          result = await this.registry.executeTool(tc.name, tc.arguments, toolContext);
+          const enrichedContext = {
+            ...toolContext,
+            executeTool: (subName, subArgs, subCtx = toolContext) =>
+              this.registry.executeTool(subName, subArgs, subCtx),
+            onSubStepResult: async ({ toolCall: subCall, result: subRes, ignoredByChecklist = false }) => {
+              executedTools.push({
+                name: subCall.name,
+                args: subCall.arguments,
+                result: subRes,
+                ignoredByChecklist,
+              });
+              if (typeof onToolResult === 'function') {
+                await onToolResult({ toolCall: subCall, result: subRes, totalToolCallsExecuted });
+              }
+            },
+          };
+          result = await this.registry.executeTool(tc.name, tc.arguments, enrichedContext);
         }
 
         executedTools.push({
@@ -207,12 +223,12 @@ class ToolCaller {
 
   _truncateToolOutput(result) {
     const serialized = JSON.stringify(result);
-    if (serialized.length <= 6000) return serialized;
+    if (serialized.length <= 10000) return serialized;
     return JSON.stringify({
       ok: result.ok,
       tool: result.tool,
       truncated: true,
-      summary: serialized.slice(0, 5600) + '... [truncated]',
+      summary: serialized.slice(0, 9400) + '... [truncated]',
     });
   }
 }

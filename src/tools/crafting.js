@@ -3,11 +3,32 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { stopPathfinder } = require('../bot/plugins');
 const { CraftingPlanner, SMELTING_SOURCES, FUEL_ITEMS } = require('../planning/crafting-planner');
 const { summarizeInventory, countItem } = require('./inventory');
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function gotoWithTimeout(bot, pos, range = 3, timeoutMs = 8000) {
+  if (bot.entity.position.distanceTo(pos) <= Math.max(3.5, range + 0.5)) {
+    return;
+  }
+  let timer = null;
+  try {
+    await Promise.race([
+      bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, range)),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Navigation timed out')), timeoutMs);
+      }),
+    ]);
+  } catch (err) {
+    stopPathfinder(bot);
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
@@ -16,7 +37,7 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
 
   let block = bot.findBlock({ matching: id, maxDistance: 24 });
   if (block) {
-    await bot.pathfinder.goto(new goals.GoalNear(block.position.x, block.position.y, block.position.z, 3));
+    await gotoWithTimeout(bot, block.position, 3, 8000);
     return block;
   }
 
@@ -38,6 +59,7 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
 
   for (const offset of candidateOffsets) {
     const placePos = basePos.plus(offset);
+    if (placePos.equals(basePos) || placePos.equals(basePos.offset(0, 1, 0))) continue;
     const targetBlock = bot.blockAt(placePos);
     const belowBlock = bot.blockAt(placePos.offset(0, -1, 0));
     if (
@@ -66,6 +88,23 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
     }
   }
   return null;
+}
+
+function getMaxCraftIterations(bot, recipe) {
+  if (!recipe || !Array.isArray(recipe.delta)) return Infinity;
+  const countsById = new Map();
+  for (const it of bot.inventory?.items() || []) {
+    countsById.set(it.type, (countsById.get(it.type) || 0) + it.count);
+  }
+  let maxIters = Infinity;
+  for (const d of recipe.delta) {
+    if (d && d.count < 0) {
+      const neededPerCraft = Math.abs(d.count);
+      const held = countsById.get(d.id) || 0;
+      maxIters = Math.min(maxIters, Math.floor(held / neededPerCraft));
+    }
+  }
+  return maxIters;
 }
 
 function createCraftingTools({ memoryManager }) {
@@ -163,10 +202,52 @@ function createCraftingTools({ memoryManager }) {
 
         const recipe = recipes[0];
         const outputPerCraft = recipe.result?.count || 1;
-        const iterations = Math.ceil(count / outputPerCraft);
+        const requestedIterations = Math.ceil(count / outputPerCraft);
+        const craftableIterations = getMaxCraftIterations(bot, recipe);
+        const iterations = Number.isFinite(craftableIterations)
+          ? Math.min(requestedIterations, craftableIterations)
+          : requestedIterations;
+
+        if (iterations <= 0) {
+          const planner = CraftingPlanner.fromBot(bot);
+          const plan = planner.planItems([{ item: target, count }], summarizeInventory(bot).counts);
+          return {
+            ok: false,
+            errorCode: 'MISSING_INGREDIENTS',
+            error: `Not enough ingredients in inventory to craft "${target}".`,
+            dependencyPlan: plan,
+          };
+        }
+
         const before = countItem(bot, target);
 
-        await bot.craft(recipe, iterations, craftingTable || undefined);
+        try {
+          await bot.craft(recipe, iterations, craftingTable || undefined);
+        } catch (craftErr) {
+          const afterPartial = countItem(bot, target);
+          if (afterPartial > before) {
+            return {
+              ok: true,
+              craftedItem: target,
+              craftedGain: afterPartial - before,
+              totalInInventory: afterPartial,
+              usedCraftingTable: Boolean(craftingTable),
+              partial: true,
+              warning: craftErr.message,
+            };
+          }
+          if (/missing ingredient/i.test(String(craftErr.message || ''))) {
+            const planner = CraftingPlanner.fromBot(bot);
+            const plan = planner.planItems([{ item: target, count }], summarizeInventory(bot).counts);
+            return {
+              ok: false,
+              errorCode: 'MISSING_INGREDIENTS',
+              error: `Cannot craft ${count}x "${target}": ${craftErr.message}`,
+              dependencyPlan: plan,
+            };
+          }
+          throw craftErr;
+        }
         const after = countItem(bot, target);
 
         return {
@@ -175,6 +256,7 @@ function createCraftingTools({ memoryManager }) {
           craftedGain: after - before,
           totalInInventory: after,
           usedCraftingTable: Boolean(craftingTable),
+          ...(iterations < requestedIterations ? { partial: true } : {}),
         };
       },
     },
