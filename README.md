@@ -1,4 +1,4 @@
-# Minecraft AI Bot
+# Minecraft via LLMS/APIs
 
 
 ## Requirements
