@@ -13,6 +13,7 @@ data/*.db
 data/*.db-shm
 data/*.db-wal
 data/*.sqlite
+data/learnings.md
 logs/*.log
 logs/*.log.*
 

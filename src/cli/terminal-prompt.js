@@ -16,6 +16,7 @@ class TerminalPrompt {
     chatHandler,
     openrouter,
     memoryManager,
+    autoLearner,
     onExit,
     input = process.stdin,
     output = process.stdout,
@@ -26,6 +27,7 @@ class TerminalPrompt {
     this.chatHandler = chatHandler;
     this.openrouter = openrouter;
     this.memoryManager = memoryManager;
+    this.autoLearner = autoLearner;
     this.onExit = onExit;
     this.input = input;
     this.output = output;
@@ -111,7 +113,7 @@ class TerminalPrompt {
     this.printLine('');
     this.printLine('=== Minecraft AI Terminal Prompt ===');
     this.printLine('Type any natural-language instruction (e.g. "collect 16 oak logs and return to base")');
-    this.printLine('Commands: /help  /status  /inv  /stop  /pause  /resume  /rerun  /model  /usage  /say <msg>  /reconnect  /quit');
+    this.printLine('Commands: /help  /status  /inv  /stop  /pause  /resume  /rerun  /learnings  /learn <rule>  /model  /usage  /say <msg>  /reconnect  /quit');
     this.printLine('====================================');
   }
 
@@ -185,6 +187,8 @@ class TerminalPrompt {
           '  /pause              Pause current task (resumable later)',
           '  /resume             Resume paused or unfinished tasks',
           '  /rerun              Rerun the last failed or completed command',
+          '  /learnings          Show saved survival & shortcut lessons from learnings.md',
+          '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
           '  /model [id]         Show or switch the exact OpenRouter model ID',
           '  /usage              Show OpenRouter token & request usage',
           '  /say <text>         Send a chat message to the Minecraft server',
@@ -273,6 +277,35 @@ class TerminalPrompt {
         this.printLine(`Rerunning command (${rerunTask.id}): "${rerunTask.instruction}"`);
       }
       return { handled: true, command: 'rerun', task: rerunTask || null };
+    }
+
+    if (lower === '/learnings' || lower === 'learnings') {
+      if (!this.autoLearner) {
+        this.printLine('AutoLearner is not enabled.');
+        return { handled: true, command: 'learnings' };
+      }
+      const data = this.autoLearner.getAllSections();
+      this.printLine(`Playbook file: ${data.path}`);
+      for (const [cat, entries] of Object.entries(data.sections)) {
+        this.printLine(`  [${cat}] (${entries.length})`);
+        for (const item of entries.slice(0, 5)) {
+          this.printLine(`    - [${item.date}] ${item.text}${item.count > 1 ? ` (seen ${item.count}x)` : ''}`);
+        }
+      }
+      return { handled: true, command: 'learnings' };
+    }
+
+    if (lower === '/learn' || lower.startsWith('/learn ')) {
+      const note = line.slice('/learn'.length).trim();
+      if (!note) {
+        this.printLine('Usage: /learn <permanent survival tip or shortcut>');
+      } else if (!this.autoLearner) {
+        this.printLine('AutoLearner is not enabled.');
+      } else {
+        this.autoLearner.recordLesson({ category: 'notes', text: note });
+        this.printLine(`Saved to playbook (${this.autoLearner.mdPath}): "${note}"`);
+      }
+      return { handled: true, command: 'learn' };
     }
 
     if (lower === '/usage') {

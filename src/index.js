@@ -3,6 +3,7 @@
 const { defaultConfig, validateConfig } = require('./utils/config');
 const { createLogger } = require('./utils/logger');
 const { MemoryManager } = require('./memory/memory-manager');
+const { AutoLearner } = require('./memory/auto-learner');
 const { BotConnectionManager } = require('./bot/connection');
 const { OpenRouterClient } = require('./ai/openrouter');
 const { ToolCaller } = require('./ai/tool-caller');
@@ -42,6 +43,10 @@ async function createApplication(customConfig = null) {
   );
 
   const memoryManager = new MemoryManager(config.storage.sqliteDbPath, logger.childModule('memory'));
+  const autoLearner = new AutoLearner(config.storage.learningsMdPath, {
+    enabled: config.ai.autoLearnEnabled,
+    logger: logger.childModule('auto-learn'),
+  });
   const openrouter = new OpenRouterClient(config, {
     logger: logger.childModule('openrouter'),
     memoryManager,
@@ -53,6 +58,7 @@ async function createApplication(customConfig = null) {
     config,
     logger: logger.childModule('tools'),
     memoryManager,
+    autoLearner,
     getTaskManager: () => taskManager,
     getChatHandler: () => chatHandler,
   });
@@ -68,6 +74,7 @@ async function createApplication(customConfig = null) {
     openrouter,
     toolCaller,
     memoryManager,
+    autoLearner,
     config,
     logger: logger.childModule('planner'),
   });
@@ -132,14 +139,33 @@ async function createApplication(customConfig = null) {
     taskManager.pauseCurrentTask('Server connection lost; waiting to reconnect.');
   });
 
-  connectionManager.on('survival_emergency', async () => {
+  connectionManager.on('survival_emergency', async (survival) => {
     const now = Date.now();
     if (now < emergencyCooldownUntil) return;
     emergencyCooldownUntil = now + 8000;
 
     const bot = connectionManager.getBot();
     if (!bot || !bot.entity) return;
+    autoLearner.observeSurvivalEvent({
+      type: 'survival_emergency',
+      health: survival?.health ?? bot.health,
+      food: survival?.food ?? bot.food,
+      position: bot.entity.position,
+      attacker: survival?.nearbyHostiles?.[0]?.name || null,
+      actionTaken: 'fleeing and eating',
+    });
     await recovery.executeLocalRecovery('emergency_survive', { bot, memoryManager });
+  });
+
+  connectionManager.on('bot_death', ({ position }) => {
+    autoLearner.observeSurvivalEvent({
+      type: 'bot_death',
+      position,
+    });
+  });
+
+  taskManager.on('task_completed', (task) => {
+    autoLearner.observeTaskCompletion(task);
   });
 
   const args = process.argv.slice(2);
@@ -198,6 +224,7 @@ async function createApplication(customConfig = null) {
           chatHandler,
           openrouter,
           memoryManager,
+          autoLearner,
           onExit: async () => {
             await appInstance.shutdown();
             process.exit(0);

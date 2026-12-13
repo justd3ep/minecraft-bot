@@ -8,6 +8,10 @@ const { Vec3 } = require('vec3');
 const { buildConfig } = require('../src/utils/config');
 const { OpenRouterClient } = require('../src/ai/openrouter');
 const { TerminalPrompt } = require('../src/cli/terminal-prompt');
+const { AutoLearner } = require('../src/memory/auto-learner');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
 
 test('TerminalPrompt executes slash commands, switches model, and routes natural-language objectives', async () => {
   const cfg = buildConfig({
@@ -65,12 +69,16 @@ test('TerminalPrompt executes slash commands, switches model, and routes natural
     sendChat: () => {},
   };
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-term-learn-'));
+  const autoLearner = new AutoLearner(path.join(tmpDir, 'learnings.md'));
+
   const cli = new TerminalPrompt({
     config: cfg,
     connectionManager: fakeConnectionManager,
     taskManager: fakeTaskManager,
     chatHandler: fakeChatHandler,
     openrouter,
+    autoLearner,
     input,
     output,
     onExit: async () => {
@@ -104,6 +112,13 @@ test('TerminalPrompt executes slash commands, switches model, and routes natural
   assert.equal(rerunCalled, true);
   assert.match(printed, /Rerunning command/);
 
+  await cli.handleLine('/learn Always keep torches in hotbar');
+  assert.match(printed, /Saved to playbook/);
+
+  await cli.handleLine('/learnings');
+  assert.match(printed, /Always keep torches in hotbar/);
+
   await cli.handleLine('/quit');
   assert.equal(exitCalled, true);
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });

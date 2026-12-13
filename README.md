@@ -69,6 +69,8 @@ Any new prompt you type immediately cancels and replaces whatever task is curren
 | `/inv` | Show inventory counts and equipped gear |
 | `/stop` | Immediately cancel the current task and stop movement/mining/combat |
 | `/rerun` (or `rerun`) | Rerun the last command |
+| `/learnings` | View survival lessons and shortcuts recorded in `data/learnings.md` |
+| `/learn <rule>` | Save a permanent survival tip or shortcut into `data/learnings.md` |
 | `/pause` / `/resume` | Pause the current task or resume paused tasks |
 | `/model [id]` | Show or change the active OpenRouter model |
 | `/usage` | Show OpenRouter request and token counts |
@@ -93,7 +95,7 @@ Players listed in `AUTHORIZED_PLAYERS` (or anyone if `ALLOW_ALL_PLAYERS=true`) c
 - **Mining & Tunneling:** Searches for exposed cave/surface blocks first, checks tool harvest tier (`wood` -> `stone` -> `iron`), digs directly via `bot.dig` with block-break verification, and falls back to straight-line tunneling if pathfinding stalls on buried ores.
 - **Crafting & Smelting:** `CraftingPlanner` (`src/planning/crafting-planner.js`) resolves recursive recipes, smelting batches, furnace/fuel needs, and crafting tables using `minecraft-data`.
 - **Building & Structure Generators:** Includes survival building (`wooden_house`, `shelter`, `platform`, `custom`) plus 23 procedural generators adapted from [wzhaoMS/minecraft-builder-skill](https://github.com/wzhaoMS/minecraft-builder-skill) (`house`, `castle`, `tower`, `skyscraper`, `city`, `bridge`, `arch`, `dome`, `sphere`, `cylinder`, `cone`, `box`, `pyramid`, `wall`, `tree`, `road`, `text`, `fountain`, `lamppost`, `bench`, `obelisk`, `lighthouse`, `windmill`), with blueprint linting, facing rotation, and survival material checks.
-- **SQLite Memory (`data/memory.db`):** Remembers base coordinates, saved locations, chest contents, ore deposits, players, protected build zones, task history, and API usage, retrieving only relevant context per task.
+- **SQLite Memory & Markdown Auto-Learn (`data/memory.db`, `data/learnings.md`):** Stores coordinates, chests, ore deposits, players, protected build zones, and usage in SQLite, while `AutoLearner` records survival events, failure fixes, and winning tool chains into `data/learnings.md` and feeds only the top matching lessons back into prompts to reduce trial-and-error.
 - **Error Recovery & Auto-Rerun:** Handles transient OpenRouter errors, rate limits, stuck paths, missing tools, and server disconnects. Non-fatal task failures automatically rerun up to `TASK_MAX_AUTO_RERUNS` times.
 
 ## Optional Web Dashboard
