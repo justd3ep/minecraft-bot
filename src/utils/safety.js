@@ -1,6 +1,7 @@
 'use strict';
 
 const { normalizeMinecraftName } = require('./validation');
+const { isCreative } = require('../bot/creative');
 
 const HOSTILE_MOB_TYPES = new Set([
   'zombie',
@@ -241,9 +242,10 @@ function evaluateSurvivalState(bot, config) {
     nearbyHostiles.sort((a, b) => a.distance - b.distance);
   }
 
-  const isCriticalHealth = health <= config.safety.criticalHealthThreshold;
-  const isLowHealth = health <= config.safety.lowHealthThreshold;
-  const isLowFood = food <= config.safety.lowFoodThreshold;
+  const survivalNeeds = !isCreative(bot) && bot.game?.gameMode !== 'spectator';
+  const isCriticalHealth = survivalNeeds && health <= config.safety.criticalHealthThreshold;
+  const isLowHealth = survivalNeeds && health <= config.safety.lowHealthThreshold;
+  const isLowFood = survivalNeeds && food <= config.safety.lowFoodThreshold;
   const closestThreat = nearbyHostiles[0];
   const shouldRetreat =
     isCriticalHealth || (isLowHealth && Boolean(closestThreat && closestThreat.distance <= 8));

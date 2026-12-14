@@ -6,6 +6,7 @@ const { Vec3 } = require('vec3');
 const { LIBRARY, loadSchematic, matchesBlock, AIR } = require('../builder/schematic-library');
 const { BlueprintEngine, isReplaceableGroundCover } = require('../planning/blueprint-engine');
 const { summarizeInventory } = require('./inventory');
+const { isCreative } = require('../bot/creative');
 
 function inspectPlan(bot, plan, memoryManager) {
   const missing = [];
@@ -29,7 +30,7 @@ function inspectPlan(bot, plan, memoryManager) {
     if (!cell.skipPlacement) missing.push(cell);
   }
   const area = BlueprintEngine.inspectBuildArea(bot, plan.origin, plan.blueprint, { memoryManager });
-  const materials = BlueprintEngine.checkInventoryMaterials({ blocks: missing }, summarizeInventory(bot).counts);
+  const materials = BlueprintEngine.checkInventoryMaterials({ blocks: missing }, summarizeInventory(bot).counts, bot);
   return { missing, conflicts, area, materials };
 }
 
@@ -60,7 +61,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
         return { ok: true, files, schematics: summaries };
       } },
     { name: 'inspect_schematic', category: 'building',
-      description: 'Load a local .schem at an explicit origin; preview dimensions, exact missing materials, conflicts and unsupported blocks. Returns an immutable planId. Use mode="survival_best_effort" for multi-state schematics like tropica-3.schem.',
+      description: 'Load a local .schem at an explicit origin. Automatically uses creative inventory/flight when in creative; previews dimensions, conflicts and material requirements. Returns an immutable planId. In survival, use survival_best_effort for directional designs.',
       parameters: {
         type: 'object',
         properties: {
@@ -70,16 +71,17 @@ function createSchematicTools({ config, memoryManager, logger }) {
           originZ: { type: 'integer' },
           mode: {
             type: 'string',
-            enum: ['strict', 'survival_best_effort'],
-            default: 'strict',
-            description: 'strict enforces exact block states; survival_best_effort places directional stairs/slabs/trapdoors/doors by look direction.',
+            enum: ['auto', 'strict', 'survival_best_effort', 'creative'],
+            default: 'auto',
+            description: 'auto uses the live game mode. creative selects unlimited items, flies and verifies exact states; strict uses survival constraints; survival_best_effort permits approximate directional states.',
           },
         },
         required: ['filename', 'originX', 'originY', 'originZ'],
         additionalProperties: false,
       },
       async execute(args, { bot }) {
-        const mode = args.mode === 'survival_best_effort' ? 'survival_best_effort' : 'strict';
+        const mode = !args.mode || args.mode === 'auto' ? (isCreative(bot) ? 'creative' : 'strict') : args.mode;
+        if (mode === 'creative' && !isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'Creative schematic mode requires creative game mode.' };
         const blueprint = await loadSchematic(args.filename, bot.version);
         const plan = { blueprint, origin: new Vec3(args.originX, args.originY, args.originZ), dimension: bot.game?.dimension, version: bot.version, mode };
         const planId = crypto.randomUUID();
@@ -87,17 +89,18 @@ function createSchematicTools({ config, memoryManager, logger }) {
         plans.set(planId, plan);
         const report = inspectPlan(bot, plan, memoryManager);
         const footprint = Math.max(1, blueprint.dimensions.width * blueprint.dimensions.length);
-        const severeAirGap = report.area.airBelowCount > Math.floor(footprint * 0.15);
-        const strictBuildable = !blueprint.unsupported.length && !report.conflicts.length && report.area.airBelowCount === 0 && report.materials.hasAllMaterials;
+        const severeAirGap = !isCreative(bot) && report.area.airBelowCount > Math.floor(footprint * 0.15);
+        const strictBuildable = !blueprint.unsupported.length && !report.conflicts.length && (isCreative(bot) || report.area.airBelowCount === 0) && report.materials.hasAllMaterials;
         const survivalBestEffortBuildable = !report.conflicts.length && !severeAirGap && report.materials.hasAllMaterials;
+        const creativeBuildable = isCreative(bot) && !blueprint.unsupported.includes('entity or block-entity data') && !report.conflicts.length && !report.area.hazardCount && report.materials.hasAllMaterials;
         const hint = mode === 'strict' && blueprint.unsupported.length
           ? 'Re-inspect with mode="survival_best_effort" to build this multi-state schematic in survival.'
           : report.conflicts.length
             ? 'Clear conflicting blocks with edit_structure op="clear" or pick another flat site via find_flat_build_site.'
-            : report.area.airBelowCount > 0
+            : !isCreative(bot) && report.area.airBelowCount > 0
               ? 'Minor ground dips below origin; fill foundation or pick a flatter site via find_flat_build_site.'
               : !report.materials.hasAllMaterials
-                ? `Gather missing materials or try a procedural build_blueprint (wooden_house / house / shelter) matching inventory.`
+                ? (isCreative(bot) ? 'Check creative item names and inventory API access; these materials are unavailable in the creative catalog.' : 'Gather missing materials or try a procedural build_blueprint (wooden_house / house / shelter) matching inventory.')
                 : null;
         return {
           ok: true,
@@ -106,7 +109,8 @@ function createSchematicTools({ config, memoryManager, logger }) {
           dimensions: blueprint.dimensions,
           origin: plan.origin,
           unsupported: blueprint.unsupported,
-          buildable: mode === 'survival_best_effort' ? survivalBestEffortBuildable : strictBuildable,
+          buildable: mode === 'creative' ? creativeBuildable : mode === 'survival_best_effort' ? survivalBestEffortBuildable : strictBuildable,
+          creativeBuildable,
           strictBuildable,
           survivalBestEffortBuildable,
           missingCount: report.missing.length,
@@ -132,19 +136,23 @@ function createSchematicTools({ config, memoryManager, logger }) {
         const plan = plans.get(planId);
         if (!plan || plan.version !== bot.version || plan.dimension !== bot.game?.dimension) return { ok: false, errorCode: 'INVALID_BUILD_PLAN', error: 'Inspect the schematic in this world first.' };
         const isBestEffort = plan.mode === 'survival_best_effort';
+        const creativePlan = plan.mode === 'creative';
+        if (creativePlan && !isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'Creative mode ended; re-inspect the plan using survival constraints.' };
         const report = inspectPlan(bot, plan, memoryManager);
         const footprint = Math.max(1, plan.blueprint.dimensions.width * plan.blueprint.dimensions.length);
-        const severeAirGap = report.area.airBelowCount > Math.floor(footprint * 0.15) || report.area.solidGroundCount === 0;
+        const severeAirGap = !isCreative(bot) && (report.area.airBelowCount > Math.floor(footprint * 0.15) || report.area.solidGroundCount === 0);
         const missingMaterialsNow = !report.materials.hasAllMaterials && !(isBestEffort && allowPartial);
         if (
-          (!isBestEffort && plan.blueprint.unsupported.length) ||
+          (!isBestEffort && !creativePlan && plan.blueprint.unsupported.length) ||
+          (creativePlan && plan.blueprint.unsupported.includes('entity or block-entity data')) ||
           report.conflicts.length ||
           severeAirGap ||
           report.area.hazardCount ||
           missingMaterialsNow
         ) {
           const failureReasons = [];
-          if (!isBestEffort && plan.blueprint.unsupported.length) {
+          if (creativePlan && plan.blueprint.unsupported.includes('entity or block-entity data')) failureReasons.push('entity/block-entity NBT cannot be reproduced by player placement');
+          if (!isBestEffort && !creativePlan && plan.blueprint.unsupported.length) {
             failureReasons.push('design uses directional/state blocks (re-inspect with mode="survival_best_effort")');
           }
           if (report.conflicts.length) {

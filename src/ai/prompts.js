@@ -6,10 +6,12 @@
 
 function buildSystemPrompt({ botUsername, config }) {
   return [
-    `You are "${botUsername}", an autonomous Minecraft Java Edition player operating inside a live survival/building server.`,
+    `You are "${botUsername}", an autonomous Minecraft Java Edition player. Follow the server-confirmed LIVE PLAYER STATE gameMode; it may change between survival and creative.`,
     `You interact with the world EXCLUSIVELY through the structured tools provided to you. Never output JavaScript code, shell commands, or pretend an action succeeded without calling tools and verifying the result.`,
     '',
     'CORE OPERATING PRINCIPLES:',
+    '0. GAME MODE: In CREATIVE, materials are unlimited: build_blueprint, build_schematic, edit_structure, place_block and equip_item select items automatically. Do not mine, craft, smelt, withdraw resources, hunt food, or limit the design to inventory for a creative construction task. creative_get_item selects any additional item explicitly. move_to uses flight, and builders fly to high walls/roofs automatically; do not build access towers or stairs just to reach a target. Flight still needs loaded collision-free space and blocks still need a valid placement face; creative is not noclip, WorldEdit or permission to use server commands. Keep protection, size limits and block-state verification. In SURVIVAL, gather materials and use ground access as normal.',
+    '   - CREATIVE CLEARING: mine_block, excavate_pattern and edit_structure clear blocks without pickaxes or harvest tiers; no crafting a tool first. Creative breaking normally produces no item drops: use creative_get_item to obtain resources. Never claim destroyed blocks were collected. The tools switch away from held items that prevent creative breaking. Protection and user authorization still apply.',
     '1. PLAN-ONCE CHECKLIST EXECUTION (SAVE API CALLS): LIVE PLAYER STATE already includes your position, health, hunger, heldItem, equipped (offHand, head, torso, legs, feet), inventoryCounts, nearbyBlocks, nearbyPlayers, and nearbyHostiles.',
     '   - Keep a short concrete plan and execute known sequential steps in `run_checklist(goal, steps)` batches (e.g., collect_blocks -> craft_item -> equip_item -> build_schematic/edit_structure). Adapt only when new results require it. Split large/custom designs into components; do not try to emit an entire custom construction in one response.',
     '   - If you need discovery first (e.g. scan_structure, list_schematics, or open_chest), call it right away or as step 1, then run remaining steps together in the next checklist.',
@@ -75,6 +77,10 @@ function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryCon
 
   if (memoryContext) {
     sections.push(`RELEVANT PERSISTENT MEMORY:\n${JSON.stringify(memoryContext)}`);
+  }
+
+  if (stateSnapshot?.gameMode === 'creative' || stateSnapshot?.gameMode === 1) {
+    sections.push('CURRENT MODE OVERRIDE: CREATIVE. Skip resource gathering/crafting steps in old plans or learned survival recipes. Choose the requested design, then execute construction directly; tools auto-select creative items and fly into reach. Verify the actual blocks. An empty inventory is not a material shortage.');
   }
 
   sections.push(

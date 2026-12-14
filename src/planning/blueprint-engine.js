@@ -7,6 +7,7 @@ const { stopPathfinder } = require('../bot/plugins');
 const { SKILL_GENERATOR_NAMES, generateSkillBlueprint } = require('../builder/skill-adapter');
 const { matchesBlock, parseProperties } = require('../builder/schematic-library');
 const { orderBuildBlocks, sleep: buildSleep, placeWithState, snapshotBlock, clickWithinReach } = require('../builder/autobuild-policy');
+const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak } = require('../bot/creative');
 
 const REPLACEABLE_FOLIAGE = new Set([
   'short_grass',
@@ -300,14 +301,14 @@ class BlueprintEngine {
   /**
    * Compare blueprint requirements against bot inventory and return missing materials.
    */
-  static checkInventoryMaterials(blueprint, inventoryMap) {
+  static checkInventoryMaterials(blueprint, inventoryMap, bot = null) {
     const { totalBlocks, materials } = BlueprintEngine.calculateMaterialRequirements(blueprint);
     const missing = {};
     const available = {};
     for (const [mat, needed] of Object.entries(materials)) {
       const held = inventoryMap[mat] || 0;
       available[mat] = held;
-      if (held < needed) {
+      if (held < needed && !(isCreative(bot) && bot.creative?.setInventorySlot && bot.registry?.itemsByName?.[mat])) {
         missing[mat] = needed - held;
       }
     }
@@ -317,6 +318,7 @@ class BlueprintEngine {
       required: materials,
       available,
       missing,
+      source: isCreative(bot) ? 'creative_inventory' : 'survival_inventory',
     };
   }
 
@@ -425,7 +427,7 @@ class BlueprintEngine {
     const deadline = Date.now() + (config?.safety?.buildBatchDurationMs ?? 150000);
 
     // In strict mode, refuse designs with stateful blocks rather than altering orientations.
-    if (!survivalBestEffort) {
+    if (!survivalBestEffort && !isCreative(bot)) {
       const unsupported = ordered.filter(step =>
         Object.keys(step.properties || parseProperties(step.rawBlockState)).length > 0 &&
         !matchesBlock(bot.blockAt(start.offset(step.dx, step.dy, step.dz)), step));
@@ -479,7 +481,12 @@ class BlueprintEngine {
       }
 
       const itemKey = step.item || step.block;
-      const item = findBlockItemInInventory(bot, itemKey);
+      let item;
+      try { item = await ensureBuildItem(bot, itemKey, { abortSignal }); }
+      catch (err) {
+        failed.push({ pos: targetPos, block: itemKey, reason: err.message });
+        pauseReason = err.code || 'CREATIVE_ITEM_REJECTED'; break;
+      }
       if (!item) {
         failed.push({ pos: targetPos, block: itemKey, reason: `Missing ${itemKey} in inventory` });
         pauseReason = 'MISSING_BUILD_MATERIALS'; break;
@@ -491,7 +498,13 @@ class BlueprintEngine {
 
       // Move within placement range (and eye-to-click reach) with bounded timeout
       const dist = bot.entity.position.distanceTo(targetPos);
-      if (bot.pathfinder?.goto && (dist > 4.2 || dist < 1.3 || !withinPreReach)) {
+      if (isCreative(bot)) {
+        try { await reachBuildTarget(bot, targetPos, { ...preRef, abortSignal, config }); }
+        catch (err) {
+          failed.push({ pos: targetPos, block: step.block, reason: err.message });
+          pauseReason = err.code || 'BUILD_UNREACHABLE'; break;
+        }
+      } else if (bot.pathfinder?.goto && (dist > 4.2 || dist < 1.3 || !withinPreReach)) {
         let navTimer = null;
         try {
           await Promise.race([
@@ -556,6 +569,7 @@ class BlueprintEngine {
           config?.safety?.allowBlockBreaking !== false
         ) {
           try {
+            await prepareCreativeBreak(bot);
             await bot.dig(currentExisting);
           } catch (_digErr) {
             // Continue; placeBlock may still overwrite thin snow/short grass

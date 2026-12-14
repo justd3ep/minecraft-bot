@@ -3,6 +3,7 @@
 const { Vec3 } = require('vec3');
 const { HOSTILE_MOB_TYPES, evaluateSurvivalState } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { isCreative } = require('../bot/creative');
 const {
   MEMORY_TYPES,
   MEMORY_STATUS,
@@ -242,11 +243,13 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
     name: 'FloatToSurfaceOfFluid',
     memoryRequirements: { [MEMORY_TYPES.IN_FLUID_OR_HAZARD]: MEMORY_STATUS.PRESENT },
     startCondition: ({ bot, brain }) => {
+      if (isCreative(bot) || bot.game?.gameMode === 'spectator') return false;
       const hazard = brain.getMemory(MEMORY_TYPES.IN_FLUID_OR_HAZARD);
       if (!hazard) return false;
       return Boolean((hazard.inWater || hazard.inLava) && !bot.targetDigBlock);
     },
     stopIf: ({ bot, brain }) => {
+      if (isCreative(bot) || bot.game?.gameMode === 'spectator') return true;
       const hazard = brain.getMemory(MEMORY_TYPES.IN_FLUID_OR_HAZARD);
       return !hazard || (!hazard.inWater && !hazard.inLava) || Boolean(bot.targetDigBlock);
     },

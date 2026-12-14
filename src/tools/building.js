@@ -11,6 +11,7 @@ const { summarizeInventory } = require('./inventory');
 const { planUpperFloor } = require('../planning/upper-floor-planner');
 const { verifyAdditions } = require('../planning/addition-verifier');
 const { getStructureObjective } = require('../ai/objective');
+const { isCreative, ensureBuildItem, reachBuildTarget } = require('../bot/creative');
 
 const ALL_BUILD_TEMPLATES = Array.from(
   new Set([
@@ -80,7 +81,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
     {
       name: 'place_block',
       category: 'building',
-      description: 'Place a single block from inventory at coordinates (x, y, z).',
+      description: 'Place a single block at coordinates (x, y, z). Creative mode selects the item automatically and flies into reach; survival uses inventory.',
       parameters: {
         type: 'object',
         properties: {
@@ -92,11 +93,9 @@ function createBuildingTools({ config, memoryManager, logger }) {
         required: ['blockType', 'x', 'y', 'z'],
         additionalProperties: false,
       },
-      async execute({ blockType, x, y, z }, { bot }) {
+      async execute({ blockType, x, y, z }, { bot, abortSignal }) {
         const targetName = normalizeMinecraftName(blockType);
-        const item = (bot.inventory?.items() || []).find(
-          (i) => normalizeMinecraftName(i.name) === targetName
-        );
+        const item = await ensureBuildItem(bot, targetName, { abortSignal });
         if (!item) {
           return {
             ok: false,
@@ -121,7 +120,9 @@ function createBuildingTools({ config, memoryManager, logger }) {
           return feet.x === x && feet.z === z && (y === feet.y || y === feet.y + 1);
         };
 
-        if (isInsideBotHitbox() && typeof bot.pathfinder?.goto === 'function') {
+        if (isCreative(bot)) await reachBuildTarget(bot, targetPos, { abortSignal, config });
+
+        if (!isCreative(bot) && isInsideBotHitbox() && typeof bot.pathfinder?.goto === 'function') {
           for (const stepDir of [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)]) {
             const standPos = targetPos.plus(stepDir);
             const standBlock = bot.blockAt(standPos);
@@ -159,7 +160,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
           };
         }
 
-        if (bot.entity.position.distanceTo(targetPos) > 4.2) {
+        if (!isCreative(bot) && bot.entity.position.distanceTo(targetPos) > 4.2) {
           let moveTimer = null;
           try {
             await Promise.race([
@@ -380,7 +381,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
         const blueprint = await BlueprintEngine.resolveBlueprint(args, bot.version || '1.21.11');
         const area = BlueprintEngine.inspectBuildArea(bot, origin, blueprint, { memoryManager });
         const inv = summarizeInventory(bot).counts;
-        const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv);
+        const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv, bot);
 
         return {
           ok: true,
@@ -477,13 +478,15 @@ function createBuildingTools({ config, memoryManager, logger }) {
             : [];
         }
         const inv = summarizeInventory(bot).counts;
-        const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv);
+        const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv, bot);
 
         if (!materialCheck.hasAllMaterials && !args.allowPartial) {
           return {
             ok: false,
             errorCode: 'MISSING_BUILD_MATERIALS',
-            error: `Missing required materials to build "${blueprint.name}". Gather or craft missing items first.`,
+            error: isCreative(bot)
+              ? `Creative item access is unavailable for: ${Object.keys(materialCheck.missing).join(', ')}. Check the item names and creative inventory API.`
+              : `Missing required materials to build "${blueprint.name}". Gather or craft missing items first.`,
             origin: { x: origin.x, y: origin.y, z: origin.z },
             missingMaterials: materialCheck.missing,
             requiredMaterials: materialCheck.required,

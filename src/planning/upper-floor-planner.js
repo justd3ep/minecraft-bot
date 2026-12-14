@@ -2,6 +2,7 @@
 
 const { Vec3 } = require('vec3');
 const { expandEditOperations } = require('./structure-inspector');
+const { isCreative } = require('../bot/creative');
 
 const key = p => `${p.x},${p.y},${p.z}`;
 const fixture = name => /(?:chest|furnace|smoker|barrel|anvil|crafting_table|_door|_bed|torch|lantern|_sign|ladder|enchanting_table)/.test(name || '');
@@ -93,7 +94,7 @@ function planUpperFloor(bot, bounds, { maxBlocks = 400 } = {}) {
         }
         const missingMaterials = {};
         for (const [name, count] of Object.entries(neededMaterials)) {
-          if ((inventory[name] || 0) < count) missingMaterials[name] = count - (inventory[name] || 0);
+          if (!isCreative(bot) && (inventory[name] || 0) < count) missingMaterials[name] = count - (inventory[name] || 0);
         }
         const missingCount = Object.values(missingMaterials).reduce((a, b) => a + b, 0);
         const newCount = Object.values(neededMaterials).reduce((a, b) => a + b, 0);

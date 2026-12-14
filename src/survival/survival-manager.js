@@ -3,6 +3,7 @@
 const { evaluateSurvivalState } = require('../utils/safety');
 const { findBestFoodInInventory } = require('../bot/events');
 const { equipBestWeaponAndShield } = require('../tools/combat');
+const { isCreative } = require('../bot/creative');
 
 /**
  * Dedicated critical-health & survival manager:
@@ -31,6 +32,7 @@ class SurvivalManager {
    */
   async handleCriticalHealth(bot, survivalSnapshot = null) {
     if (!bot || !bot.entity) return { ok: false, reason: 'not_spawned' };
+    if (isCreative(bot) || bot.game?.gameMode === 'spectator') return { ok: true, reason: 'survival_not_required' };
 
     const now = Date.now();
     if (this._emergencyRunning || now - this._lastEmergencyAt < 8000) {
@@ -128,6 +130,7 @@ class SurvivalManager {
    * Handle being attacked by a nearby hostile mob when autoDefendEnabled is true.
    */
   async handleAttacked(bot, { attacker } = {}) {
+    if (isCreative(bot) || bot?.game?.gameMode === 'spectator') return;
     if (!bot || !bot.entity || !this.config.safety.autoDefendEnabled) return;
     if (this._emergencyRunning || bot.pvp?.target) return;
 

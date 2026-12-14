@@ -111,7 +111,7 @@ class Planner {
    * Uses fast local decomposition by default to save an LLM round-trip, or OpenRouter when AI_LLM_DECOMPOSE=true.
    */
   async decomposeObjective({ instruction, stateSnapshot = null, memoryContext = null, abortSignal = null }) {
-    const fallbackPlan = this._heuristicDecompose(instruction);
+    const fallbackPlan = this._heuristicDecompose(instruction, stateSnapshot);
     if (!this.config?.ai?.llmDecompose || abortSignal?.aborted) {
       return fallbackPlan;
     }
@@ -391,9 +391,18 @@ class Planner {
     }
   }
 
-  _heuristicDecompose(instruction) {
+  _heuristicDecompose(instruction, stateSnapshot = null) {
     const lower = String(instruction || '').toLowerCase();
     const steps = [{ title: 'Inspect status, inventory, and surroundings', type: 'inspect' }];
+    const creative = stateSnapshot?.gameMode === 'creative' || stateSnapshot?.gameMode === 1;
+
+    if (creative && getStructureObjective(instruction)) {
+      return [
+        { title: 'Inspect build site or existing structure and choose design coordinates', type: 'inspect' },
+        { title: 'Construct using creative materials and flight through blueprint/schematic/edit tools', type: 'build' },
+        { title: 'Verify all requested blocks and architectural components', type: 'verify' },
+      ];
+    }
 
     const isRepairTask =
       lower.includes('fix') ||

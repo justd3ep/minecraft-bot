@@ -5,6 +5,7 @@ const { evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { detectStructureBounds, scanStructureRegion } = require('../planning/structure-inspector');
 const { getEquippedSlots } = require('./inventory');
+const { capabilities } = require('../bot/creative');
 
 function createPerceptionTools({ config, memoryManager }) {
   return [
@@ -26,6 +27,7 @@ function createPerceptionTools({ config, memoryManager }) {
           version: bot.version,
           dimension: bot.game?.dimension || 'overworld',
           gameMode: bot.game?.gameMode || 'survival',
+          capabilities: capabilities(bot),
           position: {
             x: Math.round(pos.x * 100) / 100,
             y: Math.round(pos.y * 100) / 100,

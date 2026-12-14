@@ -7,6 +7,7 @@ const { checkBlockBreakPermission } = require('../utils/safety');
 const { stopPathfinder } = require('../bot/plugins');
 const { equipBestToolForBlock } = require('../tools/mining');
 const { summarizeInventory } = require('../tools/inventory');
+const { isCreative, ensureBuildItem, reachBuildTarget } = require('../bot/creative');
 
 const PASSABLE_REPLACEABLE = new Set([
   'air',
@@ -1089,7 +1090,10 @@ async function executeStructureEdits(
       continue;
     }
 
-    if (bot.entity.position.distanceTo(pos) > 4.2) {
+    if (isCreative(bot)) {
+      try { await reachBuildTarget(bot, pos, { abortSignal, config }); }
+      catch (err) { clearFailed.push({ ...target, reason: err.message }); continue; }
+    } else if (bot.entity.position.distanceTo(pos) > 4.2) {
       let navTimer = null;
       try {
         await Promise.race([
@@ -1109,6 +1113,7 @@ async function executeStructureEdits(
       if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', clearedCount };
       await equipBestToolForBlock(bot, blk);
       await bot.dig(blk);
+      if (isCreative(bot) && (!bot.blockAt(pos) || bot.blockAt(pos).name === blkName)) throw new Error('Server did not confirm creative block removal.');
       clearedCount += 1;
     } catch (err) {
       clearFailed.push({ x: target.x, y: target.y, z: target.z, reason: err.message });
@@ -1151,6 +1156,7 @@ async function executeStructureEdits(
   let anyPlaceable = false;
   for (const [mat, needed] of Object.entries(neededCounts)) {
     const held = invCounts[mat] || 0;
+    if (isCreative(bot) && bot.creative?.setInventorySlot && bot.registry?.itemsByName?.[mat]) { anyPlaceable = true; continue; }
     if (held > 0) anyPlaceable = true;
     if (held < needed) {
       missingMaterials[mat] = needed - held;
@@ -1194,7 +1200,11 @@ async function executeStructureEdits(
       }
 
       const targetPos = new Vec3(step.x, step.y, step.z);
-      const item = findInventoryBlockItem(bot, step.block);
+      let item;
+      try {
+        item = await ensureBuildItem(bot, step.block, { abortSignal });
+        if (isCreative(bot)) await reachBuildTarget(bot, targetPos, { abortSignal, config });
+      } catch (err) { placeFailed.push({ ...step, reason: err.message }); continue; }
       if (!item) {
         placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: `Out of ${step.block}` });
         continue;
@@ -1213,6 +1223,7 @@ async function executeStructureEdits(
           try {
             await equipBestToolForBlock(bot, blk);
             await bot.dig(blk);
+            if (isCreative(bot) && (!bot.blockAt(targetPos) || bot.blockAt(targetPos).name === blk.name)) throw new Error('Server did not confirm creative block removal.');
           } catch (digErr) {
             placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: digErr.message });
             continue;
@@ -1227,7 +1238,10 @@ async function executeStructureEdits(
       }
 
       const dist = bot.entity.position.distanceTo(targetPos);
-      if (dist > 4.2 || dist < 1.3) {
+      if (isCreative(bot)) {
+        try { await reachBuildTarget(bot, targetPos, { ...ref, abortSignal, config }); }
+        catch (err) { placeFailed.push({ ...step, reason: err.message }); continue; }
+      } else if (dist > 4.2 || dist < 1.3) {
         let navTimer = null;
         try {
           await Promise.race([
