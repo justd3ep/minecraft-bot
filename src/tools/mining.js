@@ -12,7 +12,15 @@ const {
   getHeadingVectors,
 } = require('../planning/veinminer-pattern');
 const { countItem, summarizeInventory } = require('./inventory');
-const { isCreative, prepareCreativeBreak, reachBuildTarget, flyTo } = require('../bot/creative');
+const { isCreative, prepareCreativeBreak, reachBuildTarget, flyTo, listExposedNeighbors } = require('../bot/creative');
+
+const NATURAL_ACCESS_BLOCKS = new Set([
+  'dirt', 'grass_block', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium',
+  'sand', 'red_sand', 'gravel', 'mud', 'clay', 'stone', 'cobblestone',
+  'deepslate', 'tuff', 'netherrack', 'snow_block', 'oak_leaves', 'birch_leaves',
+  'spruce_leaves', 'jungle_leaves', 'acacia_leaves', 'dark_oak_leaves',
+  'mangrove_leaves', 'cherry_leaves',
+]);
 
 const UNREACHABLE_COOLDOWN_MS = 90000;
 const botUnreachableCache = new WeakMap();
@@ -592,19 +600,61 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5) {
 async function digBlockReliably(bot, block, config, memoryManager, abortSignal, { targetNames = null } = {}) {
   const pos = block.position.clone();
   if (isCreative(bot)) {
-    await reachBuildTarget(bot, pos, { config, abortSignal });
+    let clearedBlockers = 0;
+    const MAX_CREATIVE_ACCESS_CLEARS = 3;
+    for (let accessTry = 0; accessTry <= MAX_CREATIVE_ACCESS_CLEARS; accessTry++) {
+      try {
+        await reachBuildTarget(bot, pos, { config, abortSignal });
+        break;
+      } catch (err) {
+        if (!['BUILD_UNREACHABLE', 'FLIGHT_BLOCKED', 'FLIGHT_TIMEOUT', 'FLIGHT_NOT_VERIFIED'].includes(err.code) || accessTry === MAX_CREATIVE_ACCESS_CLEARS) {
+          throw err;
+        }
+        const neighbors = listExposedNeighbors(bot, pos);
+        let clearedOne = false;
+        for (const candidate of neighbors) {
+          if (!NATURAL_ACCESS_BLOCKS.has(candidate.block.name)) continue;
+          const perm = checkBlockBreakPermission(bot, candidate.block, config, memoryManager);
+          if (!perm.allowed || hasAdjacentHazard(bot, candidate.pos)) continue;
+          try {
+            await reachBuildTarget(bot, candidate.pos, { config, abortSignal });
+            const oldName = candidate.block.name;
+            await digSingleBlockWithAbort(bot, candidate.block, abortSignal);
+            for (let w = 0; w < 4 && bot.blockAt(candidate.pos)?.name === oldName; w++) await sleep(50);
+            if (bot.blockAt(candidate.pos)?.name !== oldName) {
+              clearedBlockers += 1;
+              clearedOne = true;
+              break;
+            }
+          } catch (accessErr) {
+            if (['CANCELLED', 'GAME_MODE_CHANGED'].includes(accessErr.code)) throw accessErr;
+          }
+        }
+        if (!clearedOne) {
+          const blockingNames = neighbors.slice(0, 3).map(n => `${n.block.name}@(${n.pos.x},${n.pos.y},${n.pos.z})`).join(', ');
+          return {
+            broken: false,
+            clearedBlockers,
+            extraTargetBreaks: 0,
+            reason: blockingNames
+              ? `Target at (${pos.x}, ${pos.y}, ${pos.z}) is enclosed and blocked by ${blockingNames}.`
+              : err.message,
+          };
+        }
+      }
+    }
     if (!isCreative(bot)) throw Object.assign(new Error('Creative mode ended; retry using survival tool checks.'), { code: 'GAME_MODE_CHANGED' });
     const current = bot.blockAt(pos);
-    if (!current || current.name !== block.name) return { broken: false, clearedBlockers: 0, extraTargetBreaks: 0, reason: 'Block changed before breaking.' };
+    if (!current || current.name !== block.name) return { broken: false, clearedBlockers, extraTargetBreaks: 0, reason: 'Block changed before breaking.' };
     await digSingleBlockWithAbort(bot, current, abortSignal);
     // Creative normally produces no drops. Verify the actual block, not inventory gains.
     for (let attempt = 0; attempt < 4; attempt++) {
       if (abortSignal?.aborted) throw Object.assign(new Error('Mining cancelled.'), { code: 'CANCELLED' });
       const after = bot.blockAt(pos);
-      if (after && after.name !== current.name) return { broken: true, clearedBlockers: 0, extraTargetBreaks: 0 };
+      if (after && after.name !== current.name) return { broken: true, clearedBlockers, extraTargetBreaks: 0 };
       await sleep(50);
     }
-    return { broken: false, clearedBlockers: 0, extraTargetBreaks: 0, reason: 'Server did not confirm creative block removal.' };
+    return { broken: false, clearedBlockers, extraTargetBreaks: 0, reason: 'Server did not confirm creative block removal.' };
   }
   const originalType = block.type;
   const MAX_OBSTRUCTION_CLEARS = 8;

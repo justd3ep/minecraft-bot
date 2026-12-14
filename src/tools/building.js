@@ -3,8 +3,12 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { placeWithState } = require('../builder/autobuild-policy');
 const { BlueprintEngine } = require('../planning/blueprint-engine');
-const { executeStructureEdits } = require('../planning/structure-inspector');
+const { executeStructureEdits, expandEditOperations } = require('../planning/structure-inspector');
+const { projectsFor } = require('../memory/build-projects');
+const { runBlueprint } = require('../planning/project-runner');
+const { requestedTemplates, ownedZone } = require('../memory/project-state');
 const { loadSchematic } = require('../builder/schematic-library');
 const { SKILL_GENERATOR_NAMES, listSkillGenerators } = require('../builder/skill-adapter');
 const { summarizeInventory } = require('./inventory');
@@ -34,6 +38,16 @@ function resolveOrigin(bot, originX, originY, originZ) {
 }
 
 function createBuildingTools({ config, memoryManager, logger }) {
+  const projects = projectsFor(memoryManager, config);
+  const applySavedEdits = async (bot, args, { task, abortSignal }) => {
+    const expanded = expandEditOperations(bot, args.operations);
+    const saved = projects?.register(task, bot, 'edit', { ...args, clearTargets: expanded.clearTargets, placeTargets: expanded.placeTargets,
+      identity: { operations: args.operations, authorizedStructureBreak: args.authorizedStructureBreak } });
+    const result = await executeStructureEdits(bot, args, { config, memoryManager, logger, abortSignal });
+    const complete = result.ok && !result.remainingBlocks && !result.occupiedSkipped;
+    if (saved) projects.update(saved.project.id, saved.component.id, { ...result, complete }, task);
+    return { ...result, complete, ...(saved ? { projectId: saved.project.id } : {}) };
+  };
   return [
     {
       name: 'add_upper_floor',
@@ -60,10 +74,10 @@ function createBuildingTools({ config, memoryManager, logger }) {
         targetTask.progress ||= {};
         targetTask.progress.additionBaseY = plan.baseY;
         targetTask.progress.additionTargets = plan.targets;
-        const result = await executeStructureEdits(
+        const result = await applySavedEdits(
           bot,
           { operations: plan.operations, authorizedStructureBreak: true },
-          { config, memoryManager, logger, abortSignal }
+          { task, abortSignal }
         );
         const verification = verifyAdditions(targetTask, bot);
         return {
@@ -90,11 +104,13 @@ function createBuildingTools({ config, memoryManager, logger }) {
           x: { type: 'integer' },
           y: { type: 'integer' },
           z: { type: 'integer' },
+          facing: { type: 'string', enum: ['north', 'south', 'east', 'west'], description: 'Optional block facing (for stairs, doors, furnaces, chests).' },
+          half: { type: 'string', enum: ['top', 'bottom'], description: 'Optional slab/stair half orientation.' },
         },
         required: ['blockType', 'x', 'y', 'z'],
         additionalProperties: false,
       },
-      async execute({ blockType, x, y, z }, { bot, abortSignal }) {
+      async execute({ blockType, x, y, z, facing, half }, { bot, abortSignal }) {
         const targetName = normalizeMinecraftName(blockType);
         const item = await ensureBuildItem(bot, targetName, { abortSignal });
         if (!item) {
@@ -175,14 +191,23 @@ function createBuildingTools({ config, memoryManager, logger }) {
           }
         }
 
-        const offsets = [
-          new Vec3(0, -1, 0),
-          new Vec3(1, 0, 0),
-          new Vec3(-1, 0, 0),
-          new Vec3(0, 0, 1),
-          new Vec3(0, 0, -1),
-          new Vec3(0, 1, 0),
-        ];
+        const offsets = half === 'top'
+          ? [
+              new Vec3(0, 1, 0),
+              new Vec3(1, 0, 0),
+              new Vec3(-1, 0, 0),
+              new Vec3(0, 0, 1),
+              new Vec3(0, 0, -1),
+              new Vec3(0, -1, 0),
+            ]
+          : [
+              new Vec3(0, -1, 0),
+              new Vec3(1, 0, 0),
+              new Vec3(-1, 0, 0),
+              new Vec3(0, 0, 1),
+              new Vec3(0, 0, -1),
+              new Vec3(0, 1, 0),
+            ];
 
         let refBlock = null;
         let faceVec = null;
@@ -204,10 +229,21 @@ function createBuildingTools({ config, memoryManager, logger }) {
         }
 
         await bot.equip(item, 'hand');
-        if (typeof bot.lookAt === 'function') {
-          await bot.lookAt(refBlock.position.offset(0.5, 0.5, 0.5).plus(faceVec.scaled(0.5)), true);
+        if (facing || half) {
+          await placeWithState(
+            bot,
+            refBlock,
+            faceVec,
+            { block: targetName },
+            { ...(facing ? { facing } : {}), ...(half ? { half } : {}) },
+            { abortSignal }
+          );
+        } else {
+          if (typeof bot.lookAt === 'function') {
+            await bot.lookAt(refBlock.position.offset(0.5, 0.5, 0.5).plus(faceVec.scaled(0.5)), true);
+          }
+          await bot.placeBlock(refBlock, faceVec);
         }
-        await bot.placeBlock(refBlock, faceVec);
 
         let placed = bot.blockAt(targetPos);
         if (placed?.name !== targetName) {
@@ -297,11 +333,11 @@ function createBuildingTools({ config, memoryManager, logger }) {
         required: ['operations'],
         additionalProperties: false,
       },
-      async execute({ operations, authorizedStructureBreak = false }, { bot, abortSignal }) {
-        return executeStructureEdits(
+      async execute({ operations, authorizedStructureBreak = false }, { bot, abortSignal, task }) {
+        return applySavedEdits(
           bot,
           { operations, authorizedStructureBreak },
-          { config, memoryManager, logger, abortSignal }
+          { task, abortSignal }
         );
       },
     },
@@ -440,6 +476,11 @@ function createBuildingTools({ config, memoryManager, logger }) {
             default: false,
             description: 'If true, builds what materials are currently available instead of failing upfront.',
           },
+          autoSite: {
+            type: 'boolean',
+            default: false,
+            description: 'When true (or when origin coordinates are omitted), automatically finds the best nearby flat site in one call.',
+          },
           params: {
             type: 'object',
             description: 'Optional extra parameters passed directly to the builder generator (e.g. tiers, chimney, stripes, sails).',
@@ -464,8 +505,51 @@ function createBuildingTools({ config, memoryManager, logger }) {
         additionalProperties: false,
       },
       async execute(args, { bot, abortSignal, task }) {
-        const origin = resolveOrigin(bot, args.originX, args.originY, args.originZ);
         const blueprint = await BlueprintEngine.resolveBlueprint(args, bot.version || '1.21.11');
+        const requested = requestedTemplates(task?.instruction);
+        if (requested.length && !requested.includes(blueprint.template) && !['custom', 'schematic'].includes(blueprint.template)) return { ok: false, complete: false, errorCode: 'BUILD_DESIGN_MISMATCH', error: `Requested ${requested.join(' / ')} but the tool selected ${blueprint.template}. Choose the requested generator or an explicit custom design; no project or blocks were changed.` };
+        let origin = resolveOrigin(bot, args.originX, args.originY, args.originZ);
+        const wantsAutoSite = (args.autoSite === true || (args.originX === undefined && args.originZ === undefined)) &&
+          !task?.progress?.resumeExistingProject &&
+          blueprint.template !== 'custom';
+        if (wantsAutoSite && bot?.entity) {
+          const dims = blueprint.dimensions || { width: args.width || 10, height: args.height || 8, length: args.length || 10 };
+          const pos = bot.entity.position.floored();
+          const report = await findBuildSites(bot, {
+            width: dims.width,
+            length: dims.length,
+            height: dims.height,
+            centerX: pos.x,
+            centerY: pos.y,
+            centerZ: pos.z,
+            radius: 48,
+            memoryManager,
+            abortSignal,
+          });
+          if (report.ok && report.sites?.length) {
+            const eligible = report.sites.filter(s => !s.requiresTerraforming);
+            const chosen = eligible[0] || (isCreative(bot) ? report.sites[0] : null);
+            if (!chosen) {
+              return {
+                ok: false,
+                complete: false,
+                errorCode: 'NO_FLAT_SITE_FOUND',
+                error: `No naturally level ${dims.width}x${dims.length} site found within 48 blocks.`,
+                alternatives: report.sites.slice(0, 3),
+              };
+            }
+            origin = new Vec3(chosen.originX, chosen.originY, chosen.originZ);
+            if (task) {
+              task.progress ||= {};
+              task.progress.selectedBuildSite = { ...chosen, ...dims, dimension: bot.game?.dimension || 'overworld' };
+            }
+            if (memoryManager) {
+              const dim = bot.game?.dimension || 'overworld';
+              const notes = `Auto-selected flat ${dims.width}x${dims.length} build site (airBelow=${chosen.airBelowCount}, bumps=${chosen.terrainBumpBlocks})`;
+              memoryManager.saveLocation({ name: 'fit_base', category: 'base', dimension: dim, x: chosen.originX, y: chosen.originY, z: chosen.originZ, notes });
+            }
+          }
+        }
         if (task) {
           task.progress ||= {};
           task.progress.latestBlueprintTargets = blueprint.blocks.length <= (config?.safety?.maxBuildBlocks || 400)
@@ -478,45 +562,13 @@ function createBuildingTools({ config, memoryManager, logger }) {
               }))
             : [];
         }
-        const inv = summarizeInventory(bot).counts;
-        const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv, bot);
-
-        if (!materialCheck.hasAllMaterials && !args.allowPartial) {
-          return {
-            ok: false,
-            errorCode: 'MISSING_BUILD_MATERIALS',
-            error: isCreative(bot)
-              ? `Creative item access is unavailable for: ${Object.keys(materialCheck.missing).join(', ')}. Check the item names and creative inventory API.`
-              : `Missing required materials to build "${blueprint.name}". Gather or craft missing items first.`,
-            origin: { x: origin.x, y: origin.y, z: origin.z },
-            missingMaterials: materialCheck.missing,
-            requiredMaterials: materialCheck.required,
-          };
-        }
-
-        const area = BlueprintEngine.inspectBuildArea(bot, origin, blueprint, { memoryManager });
-        if (area.protectedConflict) {
-          return {
-            ok: false,
-            errorCode: 'PROTECTED_AREA_CONFLICT',
-            error: `Build area overlaps protected zone: ${area.protectedConflict.reason}`,
-          };
-        }
-        if (area.hazardCount > 0) {
-          return {
-            ok: false,
-            errorCode: 'BUILD_AREA_HAZARD',
-            error: `Build area contains ${area.hazardCount} water/lava/fire hazard blocks. Choose a clear flat site.`,
-            area,
-          };
-        }
-
-        const result = await BlueprintEngine.executeBlueprint(bot, origin, blueprint, {
-          config,
-          memoryManager,
-          logger,
-          abortSignal,
-        });
+        const data = { origin: { x: origin.x, y: origin.y, z: origin.z }, blueprint, allowPartial: args.allowPartial === true,
+          identity: { origin, blocks: blueprint.blocks, air: blueprint.air || [] } };
+        const saved = projects?.register(task, bot, 'blueprint', data);
+        const allowedProtectionNames = saved?.project.components.filter(c => c.data.blueprint && c.data.origin).map(c => ownedZone(c.data)) || [];
+        const result = await runBlueprint(bot, saved?.component.data || data, { config, memoryManager, logger, abortSignal, allowedProtectionNames });
+        result.origin ||= data.origin;
+        if (saved) { projects.update(saved.project.id, saved.component.id, result, task); result.projectId = saved.project.id; }
 
         if (result.ok && memoryManager) {
           memoryManager.saveLocation({
@@ -526,7 +578,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
             x: origin.x,
             y: origin.y,
             z: origin.z,
-            notes: `Built ${blueprint.name} (${result.verifiedCount}/${result.totalPlanned} verified)`,
+            notes: `${result.complete ? 'Built' : 'Unfinished'} ${blueprint.name} (${result.verifiedCount}/${result.totalPlanned} verified)`,
           });
         }
 
@@ -561,7 +613,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
         },
         additionalProperties: false,
       },
-      async execute(args, { bot, abortSignal }) {
+      async execute(args, { bot, abortSignal, task }) {
         let width = args.width || 10;
         let length = args.length || 10;
         let height = args.height || 8;
@@ -589,6 +641,8 @@ function createBuildingTools({ config, memoryManager, logger }) {
           hint: 'Nearby uneven sites are estimates only. Set allowTerraforming=true only when terrain reshaping is explicitly wanted.',
         };
         const top = eligible.slice(0, 3), best = top[0];
+        if (task) { task.progress ||= {}; task.progress.selectedBuildSite = { ...best, width, length, height, dimension: bot.game?.dimension || 'overworld' };
+          if (task.id && task.status) memoryManager?.saveTask?.(task); }
         let savedBaseLocation = null;
         if (memoryManager && best) {
           const dim = bot.game?.dimension || 'overworld';

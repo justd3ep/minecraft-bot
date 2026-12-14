@@ -5,7 +5,7 @@ const { goals } = require('mineflayer-pathfinder');
 const { checkNavigationSafety } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
-const { isCreative, flyTo } = require('../bot/creative');
+const { isCreative, flyNear } = require('../bot/creative');
 
 const botExploreMemory = new WeakMap();
 
@@ -190,8 +190,8 @@ function createMovementTools({ config, memoryManager }) {
           ? new goals.GoalBlock(Math.floor(x), Math.floor(y), Math.floor(z))
           : new goals.GoalNear(x, y, z, range);
 
-        if (isCreative(bot)) await flyTo(bot, target, {
-          timeoutMs: config.safety.toolExecutionTimeoutMs, abortSignal, maxDistance: config.safety.maxNavigationDistance,
+        if (isCreative(bot)) await flyNear(bot, target, {
+          range, timeoutMs: config.safety.toolExecutionTimeoutMs, abortSignal, maxDistance: config.safety.maxNavigationDistance,
         });
         else await navigateWithRecovery(bot, goal, {
           timeoutMs: config.safety.toolExecutionTimeoutMs,

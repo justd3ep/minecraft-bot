@@ -25,14 +25,17 @@ const VOLATILE_ARG_KEYS = new Set([
   'originX', 'originY', 'originZ',
   'centerX', 'centerY', 'centerZ',
   'planId',
+  'projectId', 'componentId',
 ]);
 
 function stripVolatileArgs(args) {
   if (!args || typeof args !== 'object') return null;
+  if (Array.isArray(args)) return args.map(v => v && typeof v === 'object' ? stripVolatileArgs(v) : v).filter(v => v !== null);
   const cleaned = {};
   for (const [k, v] of Object.entries(args)) {
     if (!VOLATILE_ARG_KEYS.has(k) && v !== undefined) {
-      cleaned[k] = v;
+      const value = v && typeof v === 'object' ? stripVolatileArgs(v) : v;
+      if (value !== null) cleaned[k] = value;
     }
   }
   return Object.keys(cleaned).length > 0 ? cleaned : null;
@@ -930,7 +933,7 @@ class AutoLearner extends EventEmitter {
    * Retrieve only the most relevant lessons for the current prompt so
    * token usage stays compact and planning stays fast.
    */
-  getRelevantLearnings(query = '', limit = 5) {
+  getRelevantLearnings(query = '', limit = 5, { stateSnapshot = null } = {}) {
     if (!this.enabled) return [];
     this.reloadIfChanged();
 
@@ -953,6 +956,11 @@ class AutoLearner extends EventEmitter {
         if (isStaleOrNoisyLesson(cat, entry.text)) {
           continue;
         }
+        // Markdown lessons are portable, unlike coordinates/plan IDs from an
+        // unscoped historical server. Keep those in scoped SQLite projects.
+        if (/"(?:x|y|z|min[XYZ]|max[XYZ]|origin[XYZ]|center[XYZ])"\s*:\s*-?\d|"(?:planId|projectId)"\s*:|\bat\s*\(?-?\d+\s*,\s*-?\d+\s*,\s*-?\d+/i.test(entry.text)) continue;
+        if ((stateSnapshot?.gameMode === 'creative' || stateSnapshot?.gameMode === 1) &&
+            (cat === 'survival' || /\b(?:collect_blocks|craft_item|smelt_item|hunt_food|eat_food)\(/.test(entry.text))) continue;
         const textLower = entry.text.toLowerCase();
         const entryStems = new Set(tokenize(entry.text).flatMap((t) => [t, stemToken(t)]));
         let matchScore = 0;

@@ -22,7 +22,7 @@ function sleep(ms, signal) {
   });
 }
 
-async function placeWithState(bot, reference, face, step, properties) {
+async function placeWithState(bot, reference, face, step, properties, { abortSignal } = {}) {
   const options = { swingArm: 'right' };
   const facing = properties.facing;
   if (facing && ['north', 'south', 'east', 'west'].includes(facing) && bot.look) {
@@ -31,10 +31,29 @@ async function placeWithState(bot, reference, face, step, properties) {
     const same = /_(stairs|door|fence_gate)$/.test(step.block);
     const yaw = { north: 0, south: Math.PI, east: -Math.PI / 2, west: Math.PI / 2 }[facing];
     await bot.look(yaw + (same ? 0 : Math.PI), 0, true);
+    // A forced look updates local yaw immediately, but Mineflayer sends the
+    // rotation on its next physics tick. Wait before sending use_item_on.
+    if (bot.waitForTicks) {
+      let timer, onAbort;
+      try {
+        await Promise.race([
+          bot.waitForTicks(1),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Object.assign(new Error('Rotation was not synchronized before placement.'), { code: 'LOOK_NOT_SYNCHRONIZED' })), 1000);
+            onAbort = () => reject(Object.assign(new Error('Placement cancelled.'), { code: 'CANCELLED' }));
+            abortSignal?.addEventListener('abort', onAbort, { once: true });
+            if (abortSignal?.aborted) onAbort();
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer); abortSignal?.removeEventListener('abort', onAbort);
+      }
+    }
     options.forceLook = 'ignore'; // placeBlock otherwise turns back toward the clicked face.
   }
   const half = properties.half || properties.type;
   if (half === 'top' || half === 'bottom') options.half = half;
+  if (abortSignal?.aborted) throw Object.assign(new Error('Placement cancelled.'), { code: 'CANCELLED' });
   if (bot._placeBlockWithOptions) await bot._placeBlockWithOptions(reference, face, options);
   else await bot.placeBlock(reference, face);
 }

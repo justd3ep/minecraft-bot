@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const EventEmitter = require('events');
 const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObjective } = require('../ai/objective');
+const { scopeFor } = require('../bot/runtime-context');
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'please', 'now',
@@ -418,7 +419,7 @@ class VoyagerLearner extends EventEmitter {
       config.storage?.voyagerSkillsDir ||
         path.join(path.dirname(path.resolve(config.storage?.brainSkillsDir || './data/brain-skills')), 'voyager-skills')
     );
-    this.scope = `${config.minecraft?.host || 'local'}:${config.minecraft?.port || 25565}/${config.minecraft?.username || 'bot'}`;
+    this.scope = scopeFor(config);
     this.critic = new VoyagerCritic();
     this.closed = false;
 
@@ -492,6 +493,7 @@ class VoyagerLearner extends EventEmitter {
     const preconditions = {
       ...(pickaxeTier ? { minPickaxeTier: pickaxeTier } : {}),
       dimension: task._startSnapshot?.dimension || 'overworld',
+      gameMode: task.progress?.executionContext?.gameMode || task._startSnapshot?.gameMode || null,
       hadCraftingTable: Boolean((startInv.crafting_table || 0) > 0),
       hadFurnace: Boolean((startInv.furnace || 0) > 0),
     };
@@ -518,6 +520,7 @@ class VoyagerLearner extends EventEmitter {
         : durationMs || existing.avg_duration_ms;
 
       const isUpgrade =
+        JSON.parse(existing.preconditions_json || '{}').gameMode !== preconditions.gameMode ||
         reward > existing.best_reward ||
         steps.length < prevSteps.length ||
         (durationMs > 0 && existing.avg_duration_ms > 0 && durationMs < existing.avg_duration_ms * 0.85);
@@ -708,6 +711,7 @@ class VoyagerLearner extends EventEmitter {
    */
   proposeNextTask({ stateSnapshot = null } = {}) {
     if (!this.enabled || this.closed || !this.db?.open) return null;
+    if (['creative', 'spectator', 1, 3].includes(stateSnapshot?.gameMode)) return null;
 
     const inv = stateSnapshot?.inventoryCounts || {};
     const eq = stateSnapshot?.equipped || {};
@@ -829,7 +833,8 @@ class VoyagerLearner extends EventEmitter {
 
   getPromptContext({ query = '', stateSnapshot = null, limit = 3 } = {}) {
     if (!this.enabled || this.closed || !this.db?.open) return null;
-    const skills = this.retrieveSkills(query, limit).map((s) => ({
+    const mode = typeof stateSnapshot?.gameMode === 'number' ? ['survival', 'creative', 'adventure', 'spectator'][stateSnapshot.gameMode] : stateSnapshot?.gameMode;
+    const skills = this.retrieveSkills(query, limit * 3).filter(s => !mode || (s.preconditions.gameMode ? s.preconditions.gameMode === mode : !['creative', 'spectator'].includes(mode))).slice(0, limit).map((s) => ({
       name: `${s.name}@v${s.version}`,
       criticScore: s.criticScore,
       successes: s.successCount,

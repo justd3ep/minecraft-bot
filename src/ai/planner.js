@@ -185,7 +185,7 @@ class Planner {
 
     const fastMode = this.config?.ai?.fastMode !== false;
     const learnedLessons = this.autoLearner
-      ? this.autoLearner.getRelevantLearnings(task.instruction, fastMode ? 4 : 5)
+      ? this.autoLearner.getRelevantLearnings(task.instruction, fastMode ? 4 : 5, { stateSnapshot })
       : [];
 
     const matchedSkills = this.skillLoader
@@ -238,6 +238,9 @@ class Planner {
       const updateLines = [
         `CYCLE UPDATE (step ${task.currentStep + 1}/${Math.max(1, task.plan.length)}):`,
         `CURRENT OBJECTIVE: "${task.instruction}"`,
+        `LIVE CONTEXT: ${JSON.stringify(task.progress?.executionContext || {})}. Prior commands and learned examples are history, not pending instructions. Only execute the current objective.`,
+        `LIVE GAME MODE: ${stateSnapshot?.gameMode ?? bot?.game?.gameMode ?? 'unknown'}. Capabilities: ${JSON.stringify(stateSnapshot?.capabilities || {})}. Creative has unlimited obtainable items, flight, and tool-free breaking; do not mine resources or collect food for construction.`,
+        task.progress?.projectId ? `SAVED PROJECT: ${JSON.stringify(memoryContext?.projects?.find(project => project.id === task.progress.projectId) || { id: task.progress.projectId })}. Continue at the original coordinates; do not select a new house/site.` : '',
         checklistSummary,
         memoryContext?.experienceBrain ? `EXPERIENCE BRAIN (observed evidence; adapt to current state): ${JSON.stringify(memoryContext.experienceBrain)}` : '',
         stateSnapshot
@@ -254,21 +257,7 @@ class Planner {
       });
     }
 
-    const cycleResult = await this.toolCaller.runCycle({
-      systemPrompt,
-      messages,
-      categories: toolCategories,
-      toolContext: {
-        bot,
-        config: this.config,
-        memoryManager: this.memoryManager,
-        logger: this.logger,
-        abortSignal,
-        task,
-        onChecklistUpdate,
-      },
-      maxToolCalls: this.config.ai.maxToolCallsPerCycle,
-      onToolResult: async (event) => {
+    const handleToolResult = async (event) => {
         task.progress = task.progress || {};
         // Runtime tool intent covers arbitrary object names without maintaining
         // a separate list of every structure a player could request.
@@ -316,7 +305,7 @@ class Planner {
           task.progress.constructionChanged = true;
           task.progress.structureEditCount = (task.progress.structureEditCount || 0) + 1;
         }
-        if (event.toolCall.name === 'clear_area' && event.result.clearedCount > 0) {
+        if (event.toolCall.name === 'clear_area' && event.result.clearedCount > 0 || event.toolCall.name === 'continue_project' && (event.result.placed > 0 || event.result.placedCount > 0 || event.result.clearedCount > 0)) {
           task.progress.structureEditCount = (task.progress.structureEditCount || 0) + 1;
         }
         if (event.toolCall.name === 'scan_structure') {
@@ -329,9 +318,96 @@ class Planner {
           }
         }
         if (onToolResult) await onToolResult(event);
+
+    };
+    let cycleResult;
+    const registry = this.toolCaller?.registry;
+    const cachedPlan = (
+      this.config?.ai?.enablePromptCache !== false &&
+      !task.progress?.localProjectPending &&
+      !task.progress?.projectId &&
+      !task.progress?.resumeExistingProject &&
+      !task.progress?.cacheAttempted &&
+      !recoveryHint &&
+      (!Array.isArray(conversationHistory) || conversationHistory.length === 0) &&
+      this.memoryManager?.getCachedPromptPlan &&
+      registry
+    )
+      ? this.memoryManager.getCachedPromptPlan({
+          instruction: task.instruction,
+          gameMode: stateSnapshot?.gameMode ?? bot?.game?.gameMode,
+          dimension: stateSnapshot?.dimension ?? bot?.game?.dimension,
+        })
+      : null;
+
+    if (cachedPlan && registry.has?.(cachedPlan.toolName) && (!toolCategories || toolCategories.includes(registry.get?.(cachedPlan.toolName)?.category))) {
+      task.progress ||= {};
+      task.progress.cacheAttempted = true;
+      await onThought?.({ thought: `Reusing cached plan (${cachedPlan.toolName}) from SQLite cache; skipping redundant LLM design turn.`, kind: 'plan' });
+      const cachedContext = {
+        bot,
+        task,
+        config: this.config,
+        memoryManager: this.memoryManager,
+        logger: this.logger,
+        abortSignal,
+        executeTool: (subName, subArgs, subCtx) => registry.executeTool(subName, subArgs, subCtx || { bot, task, config: this.config, memoryManager: this.memoryManager, abortSignal }),
+      };
+      const result = await registry.executeTool(cachedPlan.toolName, cachedPlan.args, cachedContext);
+      await handleToolResult({ toolCall: { name: cachedPlan.toolName, arguments: cachedPlan.args }, result });
+      if (result?.ok) {
+        if (task.progress?.localProjectPending) {
+          cycleResult = {
+            status: 'budget_exhausted',
+            localContinuation: true,
+            messages: [...messages, { role: 'user', content: 'CACHED BUILD STARTED: ' + JSON.stringify({ projectId: result.projectId, placed: result.placed, remainingBlocks: result.remainingBlocks }) }],
+            executedTools: [{ name: cachedPlan.toolName, args: cachedPlan.args, result }],
+          };
+        } else if (!getStructureCompletionIssue(task)) {
+          return {
+            status: 'completed',
+            localContinuation: true,
+            finalText: `Completed "${task.instruction}" using cached plan (${cachedPlan.toolName}).`,
+            messages,
+            executedTools: [{ name: cachedPlan.toolName, args: cachedPlan.args, result }],
+          };
+        }
+      } else {
+        this.memoryManager?.invalidateCachedPromptPlan?.({
+          instruction: task.instruction,
+          gameMode: stateSnapshot?.gameMode ?? bot?.game?.gameMode,
+          dimension: stateSnapshot?.dimension ?? bot?.game?.dimension,
+        });
+      }
+    }
+
+    if (!cycleResult && task.progress?.localProjectPending && !recoveryHint && registry?.has?.('continue_project')) {
+      await onThought?.({ thought: 'Continuing the saved project locally at its original coordinates; no model request for this batch.', kind: 'plan' });
+      const args = { projectId: task.progress.projectId };
+      const result = await registry.executeTool('continue_project', args, { bot, task, config: this.config, memoryManager: this.memoryManager, abortSignal });
+      await handleToolResult({ toolCall: { name: 'continue_project', arguments: args }, result });
+      cycleResult = { status: 'budget_exhausted', localContinuation: true,
+        messages: [...messages, { role: 'user', content: 'LOCAL SAVED-PROJECT RESULT: ' + JSON.stringify({ projectId: result.projectId, complete: result.complete, remainingBlocks: result.remainingBlocks, pendingComponents: result.pendingComponents, errorCode: result.errorCode }) }],
+        executedTools: [{ name: 'continue_project', args, result }] };
+    } else if (!cycleResult) {
+    cycleResult = await this.toolCaller.runCycle({
+      systemPrompt,
+      messages,
+      categories: toolCategories,
+      toolContext: {
+        bot,
+        config: this.config,
+        memoryManager: this.memoryManager,
+        logger: this.logger,
+        abortSignal,
+        task,
+        onChecklistUpdate,
       },
+      maxToolCalls: this.config.ai.maxToolCallsPerCycle,
+      onToolResult: handleToolResult,
       onThought,
     });
+    }
 
     if (getTaskStructureObjective(task) === 'modify') {
       task.progress ||= {};
@@ -359,7 +435,9 @@ class Planner {
           cycleResult.finalText = completionIssue;
           cycleResult.messages.push({
             role: 'user',
-            content: Object.values(task.progress.clearAreaPlans || {}).some(plan => !plan.complete)
+            content: task.progress.projectPendingComponents > 0
+              ? 'The saved project is unfinished. Use continue_project at the original site, or resolve its reported missing materials/blocker. Do not survey or build a different house.'
+              : Object.values(task.progress.clearAreaPlans || {}).some(plan => !plan.complete)
               ? 'Area clearing is incomplete. Continue clear_area with the SAME returned planId; clear the remaining blocks within the existing bounds. Do not pick a new site or start construction before clearing completes. If blocked, report the failed coordinates and reason.'
               : getTaskStructureObjective(task) === 'modify'
               ? 'The requested additions are not complete. Use the observed geometry and your chosen design to gather/craft missing materials and execute the next small blueprint or edit batch. Cover every requested component. Verify the new target blocks; a scan of the old structure is not evidence that additions exist. Adapt the design or report the exact blocker when necessary.'

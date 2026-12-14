@@ -309,3 +309,205 @@ test('creative background paths cannot dig blocks or place access scaffolding; s
   bot.game.gameMode = 'creative'; bot.emit('game');
   assert.equal(movements.canDig, false); assert.deepEqual(movements.scafoldingBlocks, []);
 });
+
+test('clearBody detects 1.5-tall walls below feet and flyTo sends abilities + aborts fast on rubberband', async () => {
+  const { bot } = fixture();
+  const packets = [];
+  bot.abilities = { mayFly: true, flying: false };
+  bot._client = { write(name, payload) { packets.push({ name, payload }); } };
+  const baseBlockAt = bot.blockAt.bind(bot);
+  const wallPos = new Vec3(2, 65, 0);
+  bot.blockAt = (p) => {
+    const at = p.floored();
+    if (at.equals(wallPos)) {
+      return { name: 'stone_brick_wall', position: at, boundingBox: 'block', shapes: [[0.25, 0, 0.25, 0.75, 1.5, 0.75]], getProperties: () => ({}) };
+    }
+    return baseBlockAt(p);
+  };
+  assert.equal(clearBody(bot, new Vec3(2.5, 66, 0.5)), false, 'Position directly above 1.5-tall wall must be rejected');
+  assert.equal(clearBody(bot, new Vec3(2.5, 67, 0.5)), true, 'Hovering 2 blocks above wall base is clear');
+
+  const rubberbandBot = fixture().bot;
+  rubberbandBot.abilities = { mayFly: true, flying: false };
+  rubberbandBot._client = { write(name, payload) { packets.push({ name, payload }); } };
+  const fixedPos = new Vec3(0.5, 65, 0.5);
+  let blockedAt = Date.now();
+  await assert.rejects(
+    flyTo(
+      Object.assign(rubberbandBot, {
+        entity: {
+          get position() { return fixedPos.clone(); },
+          set position(_) {},
+          velocity: new Vec3(0, 0, 0),
+        },
+      }),
+      new Vec3(0.5, 72, 0.5),
+      { timeoutMs: 25000 }
+    ),
+    { code: 'FLIGHT_BLOCKED' }
+  );
+  assert.ok(Date.now() - blockedAt < 4000, 'Rubber-banded flight must fail fast instead of burning full 25s timeout');
+  assert.ok(packets.some((p) => p.name === 'abilities' && p.payload.flags === 2));
+});
+
+test('reachBuildTarget hovers above 1.5-tall walls and blueprint defers isolated unreachable blocks safely', async () => {
+  const { reachBuildTarget } = require('../src/bot/creative');
+  const { bot, world, config } = fixture();
+  const baseBlockAt = bot.blockAt.bind(bot);
+  const wallPos = new Vec3(10, 65, 0);
+  // Surround (10, 65, 0) with 1.5-tall walls at all level-0 / +1 side offsets so only elevated >=67 offsets are clear
+  for (const [dx, dz] of [[-2, 0], [2, 0], [0, 2], [0, -2]]) {
+    world.set(new Vec3(wallPos.x + dx, 65, wallPos.z + dz).toString(), 'stone_brick_wall');
+  }
+  bot.blockAt = (p) => {
+    const blk = baseBlockAt(p);
+    if (blk.name === 'stone_brick_wall') {
+      return { ...blk, shapes: [[0.25, 0, 0.25, 0.75, 1.5, 0.75]] };
+    }
+    return blk;
+  };
+  await reachBuildTarget(bot, wallPos, { config });
+  assert.ok(bot.entity.position.y >= 67, `Expected elevated hover >= 67 above adjacent walls, got y=${bot.entity.position.y}`);
+
+  // Also test BlueprintEngine defers an isolated unreachable block once to still place the reachable blocks
+  const bpFixture = fixture();
+  bpFixture.world.set(new Vec3(1, 64, 0).toString(), 'stone');
+  bpFixture.world.set(new Vec3(3, 64, 0).toString(), 'stone');
+  // Surrounded cell at (1, 65, 0) can't be stood at/reached if we mock clearBody-blocking enclosure via world blocks around all offsets of (1,65,0) except we test reachable block (3,65,0) first
+  const bpBaseBlockAt = bpFixture.bot.blockAt.bind(bpFixture.bot);
+  const blockedCenter = new Vec3(20, 65, 0);
+  for (let dx = -3; dx <= 3; dx++) {
+    for (let dy = 0; dy <= 3; dy++) {
+      for (let dz = -3; dz <= 3; dz++) {
+        if (dx === 0 && dy === 0 && dz === 0) continue;
+        if (dy === -1) continue;
+        bpFixture.world.set(new Vec3(blockedCenter.x + dx, blockedCenter.y + dy, blockedCenter.z + dz).toString(), 'stone');
+      }
+    }
+  }
+  const bpResult = await BlueprintEngine.executeBlueprint(
+    bpFixture.bot,
+    new Vec3(0, 65, 0),
+    {
+      name: 'defer_test',
+      blocks: [
+        { dx: blockedCenter.x, dy: 0, dz: 0, block: 'stone' },
+        { dx: 3, dy: 0, dz: 0, block: 'bricks' },
+      ],
+    },
+    { config: bpFixture.config }
+  );
+  assert.equal(bpResult.ok, false);
+  assert.equal(bpResult.placed, 1, 'Reachable brick block should still be placed after deferring unreachable stone block');
+  assert.equal(bpBaseBlockAt(new Vec3(3, 65, 0)).name, 'bricks');
+
+  // Also check ToolRegistry reports explicit timeout duration instead of misleading world-context message
+  const registry = new ToolRegistry({ config });
+  registry.register({
+    name: 'slow_test_tool',
+    category: 'system',
+    timeoutMs: 80,
+    requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    execute: (_args, { abortSignal }) => new Promise((_, reject) => {
+      abortSignal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { code: 'CANCELLED' })), { once: true });
+    }),
+  });
+  const timedOut = await registry.executeTool('slow_test_tool', {}, {});
+  assert.equal(timedOut.ok, false);
+  assert.equal(timedOut.errorCode, 'TOOL_TIMEOUT');
+  assert.match(timedOut.error, /timed out after 80ms/i);
+});
+
+test('blueprint auto-scaffolds floating corner stairs, cleans temp support, and place_block supports facing/half', async () => {
+  const { bot, world, config } = fixture();
+  const baseBlockAt = bot.blockAt.bind(bot);
+  const propsMap = new Map();
+  bot.look = async (yaw) => { bot.entity.yaw = yaw; };
+  bot._placeBlockWithOptions = async (ref, face, opts = {}) => {
+    const p = ref.position.plus(face);
+    assert.ok(bot.entity.position.offset(0, 1.62, 0).distanceTo(ref.position.offset(0.5, 0.5, 0.5).plus(face.scaled(0.5))) <= 4.5);
+    world.set(p.toString(), bot.heldItem.name);
+    const yaw = bot.entity.yaw ?? 0;
+    const facing = Math.abs(yaw - Math.PI) < 0.2 ? 'south' : Math.abs(yaw) < 0.2 ? 'north' : yaw < 0 ? 'east' : 'west';
+    propsMap.set(p.toString(), { facing, half: opts.half || 'bottom' });
+  };
+  bot.blockAt = (p) => {
+    const blk = baseBlockAt(p);
+    const props = propsMap.get(blk.position.toString()) || {};
+    return { ...blk, getProperties: () => props };
+  };
+
+  // Floating spiral stair at (3, 66, 5) with air at (3, 65, 5) above ground stone (3, 64, 5)
+  const bp = await BlueprintEngine.executeBlueprint(
+    bot,
+    new Vec3(0, 65, 0),
+    {
+      name: 'floating_stair_test',
+      blocks: [
+        { dx: 4, dy: 0, dz: 4, block: 'stone_bricks' },
+        { dx: 4, dy: 1, dz: 4, block: 'stone_bricks' },
+        { dx: 3, dy: 1, dz: 5, block: 'stone_brick_stairs', properties: { facing: 'north', half: 'bottom' } },
+      ],
+    },
+    { config }
+  );
+  assert.equal(bp.complete, true, JSON.stringify(bp));
+  assert.equal(bp.verifiedCount, 3);
+  assert.equal(world.get('(3, 66, 5)'), 'stone_brick_stairs');
+  assert.equal(propsMap.get('(3, 66, 5)')?.facing, 'north');
+  assert.equal(world.get('(3, 65, 5)'), 'air', 'Temporary scaffold must be removed cleanly');
+
+  const placeTool = createBuildingTools({ config }).find(t => t.name === 'place_block');
+  const manual = await placeTool.execute({ blockType: 'stone_brick_stairs', x: 2, y: 65, z: 2, facing: 'east', half: 'top' }, { bot });
+  assert.equal(manual.ok, true);
+  assert.equal(propsMap.get('(2, 65, 2)')?.facing, 'east');
+  assert.equal(propsMap.get('(2, 65, 2)')?.half, 'top');
+});
+
+test('creative move_to handles integer corners near walls, mine_block clears unprotected cover for buried targets, and scan_structure handles larger footprints', async () => {
+  const { createPerceptionTools } = require('../src/tools/perception');
+  const { bot, world, config } = fixture();
+  // Real raycast so enclosed buried targets genuinely lack sightline until cover is broken
+  bot.world = {
+    raycast(eye, dir, maxDist) {
+      for (let d = 0.2; d <= maxDist; d += 0.2) {
+        const p = eye.plus(dir.scaled(d));
+        const b = bot.blockAt(p);
+        if (b && b.boundingBox === 'block') return b;
+      }
+      return null;
+    },
+  };
+  // Place solid stone_bricks at (4, 65, 0) right next to open air (5, 65, 0)
+  world.set(new Vec3(4, 65, 0).toString(), 'stone_bricks');
+  const moveTool = createMovementTools({ config }).find(t => t.name === 'move_to');
+  const moved = await moveTool.execute({ x: 5, y: 65, z: 0, range: 1.5 }, { bot });
+  assert.equal(moved.ok, true, JSON.stringify(moved));
+  assert.ok(bot.entity.position.distanceTo(new Vec3(5.5, 65, 0.5)) <= 1.5);
+
+  // Underground buried dirt at (10, 64, 0): protected stone_bricks on top (10,65,0), grass_block on side (11,64,0)
+  world.set(new Vec3(10, 64, 0).toString(), 'dirt');
+  world.set(new Vec3(10, 65, 0).toString(), 'stone_bricks');
+  world.set(new Vec3(11, 64, 0).toString(), 'grass_block');
+  world.set(new Vec3(9, 64, 0).toString(), 'dirt');
+  world.set(new Vec3(10, 64, 1).toString(), 'dirt');
+  world.set(new Vec3(10, 64, -1).toString(), 'dirt');
+  const memoryManager = {
+    isProtectedPosition(p) {
+      return p.floored().equals(new Vec3(10, 65, 0))
+        ? { protected: true, reason: 'castle stair' }
+        : { protected: false };
+    },
+  };
+  const mineTool = createMiningTools({ config, memoryManager }).find(t => t.name === 'mine_block');
+  const mined = await mineTool.execute({ x: 10, y: 64, z: 0 }, { bot });
+  assert.equal(mined.ok, true, JSON.stringify(mined));
+  assert.equal(bot.blockAt(new Vec3(10, 64, 0)).name, 'air', 'Original buried dirt should be cleared once');
+  assert.equal(bot.blockAt(new Vec3(10, 65, 0)).name, 'stone_bricks', 'Protected structure above must remain untouched');
+
+  // Verify scan_structure accepts 26x14x26 castle-sized bounds without INVALID_STRUCTURE_BOUNDS
+  const scanTool = createPerceptionTools({ config }).find(t => t.name === 'scan_structure');
+  const scan = await scanTool.execute({ minX: 0, maxX: 25, minY: 64, maxY: 77, minZ: 0, maxZ: 25, maxLayers: 14 }, { bot });
+  assert.equal(scan.ok, true, JSON.stringify(scan));
+});

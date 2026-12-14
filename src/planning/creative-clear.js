@@ -14,13 +14,13 @@ const bucketKey = p => `${Math.floor(p.x / 8)},${Math.floor(p.y / 8)},${Math.flo
 async function clearCreativeTargets(bot, targets, {
   config, memoryManager, abortSignal, authorizedStructureBreak = false,
   maxBlocks = 512, durationMs = 120000, canBreak = null, onlyBlocks = null,
-  moveIntoReach = reachBuildTarget, logger,
+  moveIntoReach = reachBuildTarget, exposeTarget = null, logger,
 } = {}) {
   if (!isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', complete: false, error: 'Area sweeping requires creative mode.' };
   const dimension = bot.game?.dimension, deadline = Date.now() + durationMs;
   const cells = [...new Map(targets.map(p => [key(p), new Vec3(p.x, p.y, p.z)])).values()];
   const filter = onlyBlocks?.length ? new Set(onlyBlocks) : null;
-  const pending = new Map(), buckets = new Map(), failures = new Map();
+  const pending = new Map(), buckets = new Map(), failures = new Map(), deferred = new Set(), exposedTried = new Set();
   let clearedCount = 0, movementCount = 0, alreadyClear = 0, lastTarget = null, stopReason = null;
   const matches = block => !filter || filter.has(block?.name);
   const permission = (block, p) => {
@@ -59,17 +59,37 @@ async function clearCreativeTargets(bot, targets, {
     }
     if (!chosen) {
       // Move only after exhausting the blocks reachable from the current station.
-      let nearest = null, distance = Infinity;
+      // Peel outer exposed targets before retrying buried inner cells.
+      let nearest = null, distance = Infinity, nearestDeferred = null, deferredDist = Infinity;
       for (const p of pending.values()) {
-        const d = from.distanceTo(p); if (d < distance) { nearest = p; distance = d; }
+        const d = from.distanceTo(p);
+        if (deferred.has(key(p))) {
+          if (d < deferredDist) { nearestDeferred = p; deferredDist = d; }
+        } else if (d < distance) {
+          nearest = p; distance = d;
+        }
       }
+      const target = nearest || nearestDeferred;
+      const targetKey = key(target);
       try {
-        await moveIntoReach(bot, nearest, { config, abortSignal }); movementCount++;
+        await moveIntoReach(bot, target, { config, abortSignal }); movementCount++;
         if (reasonToStop()) { stopReason = reasonToStop(); break; }
-        if (!canReachBlock(bot, nearest)) { fail(nearest, 'No visible block within creative breaking reach after movement'); continue; }
+        if (!canReachBlock(bot, target)) throw Object.assign(new Error('No visible block within creative breaking reach after movement'), { code: 'BUILD_UNREACHABLE' });
       } catch (err) {
         if (reasonToStop()) { stopReason = reasonToStop(); break; }
-        fail(nearest, err.message); continue;
+        if (pending.size > 1 && !deferred.has(targetKey)) {
+          deferred.add(targetKey);
+          continue;
+        }
+        if (typeof exposeTarget === 'function' && !exposedTried.has(targetKey)) {
+          exposedTried.add(targetKey);
+          const opened = await exposeTarget(bot, target).catch(() => false);
+          if (opened) {
+            deferred.delete(targetKey);
+            continue;
+          }
+        }
+        fail(target, err.message); continue;
       }
       continue;
     }

@@ -3,6 +3,8 @@
 const { compileSchema, parseToolArguments, validateWithSchema } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
 const { isCreative } = require('../bot/creative');
+const { assertTaskContext, liveContext, sameContext, scopeFor } = require('../bot/runtime-context');
+const { pendingComponents } = require('../memory/project-state');
 
 /**
  * Structured tool registry with JSON Schema validation, timeouts,
@@ -95,6 +97,7 @@ class ToolRegistry {
    * Validate and execute a single tool call with timeout and structured error handling.
    */
   async executeTool(name, rawArgs, context = {}) {
+    if (context.task) { context.task.progress ||= {}; context.task.progress.executionContext ||= liveContext(context.bot, this.config); }
     if (!this.brain?.enabled) return this._executeTool(name, rawArgs, context);
     const token = this.brain._safe(() => this.brain.beginAction(name, rawArgs, context));
     let result;
@@ -109,6 +112,10 @@ class ToolRegistry {
   }
 
   async _executeTool(name, rawArgs, context = {}) {
+    if (context.bot && liveContext(context.bot, this.config).scope !== scopeFor(this.config)) return { ok: false, tool: name, errorCode: 'TASK_CONTEXT_CHANGED', error: 'Connection settings changed. Reconnect before executing work on the new server.' };
+    try { assertTaskContext(context.task, context.bot, this.config); }
+    catch (error) { return { ok: false, tool: name, errorCode: error.code, error: error.message }; }
+    this.refreshWorld?.();
     const startTime = Date.now();
     const tool = this.tools.get(name);
     if (!tool) {
@@ -178,6 +185,19 @@ class ToolRegistry {
       };
     }
 
+    const savedProject = this.projectStore?.get(context.task?.progress?.projectId);
+    if (context.task?.progress && pendingComponents(savedProject).some(c => ['blueprint', 'schematic'].includes(c.kind))) context.task.progress.resumeExistingProject = true;
+    if (context.task?.progress?.resumeExistingProject) {
+      const project = this.projectStore?.get(context.task.progress.projectId);
+      if (name === 'find_flat_build_site') return { ok: false, tool: name, errorCode: 'PROJECT_SITE_LOCKED', error: 'This is a resume request. Use the saved project/site and continue_project; do not find a new house site.' };
+      if (!project && ['build_blueprint', 'build_schematic', 'inspect_schematic', 'clear_area'].includes(name)) return { ok: false, tool: name, errorCode: 'PROJECT_MEMORY_MISSING', error: 'The original project could not be recovered. Inspect the original structure or obtain its coordinates; do not invent a new build site.' };
+      if (project && ['build_blueprint', 'inspect_schematic'].includes(name)) {
+        const b = this.projectStore.bounds(project), args = parsed.value;
+        if (b && (!Number.isFinite(args.originX) || !Number.isFinite(args.originZ) || args.originX < b.minX || args.originX > b.maxX || args.originZ < b.minZ || args.originZ > b.maxZ)) return { ok: false, tool: name, errorCode: 'PROJECT_SITE_LOCKED', error: 'Use the original project coordinates or continue_project.' };
+      }
+      if (project && name === 'continue_project' && parsed.value.projectId && parsed.value.projectId !== project.id) return { ok: false, tool: name, errorCode: 'PROJECT_SWITCH_BLOCKED', error: 'Continue the project selected by this resume request.' };
+    }
+
     const timeoutMs =
       tool.timeoutMs ||
       this.config?.safety?.toolExecutionTimeoutMs ||
@@ -186,6 +206,11 @@ class ToolRegistry {
     // Give each tool invocation its own AbortController so timeouts actively
     // cancel long-running loops (e.g. collect_blocks) instead of leaving zombies.
     const toolAbortController = new AbortController();
+    const invocationContext = liveContext(context.bot, this.config);
+    const onGameChange = () => {
+      if (!sameContext(invocationContext, liveContext(context.bot, this.config))) toolAbortController.abort();
+    };
+    context.bot?.on?.('game', onGameChange);
     const parentSignal = context.abortSignal || null;
     const onParentAbort = () => toolAbortController.abort();
     if (parentSignal) {
@@ -198,11 +223,38 @@ class ToolRegistry {
     };
 
     let timer = null;
+    let timedOut = false;
+    let onToolAbort;
     try {
       const result = await Promise.race([
-        Promise.resolve(tool.execute(validation.value, toolContext)),
+        Promise.resolve().then(() => {
+          if (toolAbortController.signal.aborted) { const error = new Error('Tool cancelled before execution.'); error.code = 'CANCELLED'; throw error; }
+          const run = () => tool.execute(validation.value, toolContext);
+          return this.memoryManager?.withWorldScope ? this.memoryManager.withWorldScope(invocationContext.scope, run) : run();
+        }),
+        new Promise((_, reject) => {
+          onToolAbort = () => {
+            try { stopPathfinder(context.bot); context.bot?.clearControlStates?.(); context.bot?.stopDigging?.(); } catch (_) { /* best effort */ }
+            const code = timedOut
+              ? 'TOOL_TIMEOUT'
+              : sameContext(invocationContext, liveContext(context.bot, this.config))
+                ? 'CANCELLED'
+                : 'TASK_CONTEXT_CHANGED';
+            const message = code === 'TOOL_TIMEOUT'
+              ? `Tool "${name}" timed out after ${timeoutMs}ms.`
+              : code === 'CANCELLED'
+                ? `Tool "${name}" was cancelled.`
+                : 'Tool cancelled because its task or world context changed.';
+            const error = new Error(message);
+            error.code = code;
+            reject(error);
+          };
+          toolAbortController.signal.addEventListener('abort', onToolAbort, { once: true });
+          if (toolAbortController.signal.aborted) onToolAbort();
+        }),
         new Promise((_, reject) => {
           timer = setTimeout(() => {
+            timedOut = true;
             toolAbortController.abort();
             try {
               if (context.bot) {
@@ -257,6 +309,8 @@ class ToolRegistry {
         elapsedMs,
       };
     } finally {
+      context.bot?.removeListener?.('game', onGameChange);
+      toolAbortController.signal.removeEventListener('abort', onToolAbort);
       if (parentSignal) {
         parentSignal.removeEventListener('abort', onParentAbort);
       }

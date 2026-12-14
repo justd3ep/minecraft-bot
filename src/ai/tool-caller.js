@@ -1,6 +1,7 @@
 'use strict';
 
 const { getTaskStructureObjective, isGameplayObjective } = require('./objective');
+const { assertTaskContext, liveContext } = require('../bot/runtime-context');
 
 const OBSERVATION_TOOLS = new Set([
   'get_inventory',
@@ -22,6 +23,17 @@ const ONE_SHOT_SETUP_TOOLS = new Set([
   'list_schematics',
   'find_flat_build_site',
 ]);
+
+function ensureEfficiencyState(progress) {
+  const efficiency = (progress.efficiency && typeof progress.efficiency === 'object')
+    ? progress.efficiency
+    : (progress.efficiency = {});
+  if (!Number.isFinite(efficiency.requests)) efficiency.requests = 0;
+  if (!Number.isFinite(efficiency.observations)) efficiency.observations = 0;
+  if (!efficiency.failures || typeof efficiency.failures !== 'object') efficiency.failures = {};
+  if (!efficiency.setupSeen || typeof efficiency.setupSeen !== 'object') efficiency.setupSeen = {};
+  return efficiency;
+}
 
 /**
  * Executes an LLM tool-calling reasoning cycle with bounded iterations,
@@ -57,7 +69,8 @@ class ToolCaller {
     const progress = toolContext?.task
       ? (toolContext.task.progress ||= {})
       : {};
-    const efficiency = progress.efficiency ||= { requests: 0, observations: 0, failures: {}, setupSeen: {} };
+    if (toolContext?.task) progress.executionContext ||= liveContext(toolContext.bot, this.config);
+    const efficiency = ensureEfficiencyState(progress);
     const requestLimit = this.config?.ai?.maxRequestsPerTask ?? 40;
     const observationLimit = this.config?.ai?.maxObservationCalls ?? 6;
     const structureObjective = getTaskStructureObjective(toolContext?.task);
@@ -74,6 +87,22 @@ class ToolCaller {
       this.registry.get?.(name)?.category === 'perception';
     const trackResult = (name, args, result) => {
       if (name === 'run_checklist') return; // Substeps are counted individually.
+      if (['build_blueprint', 'build_schematic', 'continue_project', 'edit_structure', 'add_upper_floor'].includes(name)) {
+        const state = efficiency.construction ||= { failures: {}, verified: {} };
+        const project = result?.projectId || progress.projectId || 'active-build';
+        const verified = Number(result?.verifiedCount);
+        if (Number.isFinite(verified) && verified > (state.verified[project] || 0)) {
+          state.verified[project] = verified;
+          state.failures = {};
+        }
+        if (result?.ok === false) {
+          const target = result.failedSample?.[0];
+          const pos = target?.pos || result.area?.protectedConflict?.pos || result.origin || { x: args?.originX, y: args?.originY, z: args?.originZ };
+          const key = JSON.stringify([project, pos?.x, pos?.y, pos?.z, target?.block || '', result.pauseReason || result.errorCode]);
+          state.failures[key] = (state.failures[key] || 0) + 1;
+          if (state.failures[key] >= 3) blockedReason = `Stopped repeated construction failure at ${JSON.stringify(pos)} without additional verified build progress. Movement or mining between retries does not resolve this blocker. ${result.error || ''}`;
+        }
+      }
       if (isObservation(name)) {
         if (ONE_SHOT_SETUP_TOOLS.has(name) && result?.ok && !efficiency.setupSeen?.[name]) {
           efficiency.setupSeen = { ...(efficiency.setupSeen || {}), [name]: true };
@@ -102,6 +131,8 @@ class ToolCaller {
     let rounds = 0;
 
     while (rounds < limit + 1) {
+      try { assertTaskContext(toolContext?.task, toolContext?.bot, this.config); }
+      catch (error) { return blocked(error.code, error.message); }
       if (toolContext?.abortSignal?.aborted) {
         return {
           status: 'cancelled',
@@ -111,6 +142,9 @@ class ToolCaller {
         };
       }
 
+      if (toolContext?.task?.progress?.localProjectPending) return {
+        status: 'budget_exhausted', finalText: 'Saved work can continue locally without another model decision.', executedTools, messages: workingMessages,
+      };
       if (blockedReason) return blocked('NO_PROGRESS', blockedReason);
       if (actionObjective && efficiency.observations >= observationLimit) {
         return blocked('NO_PROGRESS', `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`);
@@ -136,6 +170,12 @@ class ToolCaller {
         reasoningEffort: efficiency.outputRecoveryEffort || undefined,
         abortSignal: toolContext?.abortSignal || null,
       });
+
+      // Providers can finish a request after cancellation. Such a response must
+      // never become a decision or action in the replacement task/world.
+      if (toolContext?.abortSignal?.aborted) return { status: 'cancelled', finalText: 'Discarded stale model response.', executedTools, messages: workingMessages };
+      try { assertTaskContext(toolContext?.task, toolContext?.bot, this.config); }
+      catch (error) { return blocked(error.code, error.message); }
 
       workingMessages.push(completion.rawAssistantMessage);
       efficiency.lastCompletion = {
@@ -299,6 +339,7 @@ class ToolCaller {
           }
         }
         trackResult(tc.name, tc.arguments, result);
+        if (result?.ok === false) this.logger?.warn?.(`Tool "${tc.name}" blocked (${result.errorCode || 'FAILED'}): ${result.error || result.hint || 'See tool result.'}${result.suggestedProjectId ? ` Suggested saved project: ${result.suggestedProjectId}.` : ''}`);
 
         executedTools.push({
           name: tc.name,

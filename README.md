@@ -42,6 +42,24 @@
    ```
    (Or run `npm run cli` to force terminal-only mode with the web dashboard disabled.)
 
+## Saved projects and command memory
+
+World memories are separated by server address, port, and bot username. Automatic recovery only resumes the latest interrupted command when its server, dimension, and game mode still match. Changing worlds or game mode stops old work, including late API responses; send the current objective again. Explicitly resuming a saved build keeps its geometry and replans for the live mode.
+
+Existing records without a reliable world identity remain in SQLite but are excluded from live world recall. Creative prompts omit survival task history, old coordinate lessons, and survival curriculum suggestions. After changing `.env` connection settings, restart the bot so the new connection settings take effect.
+
+Directional placements wait for the facing update before placing. Neighbor-dependent states (stair corners and fence/pane/wall connections) are checked after surrounding blocks are placed; final verification still requires the requested states. Repeated failures at one construction target stop after three attempts without new verified build progress, even if movement or mining succeeds between retries.
+
+Resume selects saved geometry matching the requested structure and observed progress, rather than trusting a project title. Overlapping unfinished generator revisions are retained as superseded history; completed clearing phases are preserved. The selected project can use protection zones created by its own earlier components, while unrelated zones still block it. Saved batches begin locally before asking the model to plan again.
+
+Construction now saves exact blueprint/schematic geometry, coordinates, component progress and world/player scope in SQLite before execution. Schematic plans, clearing bounds and edit targets survive process restarts. Resuming verifies existing blocks and requests materials only for missing blocks; already placed blocks are skipped. A partially built project's own protection zone is allowed, while unrelated protected zones remain protected.
+
+`resume building`, `continue the house`, `build again`, `/rerun` for an unfinished build, and `/resume` recover the unfinished project instead of choosing a nearby site. Named resume requests can recover an older matching project. An explicit new/another/different house request starts separately. Resume requests lock the original footprint and reject new-site searches or a replacement design. If older records lack recoverable geometry, the bot must inspect the original structure or obtain its location; it cannot silently invent another site. Legacy absolute block targets can be recovered when their recorded server/player scope matches.
+
+Use `/history` for the last 20 meaningful task commands and `/projects` for saved project IDs and footprints. Prompt context receives compact command outcomes and project summaries, without replaying full historical conversations or block arrays. Recognizable pasted application logs are ignored as commands and excluded from recent-command retrieval; existing database records are retained.
+
+Known unfinished batches use `continue_project` locally rather than asking the LLM to redesign or rediscover the site after each batch. The model is still used for new decisions, blockers and final responses. `PROJECT_BATCH_PLACEMENTS` defaults to 512; `AI_MAX_LOCAL_PROJECT_BATCHES` defaults to 64 per execution and pauses with saved progress when exhausted. Explicit resume renews that budget. Automatic reconnect does not reset model request limits. These changes reduce requests for deterministic continuation without removing task/API limits or claiming incomplete components are finished.
+
 ## Creative building
 
 New build sites are compared across nearby elevations, using the full requested footprint. `find_flat_build_site` surveys loaded surface columns instead of a small band around the bot's current height, checks candidate origins at one-block resolution, and ranks level land before plots needing terrain removal or filling. Its default radius is 48 blocks (up to 96); results include preparation estimates and survey coverage. Trees are separated from ground elevation. Water, existing structures, protected positions and any unknown footprint columns exclude a candidate.

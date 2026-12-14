@@ -7,6 +7,7 @@ const { LIBRARY, loadSchematic, matchesBlock, AIR } = require('../builder/schema
 const { BlueprintEngine, isReplaceableGroundCover } = require('../planning/blueprint-engine');
 const { summarizeInventory } = require('./inventory');
 const { isCreative } = require('../bot/creative');
+const { projectsFor } = require('../memory/build-projects');
 
 function inspectPlan(bot, plan, memoryManager) {
   const missing = [];
@@ -35,6 +36,7 @@ function inspectPlan(bot, plan, memoryManager) {
 }
 
 function createSchematicTools({ config, memoryManager, logger }) {
+  const projects = projectsFor(memoryManager, config);
   const plans = new Map();
   return [
     { name: 'list_schematics', category: 'building', requiresBot: false,
@@ -79,12 +81,13 @@ function createSchematicTools({ config, memoryManager, logger }) {
         required: ['filename', 'originX', 'originY', 'originZ'],
         additionalProperties: false,
       },
-      async execute(args, { bot }) {
+      async execute(args, { bot, task }) {
         const mode = !args.mode || args.mode === 'auto' ? (isCreative(bot) ? 'creative' : 'strict') : args.mode;
         if (mode === 'creative' && !isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'Creative schematic mode requires creative game mode.' };
         const blueprint = await loadSchematic(args.filename, bot.version);
         const plan = { blueprint, origin: new Vec3(args.originX, args.originY, args.originZ), dimension: bot.game?.dimension, version: bot.version, mode };
-        const planId = crypto.randomUUID();
+        const saved = projects?.register(task, bot, 'schematic', { origin: plan.origin, blueprint, mode, filename: args.filename, identity: { origin: plan.origin, blueprint } });
+        const planId = saved ? `${saved.project.id}:${saved.component.id}` : crypto.randomUUID();
         if (plans.size >= 20) plans.delete(plans.keys().next().value);
         plans.set(planId, plan);
         const report = inspectPlan(bot, plan, memoryManager);
@@ -105,6 +108,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
         return {
           ok: true,
           planId,
+          ...(saved ? { projectId: saved.project.id } : {}),
           mode,
           dimensions: blueprint.dimensions,
           origin: plan.origin,
@@ -132,8 +136,11 @@ function createSchematicTools({ config, memoryManager, logger }) {
         required: ['planId'],
         additionalProperties: false,
       },
-      async execute({ planId, allowPartial = false }, { bot, abortSignal }) {
-        const plan = plans.get(planId);
+      async execute({ planId, allowPartial = false }, { bot, abortSignal, task }) {
+        let plan = plans.get(planId);
+        const [projectId, componentId] = planId.split(':');
+        const project = projects?.get(projectId), component = project?.components.find(c => c.id === componentId && c.kind === 'schematic');
+        if (!plan && component) plan = { ...component.data, origin: new Vec3(component.data.origin.x, component.data.origin.y, component.data.origin.z), dimension: project.dimension, version: project.version };
         if (!plan || plan.version !== bot.version || plan.dimension !== bot.game?.dimension) return { ok: false, errorCode: 'INVALID_BUILD_PLAN', error: 'Inspect the schematic in this world first.' };
         const isBestEffort = plan.mode === 'survival_best_effort';
         const creativePlan = plan.mode === 'creative';
@@ -195,9 +202,12 @@ function createSchematicTools({ config, memoryManager, logger }) {
         );
         const after = inspectPlan(bot, plan, memoryManager);
         const partialOk = isBestEffort && allowPartial && result.placed > 0 && after.conflicts.length === 0;
-        return {
+        const complete = result.ok && !after.missing.length && !after.conflicts.length;
+        const inProgress = result.ok && result.status === 'in_progress' && !after.conflicts.length;
+        const outcome = {
           ...result,
-          ok: (result.ok && !after.missing.length && !after.conflicts.length) || partialOk,
+          ok: complete || inProgress || partialOk,
+          complete,
           ...(partialOk && after.missing.length ? { errorCode: undefined, partial: true } : {}),
           mode: plan.mode,
           planId,
@@ -205,6 +215,8 @@ function createSchematicTools({ config, memoryManager, logger }) {
           conflictCount: after.conflicts.length,
           missingMaterials: after.materials.missing,
         };
+        if (component) { projects.update(project.id, component.id, outcome, task); outcome.projectId = project.id; }
+        return outcome;
       } },
   ];
 }

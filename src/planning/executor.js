@@ -3,6 +3,7 @@
 const { buildCompactPromptState } = require('../bot/events');
 const { getStructureCompletionIssue, getTaskStructureObjective } = require('../ai/objective');
 const { verifyAdditions } = require('./addition-verifier');
+const { assertTaskContext, liveContext } = require('../bot/runtime-context');
 
 function summarizeToolResult(result) {
   if (!result || typeof result !== 'object') return null;
@@ -47,6 +48,8 @@ function captureReviewSnapshot(bot, config) {
   if (!snap) return null;
   return {
     position: snap.position ? { ...snap.position } : null,
+    dimension: snap.dimension,
+    gameMode: liveContext(bot, config).gameMode,
     health: snap.health,
     food: snap.food,
     inventoryCounts: { ...(snap.inventoryCounts || {}) },
@@ -136,6 +139,9 @@ class TaskExecutor {
     };
 
     try {
+      task.progress ||= {};
+      task.progress.executionContext ||= liveContext(getBot(), this.config);
+      assertTaskContext(task, getBot(), this.config);
       // FSM State: PLANNING
       if (!Array.isArray(task.plan) || task.plan.length === 0) {
         task.status = 'planning';
@@ -150,15 +156,20 @@ class TaskExecutor {
           ? this.memoryManager.getRelevantContext({
               query: task.instruction,
               position: snapshot?.position || null,
+              dimension: snapshot?.dimension,
+              stateSnapshot: snapshot,
             })
           : null;
 
-        task.plan = await this.planner.decomposeObjective({
+        task.plan = task.progress.localProjectPending && task.progress.projectId
+          ? [{ index: 0, title: 'Continue the exact saved project geometry at its original site', type: 'build', status: 'in_progress' }]
+          : await this.planner.decomposeObjective({
           instruction: task.instruction,
           stateSnapshot: snapshot,
           memoryContext: memCtx,
           abortSignal,
         });
+        assertTaskContext(task, getBot(), this.config);
         task.currentStep = 0;
         emitState();
       }
@@ -180,6 +191,9 @@ class TaskExecutor {
       let criticRetries = 0;
 
       while (cycleCount < maxCycles) {
+        if (task.progress?.localProjectPending && (task.progress.localBatchCount || 0) >= (this.config.ai?.maxLocalProjectBatches || 64)) {
+          task.status = 'paused'; task.errorCode = 'LOCAL_PROJECT_BATCH_LIMIT'; task.errorMessage = 'Local project batch budget reached. Progress is saved; resume the same project to continue.'; emitState(); return task;
+        }
         if (abortSignal.aborted) {
           task.status = task._pauseRequested ? 'paused' : 'cancelled';
           task.errorMessage = task._pauseReason || 'Task cancelled.';
@@ -196,6 +210,7 @@ class TaskExecutor {
         }
 
         cycleCount += 1;
+        assertTaskContext(task, bot, this.config);
         const snapshot = buildCompactPromptState(bot, this.config);
 
         let cycleResult;
@@ -242,13 +257,17 @@ class TaskExecutor {
             },
           });
         } catch (err) {
-          if (err.code === 'CANCELLED' || abortSignal.aborted) {
+          if (err.code === 'CANCELLED' || err.code === 'TASK_CONTEXT_CHANGED' || abortSignal.aborted) {
             task.status = task._pauseRequested ? 'paused' : 'cancelled';
             task.errorMessage = task._pauseReason || 'Cancelled.';
+            task.errorCode = err.code;
             emitState();
             return task;
           }
           // FSM State: RECOVERING from API/cycle exception
+          if (this.logger && !['CANCELLED', 'TASK_CONTEXT_CHANGED'].includes(err?.code)) {
+            this.logger.warn(`Task cycle error (${err?.code || err?.name || 'CYCLE_ERROR'}): ${err?.message || err}`);
+          }
           task.status = 'recovering';
           const analysis = this.recovery.analyzeFailure({ error: err, retryCounts });
           retryCounts[err.code || 'API_ERROR'] = (retryCounts[err.code || 'API_ERROR'] || 0) + 1;
@@ -268,6 +287,11 @@ class TaskExecutor {
           continue;
         }
 
+        assertTaskContext(task, getBot(), this.config);
+        if (cycleResult.localContinuation) {
+          cycleCount--;
+          task.progress ||= {}; task.progress.localBatchCount = (task.progress.localBatchCount || 0) + 1;
+        }
         // Persist trimmed history slice for resume continuity (ToolCaller trims safely)
         conversationHistory.splice(
           0,
@@ -356,6 +380,23 @@ class TaskExecutor {
           task.status = 'completed';
           task.resultSummary = cycleResult.finalText || 'Objective completed.';
           task.completedAt = new Date().toISOString();
+          if (this.memoryManager?.saveCachedPromptPlan && !task.progress?.cacheAttempted) {
+            const history = task._toolHistory || [];
+            const hasFailures = history.some(t => t.ok === false);
+            const actionTools = history.filter(t => t.name !== 'continue_project' && !['get_inventory', 'get_player_status', 'get_task_status', 'inspect_blocks', 'inspect_build_area', 'find_flat_build_site', 'scan_structure', 'recall_memory'].includes(t.name));
+            const cacheCandidate = !hasFailures
+              ? (actionTools.find(t => t.name === 'run_checklist' && t.ok) || (actionTools.length === 1 && actionTools[0].ok ? actionTools[0] : null))
+              : null;
+            if (cacheCandidate) {
+              this.memoryManager.saveCachedPromptPlan({
+                instruction: task.instruction,
+                gameMode: task.progress?.executionContext?.gameMode || endBot?.game?.gameMode || 'survival',
+                dimension: task.progress?.executionContext?.dimension || endBot?.game?.dimension || 'overworld',
+                toolName: cacheCandidate.name,
+                args: cacheCandidate.args,
+              });
+            }
+          }
           emitState();
           return task;
         }
@@ -374,13 +415,14 @@ class TaskExecutor {
         await sleep(decisionDelayMs, abortSignal);
       }
 
-      task.status = 'failed';
+      task.status = task.progress?.projectId ? 'paused' : 'failed';
       task.errorCode = 'MAX_PLANNING_CYCLES';
-      task.errorMessage = `Reached maximum planning cycles (${maxCycles}) without finishing objective.`;
+      task.errorMessage = `Reached maximum planning cycles (${maxCycles}) without finishing objective. Saved project work can be resumed at its original coordinates.`;
       emitState();
       return task;
     } catch (unexpectedErr) {
-      task.status = 'failed';
+      task.status = unexpectedErr.code === 'TASK_CONTEXT_CHANGED' || abortSignal.aborted ? 'cancelled' : 'failed';
+      task.errorCode = unexpectedErr.code || 'TASK_ERROR';
       task.errorMessage = unexpectedErr.message || String(unexpectedErr);
       emitState();
       if (this.logger) {

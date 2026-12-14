@@ -375,9 +375,22 @@ class TerminalPrompt {
     }
 
     if (lower === '/resume' || lower === 'resume') {
-      const resumed = this.taskManager?.resumePersistedTasks() || [];
+      const resumed = this.taskManager?.resumePersistedTasks({ manual: true }) || [];
       this.printLine(resumed.length > 0 ? `Resumed ${resumed.length} task(s).` : 'No paused or unfinished tasks found.');
       return { handled: true, command: 'resume' };
+    }
+
+    if (lower === '/history' || lower === '/projects') {
+      if (lower === '/history') {
+        const tasks = this.memoryManager?.getRecentTasks?.(20) || [];
+        for (const task of tasks) this.printLine(`${task.status}: ${task.progress?.command || task.instruction}${task.progress?.projectId ? ` | project ${task.progress.projectId}` : ''}`);
+        if (!tasks.length) this.printLine('No recent commands saved.');
+      } else {
+        const projects = this.taskManager?.projects?.recent(20) || [];
+        for (const project of projects) this.printLine(`${project.id} | ${project.status} | ${project.instruction} | ${JSON.stringify(this.taskManager.projects.bounds(project))}`);
+        if (!projects.length) this.printLine('No saved projects.');
+      }
+      return { handled: true, command: lower.slice(1) };
     }
 
     if (lower === '/rerun' || lower === 'rerun' || lower === '/retry' || lower === 'retry') {
@@ -566,6 +579,7 @@ class TerminalPrompt {
       instruction: line,
       requestedBy: 'terminal',
     });
+    if (res?.reason === 'transcript_output') return { handled: false, command: 'ignored_output' };
 
     if (res?.mode === 'chat_reply') {
       const botName = this.connectionManager?.getBot?.()?.username || this.config?.minecraft?.username || 'AI_Bot';

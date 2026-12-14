@@ -70,12 +70,23 @@ async function loadSchematic(filename, version) {
   return { name: filename, template: 'schematic', source: 'WorldEdit Sponge / PrismarineJS', dimensions: { width, height, length }, blocks, air, unsupported: [...unsupported] };
 }
 
-function matchesBlock(actual, expected, { ignoreProperties = false } = {}) {
+function matchesBlock(actual, expected, { ignoreProperties = false, placement = false } = {}) {
   if (!actual || actual.name !== expected.block) return false;
   if (ignoreProperties) return true;
   const properties = expected.properties || parseProperties(expected.rawBlockState);
   const found = actual.getProperties?.() || {};
-  return Object.entries(properties).every(([key, value]) => String(found[key]) === String(value));
+  return Object.entries(properties).every(([key, value]) => {
+    // These properties are computed from neighbors, which may be placed later.
+    // Only placement checks defer them; final verification remains exact.
+    if (placement && isNeighborProperty(expected.block, key)) return true;
+    return String(found[key]) === String(value);
+  });
+}
+
+function isNeighborProperty(block, key) {
+  if (block.endsWith('_stairs')) return key === 'shape';
+  if (/(?:_fence|_pane|_wall)$/.test(block) || block === 'iron_bars') return ['north', 'south', 'east', 'west', 'up'].includes(key);
+  return false;
 }
 
 function parseProperties(state) {

@@ -14,6 +14,7 @@ const { ChatHandler } = require('../src/chat/chat-handler');
 const { DashboardServer } = require('../src/server/dashboard-server');
 
 const EXPECTED_TOOLS = [
+  'continue_project',
   'clear_area',
   'creative_get_item',
   'get_player_status',

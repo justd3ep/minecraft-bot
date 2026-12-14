@@ -14,6 +14,15 @@ function stateFor(bot) {
     const reset = () => {
       if (state.flying) bot.creative?.stopFlying?.();
       state.flying = false;
+      if (bot.entity) bot.entity.flying = false;
+      if (!isCreative(bot) && bot.abilities?.flying && typeof bot._client?.write === 'function') {
+        try {
+          bot._client.write('abilities', { flags: 0 });
+          bot.abilities.flying = false;
+        } catch (_err) {
+          // Ignore protocol write errors during disconnect or mode transitions.
+        }
+      }
     };
     bot.on?.('game', () => { if (!isCreative(bot)) reset(); });
     bot.on?.('end', reset);
@@ -74,11 +83,18 @@ function clearBody(bot, position) {
   const minY = bot.game?.minY ?? -64, maxY = minY + (bot.game?.height ?? 384);
   if (position.y < minY || position.y + 1.8 > maxY) return false;
   const min = position.offset(-0.3, 0.01, -0.3), max = position.offset(0.3, 1.79, 0.3);
+  const minBlockY = Math.floor(min.y);
+  // Check 1 block below min.y so 1.5-tall blocks (walls, fences, gates) projecting upward are caught.
+  const yStart = Math.max(minY, minBlockY - 1);
   for (let x = Math.floor(min.x); x <= Math.floor(max.x); x++)
-    for (let y = Math.floor(min.y); y <= Math.floor(max.y); y++)
+    for (let y = yStart; y <= Math.floor(max.y); y++)
       for (let z = Math.floor(min.z); z <= Math.floor(max.z); z++) {
         const block = bot.blockAt(new Vec3(x, y, z));
-        if (!block || /^(?:lava|flowing_lava|fire|soul_fire|cactus)$/.test(block.name)) return false;
+        if (!block) {
+          if (y < minBlockY) continue;
+          return false;
+        }
+        if (y >= minBlockY && /^(?:lava|flowing_lava|fire|soul_fire|cactus)$/.test(block.name)) return false;
         const shapes = block.shapes || (block.boundingBox === 'block' ? [[0, 0, 0, 1, 1, 1]] : []);
         if (shapes.some(s => max.x > x + s[0] && min.x < x + s[3] && max.y > y + s[1] && min.y < y + s[4] && max.z > z + s[2] && min.z < z + s[5])) return false;
       }
@@ -96,7 +112,7 @@ function flightRoute(bot, target) {
   if (!clearBody(bot, target)) throw error('FLIGHT_BLOCKED', 'Flight destination is obstructed or unloaded.');
   if (clearSegment(bot, from, target)) return [target];
   // Bounded detours handle roofs, walls and indoor doorways without noclip.
-  for (const lift of [3, 8, 16]) {
+  for (const lift of [2, 3, 8, 16]) {
     const y = Math.max(from.y, target.y) + lift;
     const route = [new Vec3(from.x, y, from.z), new Vec3(target.x, y, target.z), target];
     if (route.every((p, i) => clearSegment(bot, i ? route[i - 1] : from, p))) return route;
@@ -131,7 +147,19 @@ function startCreativeHover(bot) {
   const state = stateFor(bot);
   bot.pathfinder?.setGoal?.(null); bot.clearControlStates?.();
   bot.creative.startFlying(); state.flying = true;
-  bot.entity.velocity = new Vec3(0, 0, 0);
+  if (bot.entity) {
+    bot.entity.velocity = new Vec3(0, 0, 0);
+    if (bot.abilities?.mayFly) bot.entity.flying = true;
+  }
+  // Mineflayer's creative.startFlying() only zeroes local gravity; inform the server so it allows mid-air steps.
+  if (bot.abilities?.mayFly && !bot.abilities.flying && typeof bot._client?.write === 'function') {
+    try {
+      bot._client.write('abilities', { flags: 2 });
+      bot.abilities.flying = true;
+    } catch (_err) {
+      // Fall back to local zero-gravity hover if protocol write fails.
+    }
+  }
   return state;
 }
 
@@ -141,17 +169,33 @@ async function flyTo(bot, target, { abortSignal, timeoutMs = 15000, maxDistance 
   if (bot.entity.position.distanceTo(target) > maxDistance) throw error('FLIGHT_TOO_FAR', 'Flight exceeds the configured navigation distance.');
   if (abortSignal?.aborted) throw error('CANCELLED', 'Flight cancelled.');
   const route = flightRoute(bot, target), state = stateFor(bot), deadline = Date.now() + timeoutMs, dimension = bot.game?.dimension;
+  let forcedMoves = 0;
+  const onForcedMove = () => { forcedMoves += 1; };
+  bot.on?.('forcedMove', onForcedMove);
   startCreativeHover(bot);
   try {
     for (const point of route) {
+      let bestDist = Infinity;
+      let stagnantSteps = 0;
       while (bot.entity.position.distanceTo(point) > 0.05) {
         if (abortSignal?.aborted) throw error('CANCELLED', 'Flight cancelled.');
         if (!isCreative(bot)) throw error('GAME_MODE_CHANGED', 'Creative mode ended during flight.');
         if (!state.flying || bot.game?.dimension !== dimension) throw error('FLIGHT_INTERRUPTED', 'Connection, spawn or dimension changed during flight.');
         if (Date.now() > deadline) throw error('FLIGHT_TIMEOUT', 'Creative flight timed out.');
-        const from = bot.entity.position, delta = point.minus(from), next = from.plus(delta.scaled(Math.min(0.4, delta.norm()) / delta.norm()));
+        const from = bot.entity.position, delta = point.minus(from), dist = delta.norm();
+        if (dist < bestDist - 0.02) {
+          bestDist = dist;
+          stagnantSteps = 0;
+        } else {
+          stagnantSteps += 1;
+        }
+        if (forcedMoves >= 4 || stagnantSteps >= 20) {
+          throw error('FLIGHT_BLOCKED', 'Creative flight path was blocked or corrected by the server.');
+        }
+        const next = from.plus(delta.scaled(Math.min(0.75, dist) / dist));
         if (!clearSegment(bot, from, next)) throw error('FLIGHT_BLOCKED', 'Flight path became blocked or unloaded.');
         // Same short-step position control as Mineflayer creative.flyTo, with cancellation and collision checks.
+        bot.creative.startFlying();
         bot.entity.velocity = new Vec3(0, 0, 0); bot.entity.position = next;
         await pause(50, abortSignal);
       }
@@ -161,47 +205,202 @@ async function flyTo(bot, target, { abortSignal, timeoutMs = 15000, maxDistance 
     if (!isCreative(bot)) throw error('GAME_MODE_CHANGED', 'Creative mode ended during flight.');
     if (bot.entity.position.distanceTo(target) > 0.75) throw error('FLIGHT_NOT_VERIFIED', 'Server corrected the flight position.');
   } finally {
+    bot.removeListener?.('forcedMove', onForcedMove);
     if (bot.entity) bot.entity.velocity = new Vec3(0, 0, 0);
     // Hover in creative so cancellation/build completion does not drop the bot from a roof.
-    if (!isCreative(bot)) { bot.creative.stopFlying(); state.flying = false; }
+    if (!isCreative(bot)) {
+      bot.creative.stopFlying();
+      state.flying = false;
+      if (bot.entity) bot.entity.flying = false;
+    }
   }
 }
 
-async function reachBuildTarget(bot, target, { referenceBlock, faceVector, abortSignal, config } = {}) {
-  const hit = referenceBlock ? referenceBlock.position.offset(0.5, 0.5, 0.5).plus(faceVector.scaled(0.5)) : target.offset(0.5, 0.5, 0.5);
-  const reachable = position => {
-    const feet = position.floored();
-    const inside = feet.x === target.x && feet.z === target.z && (feet.y === target.y || feet.y + 1 === target.y);
-    const eye = position.offset(0, bot.entity.eyeHeight ?? 1.62, 0), delta = hit.minus(eye), distance = delta.norm();
-    if (inside || distance > 4.5) return false;
+function isAirLike(block) {
+  return Boolean(block && ['air', 'cave_air', 'void_air', 'water', 'flowing_water'].includes(block.name));
+}
+
+function exposedHitPoints(bot, target, { referenceBlock, faceVector } = {}) {
+  if (referenceBlock && faceVector) {
+    return [{
+      hit: referenceBlock.position.offset(0.5, 0.5, 0.5).plus(faceVector.scaled(0.5)),
+      allowed: referenceBlock.position,
+    }];
+  }
+  const points = [{ hit: target.offset(0.5, 0.5, 0.5), allowed: target }];
+  const faceDirs = [
+    new Vec3(0, 1, 0),
+    new Vec3(1, 0, 0),
+    new Vec3(-1, 0, 0),
+    new Vec3(0, 0, 1),
+    new Vec3(0, 0, -1),
+    new Vec3(0, -1, 0),
+  ];
+  for (const dir of faceDirs) {
+    const neighbor = bot.blockAt?.(target.plus(dir));
+    if (!neighbor || neighbor.boundingBox !== 'block') {
+      points.push({
+        hit: target.offset(0.5, 0.5, 0.5).plus(dir.scaled(0.45)),
+        allowed: target,
+      });
+    }
+  }
+  return points;
+}
+
+function canHitAnyPoint(bot, position, hitPoints, target, { requireNoOverlap = false } = {}) {
+  if (requireNoOverlap) {
+    const overlapsTarget =
+      position.x + 0.3 > target.x && position.x - 0.3 < target.x + 1 &&
+      position.z + 0.3 > target.z && position.z - 0.3 < target.z + 1 &&
+      position.y + 1.8 > target.y && position.y < target.y + 1;
+    if (overlapsTarget) return false;
+  }
+  const eye = position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+  const pointsToTest = bot.world?.raycast ? hitPoints : hitPoints.slice(0, 1);
+  for (const { hit, allowed } of pointsToTest) {
+    const delta = hit.minus(eye), distance = delta.norm();
+    if (distance > 4.5) continue;
     if (bot.world?.raycast && distance > 0.01) {
       const obstruction = bot.world.raycast(eye, delta.scaled(1 / distance), distance - 0.01);
-      const allowed = referenceBlock?.position || target;
-      if (obstruction?.position && !obstruction.position.equals(allowed)) return false;
+      if (obstruction?.position && !obstruction.position.equals(allowed)) continue;
     }
     return true;
+  }
+  return false;
+}
+
+function findClearFlightTargets(bot, target, range = 0) {
+  const candidates = [];
+  const seen = new Set();
+  const push = (p) => {
+    const k = `${p.x.toFixed(2)},${p.y.toFixed(2)},${p.z.toFixed(2)}`;
+    if (seen.has(k)) return;
+    seen.add(k);
+    if (clearBody(bot, p)) candidates.push(p);
   };
+  const centered = new Vec3(Math.floor(target.x) + 0.5, target.y, Math.floor(target.z) + 0.5);
+  const integerXZ = target.x === Math.floor(target.x) && target.z === Math.floor(target.z);
+  if (range > 0 && integerXZ) {
+    push(centered);
+    push(target);
+  } else {
+    push(target);
+    if (range > 0) push(centered);
+  }
+  if (range > 0) {
+    const maxR = Math.min(4, Math.ceil(range));
+    const maxDist = Math.max(1.5, range);
+    const extras = [];
+    for (let dy = -1; dy <= 2; dy++) {
+      for (let dx = -maxR; dx <= maxR; dx++) {
+        for (let dz = -maxR; dz <= maxR; dz++) {
+          const p = new Vec3(centered.x + dx, target.y + dy, centered.z + dz);
+          if (p.distanceTo(target) <= maxDist + 0.5) extras.push(p);
+        }
+      }
+    }
+    extras.sort((a, b) => a.distanceTo(target) - b.distanceTo(target) || a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position));
+    for (const p of extras) push(p);
+  }
+  return candidates;
+}
+
+async function flyNear(bot, target, { range = 1.5, abortSignal, timeoutMs = 15000, maxDistance = 150 } = {}) {
+  if (range <= 0) {
+    return flyTo(bot, target, { abortSignal, timeoutMs, maxDistance });
+  }
+  const candidates = findClearFlightTargets(bot, target, range);
+  if (candidates.length === 0) {
+    throw error('FLIGHT_BLOCKED', 'Flight destination is obstructed or unloaded.');
+  }
+  const deadline = Date.now() + timeoutMs;
+  let lastErr;
+  for (const candidate of candidates.slice(0, 8)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 200) break;
+    try {
+      await flyTo(bot, candidate, { abortSignal, timeoutMs: remaining, maxDistance });
+      return candidate;
+    } catch (err) {
+      if (!['FLIGHT_BLOCKED', 'FLIGHT_NOT_VERIFIED'].includes(err.code)) throw err;
+      lastErr = err;
+    }
+  }
+  throw lastErr || error('FLIGHT_BLOCKED', 'Flight destination is obstructed or unloaded.');
+}
+
+async function reachBuildTarget(bot, target, { referenceBlock, faceVector, abortSignal, config, timeoutMs = null } = {}) {
+  const hitPoints = exposedHitPoints(bot, target, { referenceBlock, faceVector });
+  const requireNoOverlap = Boolean(referenceBlock && faceVector);
+  const reachable = position => canHitAnyPoint(bot, position, hitPoints, target, { requireNoOverlap });
   if (reachable(bot.entity.position)) return;
-  const offsets = [[0, 1, 2], [2, 1, 0], [-2, 1, 0], [0, 1, -2], [0, 2, 0], [0, 0, 2], [2, 0, 0], [-2, 0, 0], [0, 0, -2]];
-  const candidates = offsets.map(([x, y, z]) => target.offset(x + 0.5, y, z + 0.5))
-    .filter(p => reachable(p) && clearBody(bot, p)).sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position));
+  const offsets = [
+    [0, 1, 1], [1, 1, 0], [-1, 1, 0], [0, 1, -1],
+    [1, 1, 1], [-1, 1, 1], [1, 1, -1], [-1, 1, -1],
+    [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
+    [0, 2, 0], [0, 1, 2], [2, 1, 0], [-2, 1, 0], [0, 1, -2],
+    [0, 2, 1], [1, 2, 0], [-1, 2, 0], [0, 2, -1],
+    [0, 2, 2], [2, 2, 0], [-2, 2, 0], [0, 2, -2],
+    [1, 2, 1], [-1, 2, 1], [1, 2, -1], [-1, 2, -1],
+    [0, 3, 0],
+    [0, 0, 2], [2, 0, 0], [-2, 0, 0], [0, 0, -2],
+    [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
+  ];
+  const seen = new Set();
+  const candidates = [];
+  for (const [x, y, z] of offsets) {
+    const p = target.offset(x + 0.5, y, z + 0.5);
+    const k = `${p.x},${p.y},${p.z}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    if (reachable(p) && clearBody(bot, p)) candidates.push(p);
+  }
+  candidates.sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position));
+  const maxBudgetMs = Number.isFinite(timeoutMs) ? timeoutMs : (config?.safety?.toolExecutionTimeoutMs || 15000);
+  const overallDeadline = Date.now() + maxBudgetMs;
   let failure;
   for (const p of candidates) {
-    try { await flyTo(bot, p, { abortSignal, timeoutMs: config?.safety?.toolExecutionTimeoutMs || 15000, maxDistance: config?.safety?.maxNavigationDistance || 150 }); return; }
-    catch (err) { if (err.code !== 'FLIGHT_BLOCKED') throw err; failure = err; }
+    const remainingMs = overallDeadline - Date.now();
+    if (remainingMs <= 300) break;
+    const candidateTimeoutMs = Math.min(remainingMs, Math.max(6000, Math.ceil(bot.entity.position.distanceTo(p) * 350) + 4000));
+    try {
+      await flyTo(bot, p, { abortSignal, timeoutMs: candidateTimeoutMs, maxDistance: config?.safety?.maxNavigationDistance || 150 });
+      return;
+    } catch (err) {
+      if (!['FLIGHT_BLOCKED', 'FLIGHT_TIMEOUT', 'FLIGHT_NOT_VERIFIED'].includes(err.code)) throw err;
+      failure = err;
+    }
   }
-  throw failure || error('BUILD_UNREACHABLE', 'No loaded creative flight position within placement reach.');
+  throw failure || error('BUILD_UNREACHABLE', 'No loaded creative flight position within reach.');
 }
 
 function canReachBlock(bot, target) {
-  const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0), hit = target.offset(0.5, 0.5, 0.5);
-  const delta = hit.minus(eye), distance = delta.norm();
-  if (distance > 4.5) return false;
-  if (bot.world?.raycast && distance > 0.01) {
-    const obstruction = bot.world.raycast(eye, delta.scaled(1 / distance), distance - 0.01);
-    if (obstruction?.position && !obstruction.position.equals(target)) return false;
-  }
-  return true;
+  return canHitAnyPoint(bot, bot.entity.position, exposedHitPoints(bot, target), target);
 }
 
-module.exports = { isCreative, capabilities, ensureBuildItem, prepareCreativeBreak, clearBody, flightRoute, flyTo, reachBuildTarget, canReachBlock, startCreativeHover };
+function listExposedNeighbors(bot, target) {
+  const dirs = [
+    new Vec3(0, 1, 0),
+    new Vec3(1, 0, 0),
+    new Vec3(-1, 0, 0),
+    new Vec3(0, 0, 1),
+    new Vec3(0, 0, -1),
+    new Vec3(0, -1, 0),
+  ];
+  const out = [];
+  for (const d of dirs) {
+    const pos = target.plus(d);
+    const block = bot.blockAt?.(pos);
+    if (!block || isAirLike(block)) continue;
+    const hasAirNeighbor = dirs.some(n => {
+      const adj = bot.blockAt?.(pos.plus(n));
+      return adj && isAirLike(adj);
+    });
+    out.push({ block, pos, hasAirNeighbor });
+  }
+  out.sort((a, b) => Number(b.hasAirNeighbor) - Number(a.hasAirNeighbor) || bot.entity.position.distanceTo(a.pos) - bot.entity.position.distanceTo(b.pos));
+  return out;
+}
+
+module.exports = { isCreative, capabilities, ensureBuildItem, prepareCreativeBreak, clearBody, flightRoute, flyTo, flyNear, reachBuildTarget, canReachBlock, startCreativeHover, listExposedNeighbors };

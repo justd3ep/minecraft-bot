@@ -5,6 +5,7 @@ const { isPlayerAuthorized } = require('../utils/safety');
 const { summarizeInventory } = require('../tools/inventory');
 const { redactSecrets } = require('../utils/logger');
 const { CompanionChatResponder, classifyMessageIntent } = require('./companion-chat');
+const { isTranscriptLine } = require('../utils/command-history');
 
 function escapeRegExp(text) {
   return String(text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -387,6 +388,10 @@ class ChatHandler extends EventEmitter {
   async executeCommand({ instruction, requestedBy = 'dashboard', channel = null, mode = 'auto' }) {
     const clean = String(instruction || '').trim();
     if (!clean) return { handled: false, reason: 'empty' };
+    if (['terminal', 'dashboard'].includes(requestedBy) && isTranscriptLine(clean)) {
+      this.logger?.info?.('Ignored pasted application log output; enter the gameplay instruction itself.');
+      return { handled: false, reason: 'transcript_output' };
+    }
 
     const lower = clean.toLowerCase();
     const bot = this.connectionManager?.getBot();

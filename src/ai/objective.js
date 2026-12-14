@@ -39,6 +39,7 @@ function isGameplayObjective(instruction) {
 }
 
 function getStructureCompletionIssue(task) {
+  if (task?.progress?.projectPendingComponents > 0) return 'The saved project still has unfinished components. Continue the same project and coordinates; do not start a new building.';
   if (Object.values(task?.progress?.clearAreaPlans || {}).some(plan => !plan.complete)) return 'Requested clearing is incomplete. Resume the same clear_area planId until every requested cell is verified clear, or report its exact blocker.';
   const objective = getTaskStructureObjective(task);
   if (objective === 'repair' && !task.progress?.structureVerification?.isIntact) return 'Repair has not been verified by an intact structure scan after the latest edits.';

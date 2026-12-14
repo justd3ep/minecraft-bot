@@ -1,6 +1,9 @@
 'use strict';
 
 const { openDatabase } = require('./database');
+const { isTranscriptLine } = require('../utils/command-history');
+const fs = require('fs');
+const { AsyncLocalStorage } = require('async_hooks');
 
 function nowIso() {
   return new Date().toISOString();
@@ -23,16 +26,95 @@ function distance3D(a, b) {
   return Math.sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+const CACHEABLE_CHECKLIST_TOOLS = new Set([
+  'collect_blocks',
+  'craft_item',
+  'smelt_item',
+  'equip_item',
+  'build_blueprint',
+]);
+
+function normalizePromptCacheKey(instruction) {
+  const raw = String(instruction || '').trim().toLowerCase();
+  if (!raw || raw.length > 160) return null;
+  if (/\b(resume|continue|restart|finish|again|repair|fix|patch|scan|remodel|clear_area)\b/i.test(raw)) return null;
+  if (/\b\d+\s*,\s*-?\d+/.test(raw)) return null; // Explicit world coordinates should not be cached globally
+  const cleaned = raw
+    .replace(/\b(please|pls|hey|heya|hi|bro|can you|could you|would you|for me|right here|right now|here|now)\b/gi, ' ')
+    .replace(/[^a-z0-9_\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length >= 4 ? cleaned : null;
+}
+
+function sanitizeCachedToolArgs(toolName, args) {
+  if (!args || typeof args !== 'object') return null;
+  if (toolName === 'build_blueprint') {
+    if (!args.template || args.template === 'custom') return null;
+    const cleaned = { ...args, autoSite: true };
+    delete cleaned.originX;
+    delete cleaned.originY;
+    delete cleaned.originZ;
+    return cleaned;
+  }
+  if (toolName === 'collect_blocks' || toolName === 'craft_item' || toolName === 'smelt_item') {
+    return { ...args };
+  }
+  if (toolName === 'run_checklist' && Array.isArray(args.steps) && args.steps.length > 0 && args.steps.length <= 6) {
+    const cleanSteps = [];
+    for (const s of args.steps) {
+      if (!s || !CACHEABLE_CHECKLIST_TOOLS.has(s.tool)) return null;
+      const stepArgs = sanitizeCachedToolArgs(s.tool, s.args || {});
+      if (!stepArgs && s.tool !== 'equip_item') return null;
+      cleanSteps.push({
+        title: s.title,
+        tool: s.tool,
+        args: stepArgs || { ...(s.args || {}) },
+      });
+    }
+    return { goal: args.goal, steps: cleanSteps };
+  }
+  return null;
+}
+
 /**
  * Persistent SQLite memory manager with selective retrieval so only relevant
  * facts, locations, chests, deposits, and tasks enter the LLM prompt context.
  */
 class MemoryManager {
   constructor(dbPath, logger) {
+    this._newDatabase = dbPath === ':memory:' || !fs.existsSync(dbPath);
     this.db = openDatabase(dbPath);
     this.logger = logger;
     this._protectedZonesCache = null;
     this._chestCoordCache = null;
+    this.worldScope = null; this.worldPrefix = ''; this.worldContext = new AsyncLocalStorage();
+  }
+
+  _prefix() { return this.worldContext.getStore()?.prefix ?? this.worldPrefix; }
+  _key(value) { return this._prefix() + String(value); }
+  _plain(value) { return String(value).startsWith(this._prefix()) ? String(value).slice(this._prefix().length) : value; }
+  _row(row) {
+    if (!row) return null;
+    const decoded = { ...row };
+    for (const field of ['name', 'username', 'fact_key', 'dimension']) {
+      if (decoded[field] !== undefined) decoded[field] = this._plain(decoded[field]);
+    }
+    return decoded;
+  }
+  withWorldScope(scope, run) { return this.worldContext.run({ prefix: scope ? `@world:${Buffer.from(scope).toString('base64url')}:` : '' }, run); }
+  setWorldScope(scope) {
+    if (this.worldScope === scope) return;
+    const prefix = scope ? `@world:${Buffer.from(scope).toString('base64url')}:` : '';
+    // Only a freshly created database can adopt records written before its first
+    // scope was configured. Existing unscoped history stays quarantined.
+    if (this._newDatabase && !this.worldScope && prefix) this.db.transaction(() => {
+      for (const [table, field] of [['locations', 'name'], ['protected_zones', 'name'], ['players', 'username'], ['facts', 'fact_key'], ['chests', 'dimension'], ['resource_deposits', 'dimension']]) {
+        this.db.prepare(`UPDATE ${table} SET ${field}=? || ${field} WHERE substr(${field},1,7)!='@world:'`).run(prefix);
+      }
+    })();
+    this.worldScope = scope; this.worldPrefix = prefix; this._newDatabase = false;
+    this._protectedZonesCache = null; this._chestCoordCache = null;
   }
 
   close() {
@@ -61,7 +143,7 @@ class MemoryManager {
     `);
 
     stmt.run({
-      name: cleanName,
+      name: this._key(cleanName),
       category: String(category),
       dimension: String(dimension),
       x: Math.round(Number(x) * 100) / 100,
@@ -76,9 +158,9 @@ class MemoryManager {
 
   getLocation(name) {
     if (!name) return null;
-    return this.db
+    return this._row(this.db
       .prepare('SELECT * FROM locations WHERE name = ?')
-      .get(String(name).trim().toLowerCase()) || null;
+      .get(this._key(String(name).trim().toLowerCase())));
   }
 
   getBaseLocation() {
@@ -87,8 +169,8 @@ class MemoryManager {
 
   listLocations(limit = 50) {
     return this.db
-      .prepare('SELECT * FROM locations ORDER BY updated_at DESC LIMIT ?')
-      .all(limit);
+      .prepare('SELECT * FROM locations WHERE substr(name,1,?)=? ORDER BY updated_at DESC LIMIT ?')
+      .all(this._prefix().length, this._prefix(), limit).map(row => this._row(row));
   }
 
   // ---------------------------------------------------------------------------
@@ -110,7 +192,7 @@ class MemoryManager {
 
     stmt.run({
       label: String(label || ''),
-      dimension: String(dimension),
+      dimension: this._key(String(dimension)),
       x: ix,
       y: iy,
       z: iz,
@@ -125,16 +207,16 @@ class MemoryManager {
   getChestAt(x, y, z, dimension = 'overworld') {
     const row = this.db
       .prepare('SELECT * FROM chests WHERE dimension = ? AND x = ? AND y = ? AND z = ?')
-      .get(String(dimension), Math.floor(x), Math.floor(y), Math.floor(z));
+      .get(this._key(String(dimension)), Math.floor(x), Math.floor(y), Math.floor(z));
     if (!row) return null;
-    return { ...row, contents: JSON.parse(row.contents_json || '[]') };
+    return { ...this._row(row), contents: JSON.parse(row.contents_json || '[]') };
   }
 
   listChests(limit = 30) {
     const rows = this.db
-      .prepare('SELECT * FROM chests ORDER BY last_inspected_at DESC LIMIT ?')
-      .all(limit);
-    return rows.map((r) => ({ ...r, contents: JSON.parse(r.contents_json || '[]') }));
+      .prepare('SELECT * FROM chests WHERE substr(dimension,1,?)=? ORDER BY last_inspected_at DESC LIMIT ?')
+      .all(this._prefix().length, this._prefix(), limit);
+    return rows.map((r) => ({ ...this._row(r), contents: JSON.parse(r.contents_json || '[]') }));
   }
 
   // ---------------------------------------------------------------------------
@@ -153,7 +235,7 @@ class MemoryManager {
 
     stmt.run({
       resource_type: String(resourceType).trim().toLowerCase(),
-      dimension: String(dimension),
+      dimension: this._key(String(dimension)),
       x: Math.floor(x),
       y: Math.floor(y),
       z: Math.floor(z),
@@ -169,18 +251,18 @@ class MemoryManager {
         SET depleted = 1
         WHERE resource_type = ? AND dimension = ? AND x = ? AND y = ? AND z = ?
       `)
-      .run(String(resourceType).toLowerCase(), dimension, Math.floor(x), Math.floor(y), Math.floor(z));
+      .run(String(resourceType).toLowerCase(), this._key(dimension), Math.floor(x), Math.floor(y), Math.floor(z));
   }
 
   findDeposits(resourceType, limit = 10) {
     if (resourceType) {
       return this.db
-        .prepare('SELECT * FROM resource_deposits WHERE resource_type = ? AND depleted = 0 ORDER BY discovered_at DESC LIMIT ?')
-        .all(String(resourceType).toLowerCase(), limit);
+        .prepare('SELECT * FROM resource_deposits WHERE resource_type = ? AND depleted = 0 AND substr(dimension,1,?)=? ORDER BY discovered_at DESC LIMIT ?')
+        .all(String(resourceType).toLowerCase(), this._prefix().length, this._prefix(), limit).map(row => this._row(row));
     }
     return this.db
-      .prepare('SELECT * FROM resource_deposits WHERE depleted = 0 ORDER BY discovered_at DESC LIMIT ?')
-      .all(limit);
+      .prepare('SELECT * FROM resource_deposits WHERE depleted = 0 AND substr(dimension,1,?)=? ORDER BY discovered_at DESC LIMIT ?')
+      .all(this._prefix().length, this._prefix(), limit).map(row => this._row(row));
   }
 
   // ---------------------------------------------------------------------------
@@ -189,7 +271,8 @@ class MemoryManager {
 
   upsertPlayer({ username, role, position, notes }) {
     if (!username) return null;
-    const existing = this.db.prepare('SELECT * FROM players WHERE username = ?').get(username);
+    const key = this._key(username);
+    const existing = this.db.prepare('SELECT * FROM players WHERE username = ?').get(key);
     const stmt = this.db.prepare(`
       INSERT INTO players (username, role, last_seen_at, last_x, last_y, last_z, notes)
       VALUES (@username, @role, @last_seen_at, @last_x, @last_y, @last_z, @notes)
@@ -202,7 +285,7 @@ class MemoryManager {
         notes = COALESCE(@notes, players.notes)
     `);
     stmt.run({
-      username,
+      username: key,
       role: role || (existing && existing.role) || 'player',
       last_seen_at: nowIso(),
       last_x: position ? position.x : null,
@@ -210,7 +293,7 @@ class MemoryManager {
       last_z: position ? position.z : null,
       notes: notes !== undefined ? notes : null,
     });
-    return this.db.prepare('SELECT * FROM players WHERE username = ?').get(username);
+    return this._row(this.db.prepare('SELECT * FROM players WHERE username = ?').get(key));
   }
 
   rememberFact({ key, content, topic = 'general', importance = 5 }) {
@@ -226,12 +309,12 @@ class MemoryManager {
     `);
     stmt.run({
       topic: String(topic),
-      fact_key: cleanKey,
+      fact_key: this._key(cleanKey),
       content: String(content),
       importance: Math.min(10, Math.max(1, Number(importance) || 5)),
       updated_at: nowIso(),
     });
-    return this.db.prepare('SELECT * FROM facts WHERE fact_key = ?').get(cleanKey);
+    return this._row(this.db.prepare('SELECT * FROM facts WHERE fact_key = ?').get(this._key(cleanKey)));
   }
 
   // ---------------------------------------------------------------------------
@@ -261,7 +344,7 @@ class MemoryManager {
           reason = excluded.reason
       `)
       .run({
-        name: String(name).trim().toLowerCase(),
+        name: this._key(String(name).trim().toLowerCase()),
         dimension,
         min_x: minX,
         min_y: minY,
@@ -276,13 +359,14 @@ class MemoryManager {
   }
 
   _ensureProtectionCache() {
+    if (this._protectionPrefix !== this._prefix()) { this._protectedZonesCache = null; this._chestCoordCache = null; this._protectionPrefix = this._prefix(); }
     if (!this._protectedZonesCache) {
       this._protectedZonesCache = this.db
-        .prepare('SELECT name, dimension, min_x, min_y, min_z, max_x, max_y, max_z, reason FROM protected_zones')
-        .all();
+        .prepare('SELECT name, dimension, min_x, min_y, min_z, max_x, max_y, max_z, reason FROM protected_zones WHERE substr(name,1,?)=?')
+        .all(this._prefix().length, this._prefix()).map(row => this._row(row));
     }
     if (!this._chestCoordCache) {
-      const rows = this.db.prepare('SELECT label, dimension, x, y, z FROM chests').all();
+      const rows = this.db.prepare('SELECT label, dimension, x, y, z FROM chests WHERE substr(dimension,1,?)=?').all(this._prefix().length, this._prefix()).map(row => this._row(row));
       const map = new Map();
       for (const r of rows) {
         map.set(`${r.dimension}:${r.x},${r.y},${r.z}`, r.label || '');
@@ -291,7 +375,7 @@ class MemoryManager {
     }
   }
 
-  isProtectedPosition(pos, dimension = 'overworld') {
+  isProtectedPosition(pos, dimension = 'overworld', { ignoredZoneNames = [] } = {}) {
     if (!pos) return { protected: false };
     const x = Math.floor(pos.x);
     const y = Math.floor(pos.y);
@@ -301,6 +385,7 @@ class MemoryManager {
     this._ensureProtectionCache();
 
     for (const zone of this._protectedZonesCache) {
+      if (ignoredZoneNames.includes(zone.name)) continue;
       if (
         zone.dimension === dim &&
         x >= zone.min_x &&
@@ -358,7 +443,7 @@ class MemoryManager {
       status: task.status,
       priority: task.priority ?? 5,
       plan_json: JSON.stringify(task.plan || []),
-      progress_json: JSON.stringify(task.progress || {}),
+      progress_json: JSON.stringify({ ...(task.progress || {}), _errorCode: task.errorCode || null }),
       current_step: task.currentStep || 0,
       error_message: task.errorMessage || null,
       result_summary: task.resultSummary || null,
@@ -366,6 +451,8 @@ class MemoryManager {
       updated_at: nowIso(),
       completed_at: task.completedAt || null,
     });
+    if (task.progress?.projectId) this.db.prepare('UPDATE build_projects SET status=?,updated_at=? WHERE id=? AND task_id=?')
+      .run(task.status === 'completed' ? 'completed' : 'unfinished', nowIso(), task.progress.projectId, task.id);
   }
 
   _hydrateTask(row) {
@@ -378,6 +465,7 @@ class MemoryManager {
       priority: row.priority,
       plan: JSON.parse(row.plan_json || '[]'),
       progress: JSON.parse(row.progress_json || '{}'),
+      errorCode: JSON.parse(row.progress_json || '{}')._errorCode || null,
       currentStep: row.current_step,
       errorMessage: row.error_message,
       resultSummary: row.result_summary,
@@ -395,14 +483,78 @@ class MemoryManager {
         ORDER BY priority DESC, created_at ASC
       `)
       .all();
-    return rows.map((r) => this._hydrateTask(r));
+    return rows.map((r) => this._hydrateTask(r)).filter(task => this._taskInScope(task));
   }
 
   getRecentTasks(limit = 10) {
-    const rows = this.db
-      .prepare('SELECT * FROM tasks ORDER BY updated_at DESC LIMIT ?')
-      .all(limit);
-    return rows.map((r) => this._hydrateTask(r));
+    const rows = this.db.prepare('SELECT id,instruction FROM tasks ORDER BY created_at DESC, rowid DESC LIMIT ?').all(Math.max(100, Math.min(2000, limit * 30)));
+    return rows.filter(row => !isTranscriptLine(row.instruction)).map(row => this.getTask(row.id)).filter(task => this._taskInScope(task)).slice(0, limit);
+  }
+
+  _taskInScope(task) { return !this._prefix() || this._prefix() === `@world:${Buffer.from(task.progress?.executionContext?.scope || task.progress?.scope || '').toString('base64url')}:`; }
+
+  getTask(id) { return this._hydrateTask(this.db.prepare('SELECT * FROM tasks WHERE id=?').get(id)); }
+
+  getLegacyBuildTasks(limit = 20) {
+    return this.db.prepare(`SELECT * FROM tasks WHERE json_array_length(json_extract(progress_json,'$.latestBlueprintTargets')) > 0
+      ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(limit).map(row => this._hydrateTask(row));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Prompt-to-Plan Cache (Fast local reuse with zero/minimal LLM calls)
+  // ---------------------------------------------------------------------------
+
+  _cacheScope() {
+    return this._prefix() || 'global';
+  }
+
+  saveCachedPromptPlan({ instruction, gameMode = 'survival', dimension = 'overworld', toolName, args }) {
+    const promptKey = normalizePromptCacheKey(instruction);
+    const cleanArgs = sanitizeCachedToolArgs(toolName, args);
+    if (!promptKey || !cleanArgs) return null;
+    const serialized = JSON.stringify(cleanArgs);
+    if (serialized.length > 8000) return null;
+    const now = nowIso();
+    const mode = String(gameMode || 'survival').toLowerCase();
+    const dim = String(dimension || 'overworld').toLowerCase();
+    this.db.prepare(`
+      INSERT INTO prompt_plan_cache (scope, prompt_key, instruction, game_mode, dimension, tool_name, args_json, hits, last_used_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+      ON CONFLICT(scope, prompt_key, game_mode, dimension) DO UPDATE SET
+        instruction = excluded.instruction,
+        tool_name = excluded.tool_name,
+        args_json = excluded.args_json,
+        last_used_at = excluded.last_used_at
+    `).run(this._cacheScope(), promptKey, String(instruction).slice(0, 240), mode, dim, toolName, serialized, now, now);
+    return { promptKey, toolName, args: cleanArgs };
+  }
+
+  getCachedPromptPlan({ instruction, gameMode = 'survival', dimension = 'overworld' }) {
+    const promptKey = normalizePromptCacheKey(instruction);
+    if (!promptKey) return null;
+    const mode = String(gameMode || 'survival').toLowerCase();
+    const dim = String(dimension || 'overworld').toLowerCase();
+    const row = this.db.prepare(`
+      SELECT id, tool_name, args_json, hits
+      FROM prompt_plan_cache
+      WHERE scope = ? AND prompt_key = ? AND game_mode = ? AND dimension = ?
+    `).get(this._cacheScope(), promptKey, mode, dim);
+    if (!row) return null;
+    this.db.prepare('UPDATE prompt_plan_cache SET hits = hits + 1, last_used_at = ? WHERE id = ?').run(nowIso(), row.id);
+    try {
+      return { toolName: row.tool_name, args: JSON.parse(row.args_json), hits: (row.hits || 0) + 1 };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  invalidateCachedPromptPlan({ instruction, gameMode = 'survival', dimension = 'overworld' }) {
+    const promptKey = normalizePromptCacheKey(instruction);
+    if (!promptKey) return;
+    const mode = String(gameMode || 'survival').toLowerCase();
+    const dim = String(dimension || 'overworld').toLowerCase();
+    this.db.prepare('DELETE FROM prompt_plan_cache WHERE scope = ? AND prompt_key = ? AND game_mode = ? AND dimension = ?')
+      .run(this._cacheScope(), promptKey, mode, dim);
   }
 
   // ---------------------------------------------------------------------------
@@ -468,12 +620,13 @@ class MemoryManager {
       return score;
     };
 
-    const base = this.getBaseLocation();
+    const savedBase = this.getBaseLocation();
+    const base = savedBase?.dimension === dimension ? savedBase : null;
 
     // Top 5 relevant locations
     const allLocations = this.db
-      .prepare('SELECT * FROM locations WHERE dimension = ? LIMIT 100')
-      .all(dimension);
+      .prepare('SELECT * FROM locations WHERE dimension = ? AND substr(name,1,?)=? LIMIT 100')
+      .all(dimension, this._prefix().length, this._prefix()).map(row => this._row(row));
     const locations = allLocations
       .map((loc) => {
         const dist = position ? distance3D(position, loc) : 100;
@@ -489,8 +642,8 @@ class MemoryManager {
     // Top 4 relevant chests
     const allChests = this.db
       .prepare('SELECT * FROM chests WHERE dimension = ? LIMIT 60')
-      .all(dimension)
-      .map((c) => ({ ...c, contents: JSON.parse(c.contents_json || '[]') }));
+      .all(this._key(dimension))
+      .map((c) => ({ ...this._row(c), contents: JSON.parse(c.contents_json || '[]') }));
     const chests = allChests
       .map((c) => {
         const contentsText = c.contents.map((i) => `${i.name} ${i.count}`).join(' ');
@@ -513,7 +666,7 @@ class MemoryManager {
     // Top 5 relevant resource deposits
     const allDeposits = this.db
       .prepare('SELECT * FROM resource_deposits WHERE dimension = ? AND depleted = 0 LIMIT 80')
-      .all(dimension);
+      .all(this._key(dimension)).map(row => this._row(row));
     const deposits = allDeposits
       .map((d) => {
         const dist = position ? distance3D(position, d) : 80;
@@ -525,7 +678,7 @@ class MemoryManager {
       .map(({ _score, ...rest }) => rest);
 
     // Top 6 relevant facts/preferences
-    const allFacts = this.db.prepare('SELECT * FROM facts ORDER BY importance DESC, updated_at DESC LIMIT 80').all();
+    const allFacts = this.db.prepare('SELECT * FROM facts WHERE substr(fact_key,1,?)=? ORDER BY importance DESC, updated_at DESC LIMIT 80').all(this._prefix().length, this._prefix()).map(row => this._row(row));
     const facts = allFacts
       .map((f) => ({
         topic: f.topic,
@@ -540,16 +693,21 @@ class MemoryManager {
 
     // Known recent players
     const players = this.db
-      .prepare('SELECT username, role, last_seen_at, last_x, last_y, last_z FROM players ORDER BY last_seen_at DESC LIMIT 6')
-      .all();
+      .prepare('SELECT username, role, last_seen_at, last_x, last_y, last_z FROM players WHERE substr(username,1,?)=? ORDER BY last_seen_at DESC LIMIT 6')
+      .all(this._prefix().length, this._prefix()).map(row => this._row(row));
 
-    // Recent tasks summary (last 3)
-    const recentTasks = this.getRecentTasks(3).map((t) => ({
+    // Twenty compact command outcomes, not raw conversations or full blueprints.
+    const mode = typeof stateSnapshot?.gameMode === 'number' ? ['survival', 'creative', 'adventure', 'spectator'][stateSnapshot.gameMode] : stateSnapshot?.gameMode;
+    const recentTasks = this.getRecentTasks(20).filter(t => !stateSnapshot || (t.progress?.executionContext?.dimension === dimension && t.progress.executionContext.gameMode === mode)).map((t) => ({
       id: t.id,
-      instruction: t.instruction,
+      instruction: t.instruction.slice(0, 180),
+      command: (t.progress?.command || t.progress?.resumeRequest || t.instruction).slice(0, 180),
       status: t.status,
-      resultSummary: t.resultSummary,
-      errorMessage: t.errorMessage,
+      resultSummary: t.resultSummary?.slice(0, 160),
+      errorMessage: t.errorMessage?.slice(0, 160),
+      lastTool: t.progress?.lastTool,
+      projectId: t.progress?.projectId,
+      site: t.progress?.selectedBuildSite ? Object.fromEntries(['originX', 'originY', 'originZ', 'width', 'length', 'height'].map(key => [key, t.progress.selectedBuildSite[key]])) : null,
     }));
 
     return {
@@ -560,6 +718,7 @@ class MemoryManager {
       facts,
       players,
       recentTasks,
+      projects: this.projects ? this.projects.recent(20).filter(project => project.dimension === dimension).slice(0, 5).map(project => this.projects.summary(project)) : [],
       ...(this.experienceBrain?.enabled ? { experienceBrain: this.experienceBrain.getRelevantContext({ query, position, dimension, stateSnapshot }) } : {}),
     };
   }

@@ -218,14 +218,14 @@ function createPerceptionTools({ config, memoryManager }) {
           centerX: { type: 'integer', description: 'Optional center X near target structure (defaults to bot X).' },
           centerY: { type: 'integer', description: 'Optional center Y near target structure (defaults to bot Y).' },
           centerZ: { type: 'integer', description: 'Optional center Z near target structure (defaults to bot Z).' },
-          searchRadius: { type: 'integer', minimum: 4, maximum: 24, default: 14 },
+          searchRadius: { type: 'integer', minimum: 4, maximum: 32, default: 14 },
           minX: { type: 'integer' },
           minY: { type: 'integer' },
           minZ: { type: 'integer' },
           maxX: { type: 'integer' },
           maxY: { type: 'integer' },
           maxZ: { type: 'integer' },
-          maxLayers: { type: 'integer', minimum: 1, maximum: 12, default: 8 },
+          maxLayers: { type: 'integer', minimum: 1, maximum: 24, default: 12 },
         },
         additionalProperties: false,
       },
@@ -265,7 +265,7 @@ function createPerceptionTools({ config, memoryManager }) {
           }
         }
 
-        for (const [min, max, limit] of [['minX', 'maxX', 24], ['minY', 'maxY', 16], ['minZ', 'maxZ', 24]]) {
+        for (const [min, max, limit] of [['minX', 'maxX', 36], ['minY', 'maxY', 24], ['minZ', 'maxZ', 36]]) {
           if (bounds[min] > bounds[max] || bounds[max] - bounds[min] + 1 > limit) {
             return {
               ok: false,
@@ -275,7 +275,7 @@ function createPerceptionTools({ config, memoryManager }) {
             };
           }
         }
-        const result = scanStructureRegion(bot, bounds, { maxLayers: args.maxLayers ?? 8 });
+        const result = scanStructureRegion(bot, bounds, { maxLayers: args.maxLayers ?? 12 });
         return {
           ...result,
           boundsSource: hasExplicitBounds ? 'explicit' : Object.keys(args).some((key) => /^(min|max)[XYZ]$/.test(key)) ? 'mixed' : 'detected',

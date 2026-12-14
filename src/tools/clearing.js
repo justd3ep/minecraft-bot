@@ -5,11 +5,13 @@ const { Vec3 } = require('vec3');
 const { isCreative } = require('../bot/creative');
 const { clearCreativeTargets } = require('../planning/creative-clear');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { projectsFor } = require('../memory/build-projects');
 
 const AXES = ['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'];
 const fixture = name => /(?:chest|barrel|furnace|smoker|crafting_table|anvil|enchanting_table|_bed|_sign|_door)/.test(name);
 
 function createClearingTools({ config, memoryManager, logger }) {
+  const projects = projectsFor(memoryManager, config);
   const plans = new Map();
   return [{
     name: 'clear_area', category: 'mining', timeoutMs: 180000,
@@ -50,6 +52,7 @@ function createClearingTools({ config, memoryManager, logger }) {
         if (plans.size >= 10) plans.delete(plans.keys().next().value);
         plans.set(plan.id, plan);
       }
+      const saved = projects?.register(task, bot, 'clear', { bounds: plan.bounds, onlyBlocks: plan.onlyBlocks, authorizedStructureBreak: plan.authorizedStructureBreak });
       const result = await clearCreativeTargets(bot, plan.targets, {
         config, memoryManager, logger, abortSignal, maxBlocks: args.maxBlocks || 512,
         durationMs: config?.safety?.creativeClearBatchDurationMs || 120000,
@@ -57,11 +60,12 @@ function createClearingTools({ config, memoryManager, logger }) {
         canBreak: block => !plan.authorizedStructureBreak && fixture(block.name) ? { allowed: false, reason: `Preserved station/fixture ${block.name}; explicit structure clearing authorization is required.` } : { allowed: true },
       });
       plan.totalCleared += result.clearedCount || 0;
+      if (saved) projects.update(saved.project.id, saved.component.id, result, task);
       if (task) {
         task.progress ||= {}; task.progress.clearAreaPlans ||= {};
         task.progress.clearAreaPlans[plan.id] = { bounds: plan.bounds, complete: result.complete, remainingBlocks: result.remainingBlocks };
       }
-      return { ...result, planId: plan.id, bounds: plan.bounds, totalCleared: plan.totalCleared,
+      return { ...result, ...(saved ? { projectId: saved.project.id } : {}), planId: plan.id, bounds: plan.bounds, totalCleared: plan.totalCleared,
         hint: result.complete ? 'All requested cells verified clear.' : result.status === 'in_progress' ? 'Continue clear_area with this same planId; do not select a new site or repeat per-block mine calls.' : 'Resolve the failed coordinates before resuming this plan.' };
     },
   }];

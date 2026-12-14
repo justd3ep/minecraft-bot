@@ -7,7 +7,7 @@ const { checkBlockBreakPermission } = require('../utils/safety');
 const { stopPathfinder } = require('../bot/plugins');
 const { equipBestToolForBlock } = require('../tools/mining');
 const { summarizeInventory } = require('../tools/inventory');
-const { isCreative, ensureBuildItem, reachBuildTarget } = require('../bot/creative');
+const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak, listExposedNeighbors } = require('../bot/creative');
 const { clearCreativeTargets } = require('./creative-clear');
 
 const PASSABLE_REPLACEABLE = new Set([
@@ -1072,6 +1072,24 @@ async function executeStructureEdits(
       authorizedStructureBreak: block => authorizedStructureBreak || TERRAIN_DEBRIS_BLOCKS.has(block.name) || PASSABLE_REPLACEABLE.has(block.name),
       canBreak: block => isUtilityOrStationBlock(block.name) && !authorizedStructureBreak
         ? { allowed: false, reason: `Protected station ${block.name}` } : { allowed: true },
+      exposeTarget: async (targetBot, targetPos) => {
+        for (const n of listExposedNeighbors(targetBot, targetPos)) {
+          if (!TERRAIN_DEBRIS_BLOCKS.has(n.block.name) && !PASSABLE_REPLACEABLE.has(n.block.name)) continue;
+          if (isUtilityOrStationBlock(n.block.name)) continue;
+          const perm = checkBlockBreakPermission(targetBot, n.block, config, memoryManager);
+          if (!perm.allowed) continue;
+          try {
+            await reachBuildTarget(targetBot, n.pos, { config, abortSignal });
+            await prepareCreativeBreak(targetBot);
+            const oldName = n.block.name;
+            await targetBot.dig(n.block, true);
+            if (targetBot.blockAt(n.pos)?.name !== oldName) return true;
+          } catch (_err) {
+            // Try next natural access blocker
+          }
+        }
+        return false;
+      },
     });
     clearedCount = sweep.clearedCount;
     clearSkipped = sweep.alreadyClear;

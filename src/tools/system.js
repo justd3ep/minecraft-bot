@@ -30,6 +30,8 @@ function compactStepResult(res) {
     'remainingBlocks',
     'complete',
     'planId',
+    'projectId',
+    'pendingComponents',
     'mode',
     'buildable',
     'conflictCount',
@@ -226,6 +228,7 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
           query,
           position: bot?.entity?.position || null,
           dimension: bot?.game?.dimension || 'overworld',
+          stateSnapshot: bot ? { gameMode: bot.game?.gameMode } : null,
         });
         return {
           ok: true,

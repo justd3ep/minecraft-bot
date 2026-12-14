@@ -325,7 +325,7 @@ class BlueprintEngine {
   /**
    * Inspect a world area starting at origin for hazards, terrain, and protected zones.
    */
-  static inspectBuildArea(bot, origin, blueprint, { memoryManager } = {}) {
+  static inspectBuildArea(bot, origin, blueprint, { memoryManager, allowedProtectionNames = [] } = {}) {
     const start = new Vec3(Math.floor(origin.x), Math.floor(origin.y), Math.floor(origin.z));
     const dims = blueprint.dimensions || _computeBounds(blueprint.blocks || []);
 
@@ -347,7 +347,7 @@ class BlueprintEngine {
         for (let y = 0; y < dims.height; y++) {
           const p = start.offset(x, y, z);
           if (memoryManager) {
-            const check = memoryManager.isProtectedPosition(p);
+            const check = memoryManager.isProtectedPosition(p, bot.game?.dimension || 'overworld', { ignoredZoneNames: allowedProtectionNames });
             if (check.protected && !protectedHit) {
               protectedHit = { pos: { x: p.x, y: p.y, z: p.z }, reason: check.reason };
             }
@@ -436,17 +436,13 @@ class BlueprintEngine {
         unsupported: [...new Set(unsupported.map(s => s.block))] };
     }
 
+    const plannedKeys = new Set(ordered.map(s => `${start.x + s.dx},${start.y + s.dy},${start.z + s.dz}`));
     // Place supported cells first, revisiting overhangs once their neighbours exist.
     const pending = [...ordered];
+    const deferredReach = new Set();
     while (pending.length) {
       if (placed >= maxPlacements || Date.now() >= deadline) { pauseReason = 'BATCH_LIMIT'; break; }
-      const readyIndex = pending.findIndex(candidate => {
-        const pos = start.offset(candidate.dx, candidate.dy, candidate.dz);
-        return (
-          matchesBlock(bot.blockAt(pos), candidate, { ignoreProperties: survivalBestEffort }) ||
-          Boolean(findReferenceBlock(bot, pos, candidate.properties))
-        );
-      });
+      const readyIndex = chooseNextPendingIndex(bot, start, pending, plannedKeys, survivalBestEffort);
       const [step] = pending.splice(readyIndex < 0 ? 0 : readyIndex, 1);
       if (abortSignal?.aborted) {
         stopPathfinder(bot);
@@ -463,7 +459,7 @@ class BlueprintEngine {
       const targetPos = start.offset(step.dx, step.dy, step.dz);
       const existing = bot.blockAt(targetPos);
 
-      if (matchesBlock(existing, step, { ignoreProperties: survivalBestEffort })) {
+      if (matchesBlock(existing, step, { ignoreProperties: survivalBestEffort, placement: true })) {
         alreadyCorrect += 1;
         continue;
       }
@@ -493,110 +489,180 @@ class BlueprintEngine {
       }
 
       const properties = step.properties || parseProperties(step.rawBlockState);
-      const preRef = findReferenceBlock(bot, targetPos, properties);
-      const withinPreReach = preRef ? clickWithinReach(bot, preRef.referenceBlock, preRef.faceVector) : false;
+      let preRef = findReferenceBlock(bot, targetPos, properties);
+      const stepKey = `${step.dx},${step.dy},${step.dz}`;
+      let placedScaffoldPos = null;
+      let scaffoldPlan = null;
 
-      // Move within placement range (and eye-to-click reach) with bounded timeout
-      const dist = bot.entity.position.distanceTo(targetPos);
-      if (isCreative(bot)) {
-        try { await reachBuildTarget(bot, targetPos, { ...preRef, abortSignal, config }); }
-        catch (err) {
-          failed.push({ pos: targetPos, block: step.block, reason: err.message });
-          pauseReason = err.code || 'BUILD_UNREACHABLE'; break;
+      // Never fly across the structure to a floating block without an adjacent support face; auto-scaffold if possible.
+      if (!preRef) {
+        scaffoldPlan = findTempScaffoldCandidate(bot, targetPos, properties, plannedKeys);
+        if (!scaffoldPlan) {
+          if (!deferredReach.has(stepKey) && pending.length > 0) {
+            deferredReach.add(stepKey);
+            pending.push(step);
+            continue;
+          }
+          failed.push({ pos: targetPos, block: step.block, reason: 'No adjacent solid reference block' });
+          continue;
         }
-      } else if (bot.pathfinder?.goto && (dist > 4.2 || dist < 1.3 || !withinPreReach)) {
-        let navTimer = null;
+        const scaffoldRemainingMs = deadline - Date.now();
+        if (scaffoldRemainingMs < 2000) { pauseReason = 'BATCH_LIMIT'; break; }
+        const scaffoldItem = await chooseTempScaffoldItem(bot, pending, { abortSignal, config });
+        if (!scaffoldItem) {
+          if (!deferredReach.has(stepKey) && pending.length > 0) {
+            deferredReach.add(stepKey);
+            pending.push(step);
+            continue;
+          }
+          failed.push({ pos: targetPos, block: step.block, reason: 'No adjacent solid reference block' });
+          continue;
+        }
         try {
-          await Promise.race([
-            bot.pathfinder.goto(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2)),
-            new Promise((_, reject) => {
-              navTimer = setTimeout(() => reject(new Error('Build step nav timed out')), 5000);
-            }),
-          ]);
-        } catch (_navErr) {
-          stopPathfinder(bot);
-        } finally {
-          if (navTimer) clearTimeout(navTimer);
+          await moveIntoBuildReach(bot, scaffoldPlan.pos, scaffoldPlan.ref, { abortSignal, config, timeoutMs: Math.min(config?.safety?.toolExecutionTimeoutMs || 15000, scaffoldRemainingMs) });
+          await bot.equip(scaffoldItem, 'hand');
+          await bot.placeBlock(scaffoldPlan.ref.referenceBlock, scaffoldPlan.ref.faceVector);
+          const placedScaffold = bot.blockAt(scaffoldPlan.pos);
+          if (placedScaffold && placedScaffold.boundingBox === 'block') {
+            placedScaffoldPos = scaffoldPlan.pos;
+            preRef = findReferenceBlock(bot, targetPos, properties);
+          }
+        } catch (_scaffoldErr) {
+          const checkBlk = bot.blockAt(scaffoldPlan.pos);
+          if (checkBlk && checkBlk.boundingBox === 'block') {
+            placedScaffoldPos = scaffoldPlan.pos;
+          }
         }
-      }
-
-      // If bot is standing inside the target block, step away first
-      const botFeet = bot.entity.position.floored();
-      if (
-        bot.pathfinder?.goto &&
-        botFeet.x === targetPos.x &&
-        (botFeet.y === targetPos.y || botFeet.y + 1 === targetPos.y) &&
-        botFeet.z === targetPos.z
-      ) {
-        let stepTimer = null;
-        try {
-          await Promise.race([
-            bot.pathfinder.goto(new goals.GoalNear(targetPos.x + 2, targetPos.y, targetPos.z + 2, 1)),
-            new Promise((_, reject) => {
-              stepTimer = setTimeout(() => reject(new Error('Step-out timed out')), 3500);
-            }),
-          ]);
-        } catch (_err) {
-          stopPathfinder(bot);
-        } finally {
-          if (stepTimer) clearTimeout(stepTimer);
+        if (!preRef) {
+          if (placedScaffoldPos) await removeTempScaffold(bot, placedScaffoldPos);
+          if (!deferredReach.has(stepKey) && pending.length > 0) {
+            deferredReach.add(stepKey);
+            pending.push(step);
+            continue;
+          }
+          failed.push({ pos: targetPos, block: step.block, reason: 'No adjacent solid reference block' });
+          continue;
         }
-      }
-
-      const ref = findReferenceBlock(bot, targetPos, properties);
-      if (!ref) {
-        failed.push({ pos: targetPos, block: step.block, reason: 'No adjacent solid reference block' });
-        continue;
-      }
-      if (!clickWithinReach(bot, ref.referenceBlock, ref.faceVector)) {
-        failed.push({ pos: targetPos, block: step.block, reason: 'Out of reach after navigation; no placement sent' });
-        pauseReason = 'BUILD_UNREACHABLE'; break;
       }
 
       try {
-        if (abortSignal?.aborted) {
-          stopPathfinder(bot);
-          return { ok: false, errorCode: 'CANCELLED', placed, alreadyCorrect };
-        }
-        await buildSleep(Math.max(0, lastPlacementAt + delayMs - Date.now()), abortSignal);
-        if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', placed, alreadyCorrect, changes };
-        // Live servers reject block placement onto non-replaceable plants/flowers or tall grass; clear foliage first.
-        const currentExisting = bot.blockAt(targetPos);
-        if (
-          currentExisting &&
-          isReplaceableGroundCover(currentExisting) &&
-          typeof bot.dig === 'function' &&
-          config?.safety?.allowBlockBreaking !== false
-        ) {
+        const withinPreReach = preRef ? clickWithinReach(bot, preRef.referenceBlock, preRef.faceVector) : false;
+
+        // Move within placement range (and eye-to-click reach) with bounded timeout
+        const dist = bot.entity.position.distanceTo(targetPos);
+        if (isCreative(bot)) {
+          const remainingBatchMs = deadline - Date.now();
+          if (remainingBatchMs < 1500) { pauseReason = 'BATCH_LIMIT'; break; }
+          const stepTimeoutMs = Math.min(config?.safety?.toolExecutionTimeoutMs || 15000, remainingBatchMs);
+          try { await reachBuildTarget(bot, targetPos, { ...preRef, abortSignal, config, timeoutMs: stepTimeoutMs }); }
+          catch (err) {
+            if (!abortSignal?.aborted && ['FLIGHT_BLOCKED', 'FLIGHT_TIMEOUT', 'FLIGHT_NOT_VERIFIED', 'BUILD_UNREACHABLE'].includes(err.code) && !deferredReach.has(stepKey) && pending.length > 0) {
+              deferredReach.add(stepKey);
+              pending.push(step);
+              continue;
+            }
+            failed.push({ pos: targetPos, block: step.block, reason: err.message });
+            pauseReason = err.code || 'BUILD_UNREACHABLE'; break;
+          }
+        } else if (bot.pathfinder?.goto && (dist > 4.2 || dist < 1.3 || !withinPreReach)) {
+          let navTimer = null;
           try {
-            await prepareCreativeBreak(bot);
-            await bot.dig(currentExisting);
-          } catch (_digErr) {
-            // Continue; placeBlock may still overwrite thin snow/short grass
+            await Promise.race([
+              bot.pathfinder.goto(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2)),
+              new Promise((_, reject) => {
+                navTimer = setTimeout(() => reject(new Error('Build step nav timed out')), 5000);
+              }),
+            ]);
+          } catch (_navErr) {
+            stopPathfinder(bot);
+          } finally {
+            if (navTimer) clearTimeout(navTimer);
           }
         }
-        await bot.equip(item, 'hand');
-        const before = snapshotBlock(bot.blockAt(targetPos));
-        for (let retry = 0; retry < 2; retry++) {
-          if (abortSignal?.aborted) break;
-          attempts++;
-          let placementError;
-          try { await placeWithState(bot, ref.referenceBlock, ref.faceVector, step, properties); }
-          catch (err) { placementError = err; }
-          lastPlacementAt = Date.now();
-          const actual = bot.blockAt(targetPos);
-          if (actual && actual.name !== before?.name) changes.push({ position: { x: targetPos.x, y: targetPos.y, z: targetPos.z }, before, after: snapshotBlock(actual) });
-          if (matchesBlock(actual, step, { ignoreProperties: survivalBestEffort })) { placed++; break; }
-          if (actual && !['air', 'cave_air', 'void_air'].includes(actual.name)) throw new Error('Placed state differs from schematic; paused without replacing it');
-          if (retry === 1) throw placementError || new Error('Server did not confirm the requested block');
-          await buildSleep(Math.max(delayMs, 100), abortSignal);
+
+        // If bot is standing inside the target block, step away first
+        const botFeet = bot.entity.position.floored();
+        if (
+          bot.pathfinder?.goto &&
+          botFeet.x === targetPos.x &&
+          (botFeet.y === targetPos.y || botFeet.y + 1 === targetPos.y) &&
+          botFeet.z === targetPos.z
+        ) {
+          let stepTimer = null;
+          try {
+            await Promise.race([
+              bot.pathfinder.goto(new goals.GoalNear(targetPos.x + 2, targetPos.y, targetPos.z + 2, 1)),
+              new Promise((_, reject) => {
+                stepTimer = setTimeout(() => reject(new Error('Step-out timed out')), 3500);
+              }),
+            ]);
+          } catch (_err) {
+            stopPathfinder(bot);
+          } finally {
+            if (stepTimer) clearTimeout(stepTimer);
+          }
         }
-      } catch (err) {
-        failed.push({ pos: targetPos, block: step.block, reason: err.message });
-        pauseReason = 'PLACEMENT_NOT_VERIFIED'; break;
+
+        const ref = findReferenceBlock(bot, targetPos, properties);
+        if (!ref) {
+          failed.push({ pos: targetPos, block: step.block, reason: 'No adjacent solid reference block' });
+          continue;
+        }
+        if (!clickWithinReach(bot, ref.referenceBlock, ref.faceVector)) {
+          failed.push({ pos: targetPos, block: step.block, reason: 'Out of reach after navigation; no placement sent' });
+          pauseReason = 'BUILD_UNREACHABLE'; break;
+        }
+
+        try {
+          if (abortSignal?.aborted) {
+            stopPathfinder(bot);
+            return { ok: false, errorCode: 'CANCELLED', placed, alreadyCorrect };
+          }
+          await buildSleep(Math.max(0, lastPlacementAt + delayMs - Date.now()), abortSignal);
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', placed, alreadyCorrect, changes };
+          // Live servers reject block placement onto non-replaceable plants/flowers or tall grass; clear foliage first.
+          const currentExisting = bot.blockAt(targetPos);
+          if (
+            currentExisting &&
+            isReplaceableGroundCover(currentExisting) &&
+            typeof bot.dig === 'function' &&
+            config?.safety?.allowBlockBreaking !== false
+          ) {
+            try {
+              await prepareCreativeBreak(bot);
+              await bot.dig(currentExisting);
+            } catch (_digErr) {
+              // Continue; placeBlock may still overwrite thin snow/short grass
+            }
+          }
+          await bot.equip(item, 'hand');
+          const before = snapshotBlock(bot.blockAt(targetPos));
+          for (let retry = 0; retry < 2; retry++) {
+            if (abortSignal?.aborted) break;
+            attempts++;
+            let placementError;
+            try { await placeWithState(bot, ref.referenceBlock, ref.faceVector, step, properties, { abortSignal }); }
+            catch (err) { placementError = err; }
+            lastPlacementAt = Date.now();
+            const actual = bot.blockAt(targetPos);
+            if (actual && actual.name !== before?.name) changes.push({ position: { x: targetPos.x, y: targetPos.y, z: targetPos.z }, before, after: snapshotBlock(actual) });
+            if (matchesBlock(actual, step, { ignoreProperties: survivalBestEffort, placement: true })) { placed++; break; }
+            if (actual && !['air', 'cave_air', 'void_air'].includes(actual.name)) throw new Error('Placed state differs from schematic; paused without replacing it');
+            if (retry === 1) throw placementError || new Error('Server did not confirm the requested block');
+            await buildSleep(Math.max(delayMs, 100), abortSignal);
+          }
+        } catch (err) {
+          failed.push({ pos: targetPos, block: step.block, expected: { ...properties }, actual: snapshotBlock(bot.blockAt(targetPos)), reason: err.message });
+          pauseReason = 'PLACEMENT_NOT_VERIFIED'; break;
+        }
+      } finally {
+        if (placedScaffoldPos) await removeTempScaffold(bot, placedScaffoldPos);
       }
     }
 
+    // Neighbor packets can follow the placement acknowledgement. Allow them to
+    // settle before exact final-state verification, never before every stair.
+    if (placed > 0 && ordered.some(step => /(?:_stairs|_fence|_pane|_wall)$/.test(step.block) || step.block === 'iron_bars')) await buildSleep(100, abortSignal);
     // Verify placed blocks & register structure protection
     let verifiedCount = 0;
     for (const step of ordered) {
@@ -604,6 +670,9 @@ class BlueprintEngine {
       const blk = bot.blockAt(targetPos);
       if (matchesBlock(blk, step, { ignoreProperties: survivalBestEffort })) {
         verifiedCount += 1;
+      } else if (!pending.length && failed.length < 5 && !survivalBestEffort && matchesBlock(blk, step, { placement: true })) {
+        failed.push({ pos: targetPos, block: step.block, expected: step.properties || parseProperties(step.rawBlockState), actual: snapshotBlock(blk), reason: 'Neighbor-dependent state did not match after all placement dependencies were processed. Do not mine and replace this correctly oriented block.' });
+        pauseReason ||= 'NEIGHBOR_STATE_MISMATCH';
       }
     }
 
@@ -639,14 +708,154 @@ class BlueprintEngine {
         : {}),
       blueprint: blueprint.name,
       origin: { x: start.x, y: start.y, z: start.z },
+      bounds: {
+        minX: start.x,
+        minY: start.y,
+        minZ: start.z,
+        maxX: start.x + (blueprint.dimensions || _computeBounds(blueprint.blocks)).width - 1,
+        maxY: start.y + (blueprint.dimensions || _computeBounds(blueprint.blocks)).height - 1,
+        maxZ: start.z + (blueprint.dimensions || _computeBounds(blueprint.blocks)).length - 1,
+      },
       totalPlanned: ordered.length,
       placed,
       alreadyCorrect,
       verifiedCount,
       failedCount: failed.length,
-      failedSample: failed.slice(0, 5),
+      failedSample: failed.slice(0, 20),
     };
   }
+}
+
+const SCAFFOLD_ITEMS = ['cobblestone', 'dirt', 'stone', 'netherrack', 'andesite', 'diorite', 'granite', 'oak_planks'];
+
+function findTempScaffoldCandidate(bot, targetPos, properties, plannedKeys) {
+  const preferTop = properties?.half === 'top' || properties?.type === 'top';
+  const dirs = preferTop
+    ? [new Vec3(0, 1, 0), new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1), new Vec3(0, -1, 0)]
+    : [new Vec3(0, -1, 0), new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1), new Vec3(0, 1, 0)];
+  const botFeet = bot.entity?.position?.floored?.();
+  for (const preferUnplanned of [true, false]) {
+    for (const dir of dirs) {
+      const pos = targetPos.plus(dir);
+      const isPlanned = plannedKeys?.has(`${pos.x},${pos.y},${pos.z}`);
+      if (preferUnplanned && isPlanned) continue;
+      if (botFeet && botFeet.x === pos.x && botFeet.z === pos.z && (pos.y === botFeet.y || pos.y === botFeet.y + 1)) continue;
+      const blk = bot.blockAt(pos);
+      if (!blk || !['air', 'cave_air', 'void_air'].includes(blk.name)) continue;
+      const ref = findReferenceBlock(bot, pos, null);
+      if (ref) return { pos, ref };
+    }
+  }
+  return null;
+}
+
+async function chooseTempScaffoldItem(bot, pending, { abortSignal, config } = {}) {
+  if (isCreative(bot)) {
+    for (const candidate of ['cobblestone', 'dirt']) {
+      try {
+        const item = await ensureBuildItem(bot, candidate, { abortSignal });
+        if (item) return item;
+      } catch (_err) {
+        // Try next creative block
+      }
+    }
+    return null;
+  }
+  if (config?.safety?.allowBlockBreaking === false || typeof bot.dig !== 'function') return null;
+  const needed = {};
+  for (const s of pending) {
+    const key = normalizeMinecraftName(s.item || s.block);
+    needed[key] = (needed[key] || 0) + 1;
+  }
+  const items = bot.inventory?.items?.() || [];
+  for (const name of SCAFFOLD_ITEMS) {
+    const total = items.filter(i => normalizeMinecraftName(i.name) === name).reduce((sum, i) => sum + (i.count || 0), 0);
+    if (total > (needed[name] || 0)) {
+      return items.find(i => normalizeMinecraftName(i.name) === name && i.count > 0) || null;
+    }
+  }
+  return null;
+}
+
+async function moveIntoBuildReach(bot, targetPos, ref, { abortSignal, config, timeoutMs } = {}) {
+  if (clickWithinReach(bot, ref.referenceBlock, ref.faceVector)) return;
+  if (isCreative(bot)) {
+    await reachBuildTarget(bot, targetPos, { ...ref, abortSignal, config, timeoutMs });
+    return;
+  }
+  if (bot.pathfinder?.goto) {
+    let navTimer = null;
+    try {
+      await Promise.race([
+        bot.pathfinder.goto(new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2)),
+        new Promise((_, reject) => { navTimer = setTimeout(() => reject(new Error('Scaffold nav timed out')), 5000); }),
+      ]);
+    } catch (_err) {
+      stopPathfinder(bot);
+    } finally {
+      if (navTimer) clearTimeout(navTimer);
+    }
+  }
+}
+
+async function removeTempScaffold(bot, scaffoldPos) {
+  if (!bot || typeof bot.dig !== 'function') return;
+  try {
+    const blk = bot.blockAt(scaffoldPos);
+    if (!blk || ['air', 'cave_air', 'void_air'].includes(blk.name)) return;
+    if (isCreative(bot)) await prepareCreativeBreak(bot);
+    await bot.dig(blk);
+  } catch (_err) {
+    // Best-effort cleanup of internal temporary scaffold
+  }
+}
+
+function chooseNextPendingIndex(bot, start, pending, plannedKeys, survivalBestEffort) {
+  if (!pending.length) return -1;
+  const botPos = bot.entity?.position;
+  let naturalFirstIdx = -1;
+  let naturalFirstDistSq = Infinity;
+  let naturalFirstPhase = Infinity;
+  let naturalFirstLayer = Infinity;
+  let nearbyIdx = -1;
+  let nearbyDistSq = Infinity;
+  let scaffoldFirstIdx = -1;
+
+  for (let i = 0; i < pending.length; i++) {
+    const step = pending[i];
+    const pos = start.offset(step.dx, step.dy, step.dz);
+    if (matchesBlock(bot.blockAt(pos), step, { ignoreProperties: survivalBestEffort, placement: true })) {
+      return i; // Consume already-placed blocks first at zero movement cost
+    }
+    const props = step.properties || parseProperties(step.rawBlockState);
+    if (findReferenceBlock(bot, pos, props)) {
+      const distSq = botPos ? botPos.distanceSquared(pos.offset(0.5, 0.5, 0.5)) : i;
+      const phase = /(^|_)chain$/.test(step.block) ? 100 : (step.phase || 0);
+      if (naturalFirstIdx < 0) {
+        naturalFirstIdx = i;
+        naturalFirstDistSq = distSq;
+        naturalFirstPhase = phase;
+        naturalFirstLayer = step.dy;
+      } else if (
+        naturalFirstDistSq > 5.5 * 5.5 &&
+        phase === naturalFirstPhase &&
+        step.dy === naturalFirstLayer &&
+        distSq <= 4.5 * 4.5 &&
+        distSq < nearbyDistSq
+      ) {
+        nearbyIdx = i;
+        nearbyDistSq = distSq;
+      }
+      continue;
+    }
+    if (scaffoldFirstIdx < 0 && findTempScaffoldCandidate(bot, pos, props, plannedKeys)) {
+      scaffoldFirstIdx = i;
+    }
+  }
+
+  if (nearbyIdx >= 0) return nearbyIdx;
+  if (naturalFirstIdx >= 0) return naturalFirstIdx;
+  return scaffoldFirstIdx;
 }
 
 function findBlockItemInInventory(bot, blockName) {
