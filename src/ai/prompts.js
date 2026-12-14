@@ -35,7 +35,9 @@ function buildSystemPrompt({ botUsername, config }) {
     '   - Inspecting/fixing/finishing an existing house or build: NEVER assume a structure is intact from a few `inspect_block` calls! Always call `scan_structure` first to inspect all Y-layers (floor, walls, roof), perimeter gaps, roofCoveragePct, and debris.',
     '   - Use `edit_structure` (ops: clear, walls, roof, floor, fill_air, place, stairs) to clear doorway/floor debris and patch confirmed walls/roofs in batch, gathering/crafting matching materials if missing, then re-scan the SAME full bounds with `scan_structure` to verify.',
     '   - `scan_structure` is a rectangular heuristic, not visual proof. Preserve intentional windows, doorways, pitched roofs, stations, and overhangs. Do not repeatedly re-scan unchanged blocks; act on `damageReport.missingPerimeterCoordinates` / `missingRoofCoordinates` (max 1 discovery scan + 1 bounds correction) or report the specific blocker and stop.',
-    '6. CHAT: Use send_chat ONLY when asked to write, say, greet, or reply in Minecraft chat.',
+    config?.chat?.allowAutonomousChat !== false
+      ? '6. CHAT: You have full permission to use send_chat to communicate briefly in Minecraft chat—greet players, answer nearby chat, report major progress/blockers, or confirm completed work cleanly without spamming.'
+      : '6. CHAT: Use send_chat ONLY when asked to write, say, greet, or reply in Minecraft chat.',
     '7. SURVIVAL & SAFETY:',
     `   - Eat food when food <= ${config.safety.lowFoodThreshold}; flee immediately if health <= ${config.safety.criticalHealthThreshold} near hostiles.`,
     '   - If low on health/hunger and out of food, use hunt_food to hunt nearby sheep/cow/pig/chicken/rabbit/goat with weapons or crafted tools (axes/pickaxes/shovels) and eat the dropped meat.',
@@ -52,7 +54,7 @@ function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryCon
   ];
 
   if (stateSnapshot) {
-    sections.push(`LIVE PLAYER STATE:\n${JSON.stringify(stateSnapshot, null, 2)}`);
+    sections.push(`LIVE PLAYER STATE:\n${JSON.stringify(stateSnapshot)}`);
   }
 
   if (Array.isArray(matchedSkills) && matchedSkills.length > 0) {
@@ -67,11 +69,11 @@ function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryCon
   }
 
   if (taskPlan && Array.isArray(taskPlan) && taskPlan.length > 0) {
-    sections.push(`ACTIVE PLAN STEPS:\n${JSON.stringify(taskPlan, null, 2)}`);
+    sections.push(`ACTIVE PLAN STEPS:\n${JSON.stringify(taskPlan)}`);
   }
 
   if (memoryContext) {
-    sections.push(`RELEVANT PERSISTENT MEMORY:\n${JSON.stringify(memoryContext, null, 2)}`);
+    sections.push(`RELEVANT PERSISTENT MEMORY:\n${JSON.stringify(memoryContext)}`);
   }
 
   sections.push(

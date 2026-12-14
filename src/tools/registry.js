@@ -13,6 +13,7 @@ class ToolRegistry {
     this.logger = logger;
     this.brain = brain;
     this.tools = new Map();
+    this._openAIToolsCache = new Map();
   }
 
   register(toolDef) {
@@ -35,6 +36,7 @@ class ToolRegistry {
       requiresBot: toolDef.requiresBot !== false,
       execute: toolDef.execute,
     });
+    this._openAIToolsCache.clear();
   }
 
   registerMany(toolDefs) {
@@ -64,12 +66,19 @@ class ToolRegistry {
    * Export tools in OpenAI/OpenRouter chat-completions function calling format.
    */
   toOpenAITools(categories = null) {
+    const cacheKey = Array.isArray(categories) && categories.length > 0
+      ? [...new Set(categories)].sort().join(',')
+      : '__ALL__';
+    if (this._openAIToolsCache.has(cacheKey)) {
+      return this._openAIToolsCache.get(cacheKey);
+    }
+
     const defs = Array.from(this.tools.values());
     const filtered = Array.isArray(categories) && categories.length > 0
       ? defs.filter((t) => categories.includes(t.category))
       : defs;
 
-    return filtered.map((t) => ({
+    const exported = filtered.map((t) => ({
       type: 'function',
       function: {
         name: t.name,
@@ -77,6 +86,8 @@ class ToolRegistry {
         parameters: t.parameters,
       },
     }));
+    this._openAIToolsCache.set(cacheKey, exported);
+    return exported;
   }
 
   /**

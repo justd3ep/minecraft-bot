@@ -824,6 +824,31 @@ class OpenRouterClient {
       clearTimeout(timer);
     }
   }
+
+  /**
+   * Warm up HTTP/TLS keep-alive socket for the active LLM provider in the background
+   * without consuming tokens or failing startup if offline.
+   */
+  async warmup() {
+    const providerCfg = this.getProviderConfig();
+    if (!providerCfg?.apiKey || !providerCfg?.baseUrl) return false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      await this.fetch(`${providerCfg.baseUrl}/models`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${providerCfg.apiKey}`,
+        },
+        signal: controller.signal,
+      });
+      return true;
+    } catch (_err) {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 module.exports = {

@@ -189,15 +189,26 @@ class SkillLoader {
     return discovered;
   }
 
+  preload() {
+    this._preloadedAt = Date.now();
+    return this.reloadIfChanged(true);
+  }
+
   reloadIfChanged(force = false) {
     if (!this.enabled) {
       this._skills = [];
       return this._skills;
     }
 
+    const now = Date.now();
+    if (!force && this._skills?.length > 0 && this._preloadedAt && now - this._preloadedAt < 5000) {
+      return this._skills;
+    }
+
     const files = this._discoverSkillFiles();
     const fingerprint = files.map((f) => `${f.filePath}:${f.mtimeMs}`).join('|');
     if (!force && fingerprint === this._lastFingerprint) {
+      this._preloadedAt = now;
       return this._skills;
     }
 
@@ -219,6 +230,7 @@ class SkillLoader {
     }
 
     this._lastFingerprint = fingerprint;
+    this._preloadedAt = now;
     this._skills = loaded;
     return this._skills;
   }

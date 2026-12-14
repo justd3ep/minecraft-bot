@@ -15,7 +15,7 @@ const ACKNOWLEDGEMENT_PATTERN =
   /^(?:thanks|thank you|thx|ty|np|nice|cool|awesome|great|good job|gj|wp|lol|lmao|haha|hehe|omg|bruh|oof|rip|ok|okay|alright|sure|yep|yeah|yes|no|nope|nah|same|agreed|fair enough)[\s!.?,]*$/i;
 
 const DIRECT_ACTION_VERB_PATTERN =
-  /^(?:mine|dig|collect|gather|chop|cut|harvest|plant|replant|farm|build|construct|rebuild|fix|repair|patch|restore|finish|craft|smelt|cook|place|put|add|install|extend|expand|upgrade|clear|flatten|excavate|explore|walk|move|run|head|go|return|come|follow|lead|escort|find|search|locate|hunt|kill|slay|attack|fight|defend|guard|protect|deposit|store|drop|give|toss|throw|equip|wear|eat|sleep|sort|open|use|resume|continue|restart)\b/i;
+  /^(?:mine|dig|collect|gather|chop|cut|harvest|plant|replant|farm|build|construct|rebuild|fix|repair|patch|restore|finish|craft|smelt|cook|place|put|add|install|extend|expand|upgrade|clear|flatten|excavate|explore|walk|move|run|head|go|return|come|follow|lead|escort|find|search|locate|hunt|kill|slay|attack|fight|defend|guard|protect|deposit|store|drop|give|toss|throw|equip|wear|eat|sleep|sort|open|use|resume|continue|restart|beat|get|grab|acquire|obtain|prepare|prep|survive|speedrun|complete|win|enter|reach|travel|brew|enchant|trade|barter|raid|loot|breed|tame|fish|shear|light|ignite|gear|heal|escape)\b/i;
 
 const POLITE_REQUEST_PREFIX =
   /^(?:(?:hi|hey|hello|yo|hiya|heya|sup|bro|mate|dude|please|pls|plz|kindly)\s+)*(?:(?:can|could|would|will)\s+you\s+|help\s+me\s+|i\s+need\s+you\s+to\s+|go\s+ahead\s+and\s+)?(.+)$/i;
@@ -28,6 +28,9 @@ const GAMEPLAY_MAKE_OBJECT =
 
 const CONVERSATIONAL_START_PATTERN =
   /^(?:hi|hey|hello|yo|hiya|heya|sup|wassup|what'?s up|wsg|howdy|good\s+(?:morning|afternoon|evening|night)|morning|evening|bro|mate|dude|buddy|friend|thanks|thank you|thx|ty|nice|cool|awesome|great|lol|lmao|haha|omg|wtf|bruh|oof|rip|ok|okay|alright|sure|yep|yeah|yes|no|nope|nah|maybe|really|wait|who|what|what'?s|whats|where|where'?s|wheres|when|why|how|how'?s|hows|are|am|is|was|were|do|did|does|have|has|had|can\s+we|could\s+we|should\s+we|tell\s+me|explain|describe|remember)\b/i;
+
+const CASUAL_OBSERVATION_OR_BANTER =
+  /^(?:i\s+(?:am|feel|like|love|hate|think|hope|miss|saw|heard|have|'m|'ve)|you\s+(?:look|seem|are|re|'re|did|rock|suck)|that(?:'s|\s+is|\s+was)|this\s+(?:is|looks)|we\s+(?:are|did)|it(?:'s|\s+is)\s+|let'?s\s+(?:chat|talk)|talk\s+to\s+me|chat\s+with\s+me|say\s+something|no\s+way|gg|wdym|idk|oh\s+|ahh|haha)\b/i;
 
 const CONVERSATIONAL_QUESTION_ABOUT_BOT =
   /^(?:(?:can|could|would|will)\s+you\s+(?:hear|see|talk|chat|speak|tell|explain|answer|remember|understand|read|laugh|chill|hang\s+out))\b/i;
@@ -45,10 +48,11 @@ function startsWithActionClause(clause) {
   if (GAMEPLAY_MAKE_OBJECT.test(trimmed)) return true;
 
   if (DIRECT_ACTION_VERB_PATTERN.test(trimmed)) {
-    // Disambiguate "use schematic" vs conversational "use your brain" or "go on"
-    if (/^go\s+ahead(?:\s+and\s+(?:chat|talk|tell|answer))?/i.test(trimmed) && !/\b(?:to|mine|build|fix|collect|dig)\b/i.test(trimmed)) {
+    // Disambiguate "use schematic" vs conversational "get well" / "use your brain" / "go ahead"
+    if (/^go\s+ahead(?:\s+and\s+(?:chat|talk|tell|answer))?/i.test(trimmed) && !/\b(?:to|mine|build|fix|collect|dig|get)\b/i.test(trimmed)) {
       return false;
     }
+    if (/^get\s+(?:lost|real)\b/i.test(trimmed)) return false;
     if (/^come\s+on[\s!.?]*$/i.test(trimmed)) return false;
     if (/^wait[\s!.?]*$/i.test(trimmed)) return false;
     return true;
@@ -106,9 +110,9 @@ function classifyMessageIntent(rawMessage, { mode = 'auto' } = {}) {
     return { intent: 'chat', reason: 'acknowledgement', isGreeting: false, isGoodbye: false };
   }
 
-  // Split multi-clause sentences to detect trailing tasks like "hey bot, mine 10 oak logs"
+  // Split multi-clause sentences to detect tasks like "hey bot, mine 10 oak logs" or "get gear and slay the dragon"
   const clauses = text
-    .split(/[,.;]+|\b(?:and\s+then|then)\b/i)
+    .split(/[,.;]+|\b(?:and\s+then|then|and)\b/i)
     .map((c) => c.trim())
     .filter(Boolean);
 
@@ -127,7 +131,6 @@ function classifyMessageIntent(rawMessage, { mode = 'auto' } = {}) {
     return { intent: 'chat', reason: 'conversational_question', isGreeting: false, isGoodbye: false };
   }
   if (CONVERSATIONAL_START_PATTERN.test(text)) {
-    // Edge case: "can you X?" wasn't caught above -> check whether isGameplayObjective says true ONLY if imperative
     return { intent: 'chat', reason: 'conversational_phrase', isGreeting: false, isGoodbye: false };
   }
 
@@ -146,7 +149,12 @@ function classifyMessageIntent(rawMessage, { mode = 'auto' } = {}) {
     return { intent: 'task', reason: 'polite_action', isGreeting: false, isGoodbye: false };
   }
 
-  return { intent: 'chat', reason: 'casual_chat', isGreeting: false, isGoodbye: false };
+  if (/\?\s*$/.test(text) || CASUAL_OBSERVATION_OR_BANTER.test(text)) {
+    return { intent: 'chat', reason: 'casual_chat', isGreeting: false, isGoodbye: false };
+  }
+
+  // Default non-question / non-greeting directives to autonomous tasks so gameplay commands are never ignored as chat
+  return { intent: 'task', reason: 'default_objective', isGreeting: false, isGoodbye: false };
 }
 
 /**

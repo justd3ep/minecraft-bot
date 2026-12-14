@@ -334,3 +334,49 @@ test('blueprint engine rejects partial placement and unverified placements; acce
     if (mode !== 'complete') assert.equal(result.errorCode, 'BUILD_INCOMPLETE');
   }
 });
+
+test('Planner preloads static instructions, caches OpenAI tool schemas, and scopes Cycle 1 tools by intent', async () => {
+  const { ToolRegistry } = require('../src/tools/registry');
+  const cfg = buildConfig({ AI_SCOPE_TOOLS_BY_INTENT: 'true' });
+  const registry = new ToolRegistry({ config: cfg });
+  registry.registerMany([
+    { name: 'get_inventory', category: 'inventory', requiresBot: false, parameters: { type: 'object', properties: {} }, async execute() { return { ok: true }; } },
+    { name: 'collect_blocks', category: 'mining', requiresBot: false, parameters: { type: 'object', properties: {} }, async execute() { return { ok: true }; } },
+    { name: 'build_schematic', category: 'building', requiresBot: false, parameters: { type: 'object', properties: {} }, async execute() { return { ok: true }; } },
+    { name: 'attack_entity', category: 'combat', requiresBot: false, parameters: { type: 'object', properties: {} }, async execute() { return { ok: true }; } },
+  ]);
+
+  // Schema cache returns identical array reference across calls for same category set
+  const all1 = registry.toOpenAITools(null);
+  const all2 = registry.toOpenAITools(null);
+  assert.equal(all1, all2);
+
+  let capturedCategories = [];
+  const planner = new Planner({
+    config: cfg,
+    toolCaller: {
+      registry,
+      runCycle: async ({ categories }) => {
+        capturedCategories.push(categories);
+        return { status: 'completed', finalText: 'Done', executedTools: [], messages: [] };
+      },
+    },
+  });
+
+  const info = planner.preload();
+  assert.ok(info.systemPromptLength > 500);
+
+  // Cycle 1 mining objective scopes out heavy building/combat tools
+  await planner.runReasoningCycle({ task: { instruction: 'mine 30 diamond', plan: [], currentStep: 0 } });
+  assert.ok(Array.isArray(capturedCategories[0]));
+  assert.equal(capturedCategories[0].includes('mining'), true);
+  assert.equal(capturedCategories[0].includes('building'), false);
+  assert.equal(capturedCategories[0].includes('combat'), false);
+
+  // Recovery cycle widens back to all tools (null)
+  await planner.runReasoningCycle({
+    task: { instruction: 'mine 30 diamond', plan: [], currentStep: 0 },
+    recoveryHint: 'Retry with all tools',
+  });
+  assert.equal(capturedCategories[1], null);
+});

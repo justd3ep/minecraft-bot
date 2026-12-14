@@ -40,6 +40,7 @@ class ChatHandler extends EventEmitter {
     this.experienceBrain = experienceBrain || memoryManager?.experienceBrain || null;
 
     this.lastChatSentAt = 0;
+    this.lastTpAcceptAt = 0;
     this.chatQueue = [];
     this.sendingQueue = false;
     this.recentMessages = [];
@@ -69,6 +70,54 @@ class ChatHandler extends EventEmitter {
     bot.on('whisper', (username, message) => {
       this.handleIncomingMessage({ username, message, channel: 'whisper' });
     });
+
+    bot.on('messagestr', (message, position) => {
+      if (position === 'game_info') return;
+      this.handleSystemMessage({ message, position });
+    });
+  }
+
+  handleSystemMessage({ message, position = 'system' } = {}) {
+    if (this.config.chat?.autoAcceptTpa === false) {
+      return { handled: false, reason: 'disabled' };
+    }
+    const clean = String(message || '')
+      .replace(/§[0-9a-fklmnor]/gi, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean || /^<[^>]+>\s/.test(clean)) {
+      return { handled: false, reason: 'ignored' };
+    }
+
+    const match =
+      clean.match(
+        /(?:^|\s)([a-zA-Z0-9_]{2,16})\s+(?:has\s+requested\s+(?:to\s+teleport\s+to\s+you|that\s+you\s+teleport\s+to\s+them)|wants\s+(?:to\s+teleport\s+to\s+you|you\s+to\s+teleport\s+to\s+them)|sent\s+you\s+a\s+(?:teleport|tp|tpa)\s+request)/i
+      ) || clean.match(/teleport\s+request\s+from\s+([a-zA-Z0-9_]{2,16})\b/i);
+
+    if (!match || !match[1]) {
+      return { handled: false, reason: 'not_tpa' };
+    }
+
+    const requester = match[1];
+    const botName = this.connectionManager?.getBot?.()?.username || this.config.minecraft.username || '';
+    if (requester.toLowerCase() === botName.toLowerCase()) {
+      return { handled: false, reason: 'own_message' };
+    }
+
+    if (!isPlayerAuthorized(requester, this.config)) {
+      this.logger?.warn?.(`Ignored teleport request from unauthorized player "${requester}" (${position}).`);
+      return { handled: false, reason: 'unauthorized', requester };
+    }
+
+    const now = Date.now();
+    if (now - this.lastTpAcceptAt < 2500) {
+      return { handled: false, reason: 'cooldown', requester };
+    }
+
+    this.lastTpAcceptAt = now;
+    this.logger?.info?.(`Auto-accepting teleport request from authorized player "${requester}" (/tpaccept).`);
+    this.sendChat('/tpaccept');
+    return { handled: true, action: 'tpaccept', requester };
   }
 
   /**
@@ -165,7 +214,8 @@ class ChatHandler extends EventEmitter {
 
     const botName = this.connectionManager?.getBot?.()?.username || this.config.minecraft.username;
     const prefix = this.config.chat.prefix || `@${botName}`;
-    const candidates = [...new Set([prefix, `@${botName}`, botName].filter(Boolean))];
+    const aliases = Array.isArray(this.config.chat?.aliases) ? this.config.chat.aliases : [];
+    const candidates = [...new Set([prefix, `@${botName}`, botName, ...aliases].filter(Boolean))];
 
     const lower = trimmed.toLowerCase();
     for (const p of candidates) {
@@ -182,23 +232,26 @@ class ChatHandler extends EventEmitter {
     }
 
     // Natural mid-sentence or trailing mentions (e.g. "hey DimpyKhurana what's up?")
-    if (this.config.chat?.mentionAnywhere !== false && botName) {
-      const mentionRe = new RegExp(
-        `(?:^|[\\s,(["'])@?${escapeRegExp(botName)}(?=$|[\\s,.)\\]"':!?])`,
-        'i'
-      );
-      if (mentionRe.test(trimmed)) {
-        let stripped = trimmed
-          .replace(new RegExp(`(?:,\\s*|\\s+)?@?${escapeRegExp(botName)}\\b([!?.]*)$`, 'i'), '$1')
-          .replace(new RegExp(`@?${escapeRegExp(botName)}\\b[:,\\s]*`, 'i'), ' ')
-          .replace(/\s+([!?.,])/g, '$1')
-          .replace(/\s+/g, ' ')
-          .trim();
-        if (!stripped && /^(?:hi|hey|hello|yo|hiya|heya|sup|howdy)\b/i.test(trimmed)) {
-          stripped = 'hey';
-        }
-        if (stripped) {
-          return { addressed: true, text: stripped, matchType: 'mention', conversationalOnly: false };
+    const mentionTargets = [...new Set([botName, ...aliases.map((a) => String(a).replace(/^@/, ''))].filter(Boolean))];
+    if (this.config.chat?.mentionAnywhere !== false && mentionTargets.length > 0) {
+      for (const target of mentionTargets) {
+        const mentionRe = new RegExp(
+          `(?:^|[\\s,(["'])@?${escapeRegExp(target)}(?=$|[\\s,.)\\]"':!?])`,
+          'i'
+        );
+        if (mentionRe.test(trimmed)) {
+          let stripped = trimmed
+            .replace(new RegExp(`(?:,\\s*|\\s+)?@?${escapeRegExp(target)}\\b([!?.]*)$`, 'i'), '$1')
+            .replace(new RegExp(`@?${escapeRegExp(target)}\\b[:,\\s]*`, 'i'), ' ')
+            .replace(/\s+([!?.,])/g, '$1')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (!stripped && /^(?:hi|hey|hello|yo|hiya|heya|sup|howdy)\b/i.test(trimmed)) {
+            stripped = 'hey';
+          }
+          if (stripped) {
+            return { addressed: true, text: stripped, matchType: 'mention', conversationalOnly: false };
+          }
         }
       }
     }
@@ -233,7 +286,29 @@ class ChatHandler extends EventEmitter {
       return { ignored: true, reason: 'not_addressed' };
     }
 
-    if (!isPlayerAuthorized(username, this.config)) {
+    const authorized = isPlayerAuthorized(username, this.config);
+    if (!authorized) {
+      const lowerText = addr.text.toLowerCase();
+      const isControlCmd =
+        /^(?:say|chat)\s*:/i.test(addr.text) ||
+        ['stop', 'cancel', 'abort', 'halt', 'rerun', 'retry', 'status', 'inventory', 'inv', 'what is in your inventory?', 'stop following', 'unfollow', 'eat', 'come here', 'return to base', 'go home', 'help', 'tpaccept', 'tpyes'].includes(lowerText) ||
+        /^(?:follow|come\s+(?:to\s+)?)/i.test(lowerText) ||
+        /^(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)?(?:accept\s+(?:my\s+|the\s+|this\s+)?(?:tp|tpa|tpahere|teleport)(?:\s+request)?|tpaccept|tpyes)(?:\s+(?:please|pls))?[?!.]*$/i.test(addr.text);
+      const canPublicChat =
+        Boolean(this.config.chat?.publicConversation) &&
+        this.companionChat?.isConversationalFeatureEnabled?.() &&
+        !isControlCmd &&
+        classifyMessageIntent(addr.text).intent === 'chat';
+
+      if (canPublicChat) {
+        return this.executeCommand({
+          instruction: addr.text,
+          requestedBy: username,
+          channel,
+          mode: 'chat',
+        });
+      }
+
       this.logger.warn(`Unauthorized chat command from "${username}": "${addr.text}"`);
       this.sendChat(`Sorry ${username}, you are not authorized to command me.`);
       return { handled: false, reason: 'unauthorized' };
@@ -298,6 +373,20 @@ class ChatHandler extends EventEmitter {
         this.sendChat(msg);
         return { handled: true, mode: 'instant', command: 'say', message: msg };
       }
+    }
+
+    // Instant teleport request acceptance ("accept my tp", "tpaccept", "can you accept my tp request?")
+    if (
+      /^(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)?(?:accept\s+(?:my\s+|the\s+|this\s+)?(?:tp|tpa|tpahere|teleport)(?:\s+request)?|tpaccept|tpyes)(?:\s+(?:please|pls))?[?!.]*$/i.test(
+        clean
+      )
+    ) {
+      this.lastTpAcceptAt = Date.now();
+      this.sendChat('/tpaccept');
+      if (isRemoteOperator) {
+        replyInGame('Sent /tpaccept.');
+      }
+      return { handled: true, mode: 'instant', command: 'tpaccept' };
     }
 
     // 1. Instant local control commands (zero LLM tokens, instant response)
@@ -490,7 +579,7 @@ class ChatHandler extends EventEmitter {
         }
 
         const elapsed = Date.now() - this.lastChatSentAt;
-        const cooldown = this.config.chat.cooldownMs || 1500;
+        const cooldown = this.config.chat.cooldownMs ?? 1500;
         if (elapsed < cooldown) {
           await new Promise((r) => setTimeout(r, cooldown - elapsed));
         }
@@ -500,8 +589,8 @@ class ChatHandler extends EventEmitter {
           try {
             bot.chat(msg);
             this.lastChatSentAt = Date.now();
-          } catch (_err) {
-            // Ignore chat send failure during disconnect
+          } catch (err) {
+            this.logger?.warn?.(`Failed to send Minecraft chat message: ${err.message}`);
           }
         }
       }

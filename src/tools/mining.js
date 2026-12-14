@@ -524,13 +524,13 @@ async function moveWithinDigReach(bot, pos, config, memoryManager, abortSignal) 
     await Promise.race([
       bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 2)),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Pathfinding to block timed out')), 8000);
+        timer = setTimeout(() => reject(new Error('Pathfinding to block timed out')), 4500);
       }),
     ]);
   } catch (err) {
     stopPathfinder(bot);
     const dy = Math.abs(pos.y - Math.floor(bot.entity.position.y));
-    if (!abortSignal?.aborted && dist <= 16 && dy <= 3) {
+    if (!abortSignal?.aborted && dist <= 10 && dy <= 3) {
       await tunnelTowardTarget(bot, pos, config, memoryManager, abortSignal);
       const finalDist = bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5));
       if (finalDist <= 4.5) return;
@@ -884,10 +884,36 @@ function createMiningTools({ config, memoryManager, logger }) {
         let consecutiveFailures = 0;
         let stopReason = null;
         const skippedCoords = new Set();
+        const failedClusterCenters = [];
         const unreachableMap = getBotUnreachableMap(bot);
         const isLogBlock = targetBlock.endsWith('_log') || targetBlock.endsWith('_stem');
         const candidateSet = new Set(candidates);
         let veinQueue = [];
+
+        const quarantineUnreachableCluster = (failedPos, cooldownMs) => {
+          if (!failedPos) return;
+          const fKey = `${failedPos.x},${failedPos.y},${failedPos.z}`;
+          skippedCoords.add(fKey);
+          markCoordUnreachable(bot, failedPos, cooldownMs);
+          failedClusterCenters.push(failedPos.clone());
+
+          if (veinQueue.length > 0) {
+            const currentPos = bot.entity?.position;
+            const kept = [];
+            for (const qPos of veinQueue) {
+              const qKey = `${qPos.x},${qPos.y},${qPos.z}`;
+              const nearFailed = qPos.distanceTo(failedPos) <= 4.5;
+              const withinDirectReach = currentPos ? currentPos.distanceTo(qPos.offset(0.5, 0.5, 0.5)) <= 4.2 : false;
+              if (nearFailed || !withinDirectReach) {
+                skippedCoords.add(qKey);
+                markCoordUnreachable(bot, qPos, cooldownMs);
+              } else {
+                kept.push(qPos);
+              }
+            }
+            veinQueue = kept;
+          }
+        };
 
         try {
           while (minedCount < count) {
@@ -941,6 +967,13 @@ function createMiningTools({ config, memoryManager, logger }) {
             for (const p of positions) {
               const key = `${p.x},${p.y},${p.z}`;
               if (skippedCoords.has(key) || unreachableMap.has(key)) continue;
+              if (
+                failedClusterCenters.some((c) => p.distanceTo(c) <= 3.5) &&
+                botPos.distanceTo(p.offset(0.5, 0.5, 0.5)) > 4.2
+              ) {
+                skippedCoords.add(key);
+                continue;
+              }
               const candidate = bot.blockAt(p);
               if (!candidate || candidate.name === 'air') continue;
               const perm = checkBlockBreakPermission(bot, candidate, config, memoryManager);
@@ -1026,15 +1059,19 @@ function createMiningTools({ config, memoryManager, logger }) {
               }
               consecutiveFailures = 0;
             } else {
-              const key = `${block.position.x},${block.position.y},${block.position.z}`;
-              skippedCoords.add(key);
               const isBedrockBlocked = /bedrock/i.test(digRes.reason || '');
               const cooldownMs = isBedrockBlocked
                 ? 300000
                 : digRes.clearedBlockers > 0
                   ? 8000
                   : UNREACHABLE_COOLDOWN_MS;
-              markCoordUnreachable(bot, block.position, cooldownMs);
+              if (digRes.clearedBlockers === 0) {
+                quarantineUnreachableCluster(block.position, cooldownMs);
+              } else {
+                const key = `${block.position.x},${block.position.y},${block.position.z}`;
+                skippedCoords.add(key);
+                markCoordUnreachable(bot, block.position, cooldownMs);
+              }
               consecutiveFailures += 1;
               if (logger) {
                 logger.warn(`Skipping block at (${block.position.x}, ${block.position.y}, ${block.position.z}): ${digRes.reason}`);
@@ -1049,18 +1086,20 @@ function createMiningTools({ config, memoryManager, logger }) {
               stopReason = 'MAX_MINING_DURATION_EXCEEDED';
               break;
             }
-            const key = `${block.position.x},${block.position.y},${block.position.z}`;
-            skippedCoords.add(key);
             const cooldownMs = /bedrock/i.test(err?.message || '') ? 300000 : UNREACHABLE_COOLDOWN_MS;
-            markCoordUnreachable(bot, block.position, cooldownMs);
+            quarantineUnreachableCluster(block.position, cooldownMs);
             consecutiveFailures += 1;
             if (logger) {
               logger.warn(`Skipping unreachable ${block.name} at (${block.position.x}, ${block.position.y}, ${block.position.z}): ${err.message}`);
             }
           }
 
-          if (minedCount === 0 && consecutiveFailures >= 6) {
+          if (minedCount === 0 && consecutiveFailures >= 4) {
             stopReason = 'NO_REACHABLE_BLOCKS';
+            break;
+          }
+          if (minedCount > 0 && consecutiveFailures >= 3) {
+            stopReason = 'NO_MORE_REACHABLE_BLOCKS';
             break;
           }
         }

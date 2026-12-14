@@ -1251,3 +1251,66 @@ test('ToolRegistry cancels abortSignal and stops digging on timeout; collect_blo
   assert.equal(mineRes.minedCount, 1);
   assert.equal(digCalls, 2);
 });
+
+test('collect_blocks quarantines whole unreachable cluster on path timeout and avoids looping all blocks', async () => {
+  const cfg = buildConfig({ MAX_MINING_DURATION_MS: '30000' });
+  const registry = new ToolRegistry({ config: cfg });
+  registry.registerMany(createMiningTools({ config: cfg }));
+
+  // 8 connected spruce_log blocks in an unreachable bunker (-16, 75, 18) plus 1 reachable tree at (10, 64, 10)
+  const blocks = new Map();
+  for (let x = -18; x <= -16; x++) {
+    for (let y = 74; y <= 75; y++) {
+      for (let z = 17; z <= 18; z++) {
+        const p = new Vec3(x, y, z);
+        blocks.set(`${x},${y},${z}`, { name: 'spruce_log', type: 17, boundingBox: 'block', diggable: true, position: p });
+      }
+    }
+  }
+  const goodPos = new Vec3(10, 64, 10);
+  blocks.set('10,64,10', { name: 'spruce_log', type: 17, boundingBox: 'block', diggable: true, position: goodPos });
+
+  let pathAttemptsOnBadCluster = 0;
+  const mockBot = {
+    username: 'TestBot',
+    health: 20,
+    food: 20,
+    entity: { position: new Vec3(-12, 64, 12) }, // Closer to unreachable bunker (-16,74,17) than goodPos (10,64,10)
+    game: { dimension: 'overworld' },
+    registry: { blocksByName: { spruce_log: { id: 17 } } },
+    entities: {},
+    inventory: { slots: new Array(46).fill(null), items: () => [] },
+    blockAt: (p) => {
+      if (!p) return null;
+      const key = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+      return blocks.get(key) || { name: 'air', type: 0, position: p, boundingBox: 'empty' };
+    },
+    findBlocks: () => Array.from(blocks.values()).map((b) => b.position.clone()),
+    lookAt: async () => {},
+    clearControlStates: () => {},
+    pathfinder: {
+      setGoal: () => {},
+      goto: async (goal) => {
+        if (Math.round(goal.x) < 0) {
+          pathAttemptsOnBadCluster += 1;
+          throw new Error('Took to long to decide path to goal!');
+        }
+        mockBot.entity.position = new Vec3(goal.x, goal.y, goal.z);
+      },
+    },
+    dig: async (blk) => {
+      blocks.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+    },
+  };
+
+  const res = await registry.executeTool(
+    'collect_blocks',
+    { blockType: 'spruce_log', count: 5, maxDistance: 48 },
+    { bot: mockBot }
+  );
+
+  // Should fail at most ONCE on the unreachable 12-block cluster before quarantining it and mining goodPos!
+  assert.equal(pathAttemptsOnBadCluster, 1);
+  assert.equal(res.ok, true);
+  assert.equal(res.minedCount, 1);
+});

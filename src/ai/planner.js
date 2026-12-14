@@ -17,6 +17,89 @@ class Planner {
     this.skillLoader = skillLoader || null;
     this.config = config;
     this.logger = logger;
+    this._preloadedSystemPrompt = null;
+    this._preloadedSignature = null;
+  }
+
+  /**
+   * Preload static instructions, skill Markdown files, and cached tool schemas
+   * at startup so the first planning request executes with zero cold setup work.
+   */
+  preload() {
+    const botUsername = this.config?.minecraft?.username || 'AI_Bot';
+    const allowChat = String(this.config?.chat?.allowAutonomousChat ?? true);
+    const lowFood = String(this.config?.safety?.lowFoodThreshold ?? 14);
+    const critHealth = String(this.config?.safety?.criticalHealthThreshold ?? 5);
+    const sig = `${botUsername}|${allowChat}|${lowFood}|${critHealth}`;
+
+    if (this._preloadedSignature !== sig || !this._preloadedSystemPrompt) {
+      this._preloadedSystemPrompt = buildSystemPrompt({
+        botUsername,
+        config: this.config,
+      });
+      this._preloadedSignature = sig;
+    }
+
+    if (this.skillLoader && typeof this.skillLoader.preload === 'function') {
+      this.skillLoader.preload();
+    }
+    if (this.toolCaller?.registry && typeof this.toolCaller.registry.toOpenAITools === 'function') {
+      this.toolCaller.registry.toOpenAITools(null);
+    }
+
+    return {
+      systemPromptLength: this._preloadedSystemPrompt.length,
+      skillsLoaded: this.skillLoader?._skills?.length || 0,
+    };
+  }
+
+  selectToolCategories({ instruction, conversationHistory = [], recoveryHint = null } = {}) {
+    if (this.config?.ai?.scopeToolsByIntent === false) return null;
+    // Widen back to all tools during recovery or multi-cycle continuation so nothing is ever locked out
+    if (recoveryHint || (Array.isArray(conversationHistory) && conversationHistory.length > 0)) {
+      return null;
+    }
+
+    const text = String(instruction || '').toLowerCase();
+    if (!text) return null;
+
+    // Multi-stage progression objectives need the full toolset on Cycle 1
+    if (/\b(beat\s+the\s+game|speedrun|ender\s+dragon|dragon|stronghold|end\s+portal|nether|blaze|wither)\b/i.test(text)) {
+      return null;
+    }
+
+    const cats = new Set(['system', 'movement', 'inventory', 'perception']);
+    let matchedDomain = false;
+
+    if (/\b(mine|mining|dig|collect|gather|chop|cut|log|wood|ore|stone|cobble|coal|iron|gold|diamond|emerald|redstone|lapis|obsidian|sand|dirt|gravel|tunnel|stair|excavat|vein|tree|sapling|flint)\b/i.test(text)) {
+      cats.add('mining');
+      cats.add('crafting');
+      cats.add('storage');
+      matchedDomain = true;
+    }
+    if (/\b(craft|smelt|cook|furnace|make|pickaxe|axe|sword|shovel|hoe|armor|helmet|chestplate|leggings|boots|shield|torch|plank|stick|tool|gear|ingot|charcoal|bread|bed|chest|bucket|shears)\b/i.test(text)) {
+      cats.add('crafting');
+      cats.add('mining');
+      cats.add('storage');
+      matchedDomain = true;
+    }
+    if (/\b(build|house|home|cabin|shelter|cottage|tower|bridge|wall|roof|floor|door|window|stair|repair|fix|patch|restore|schem|tropica|blueprint|place|edit|extend|expand|upper|clear|remodel|finish)\b/i.test(text)) {
+      cats.add('building');
+      cats.add('mining');
+      cats.add('crafting');
+      cats.add('storage');
+      matchedDomain = true;
+    }
+    if (/\b(attack|kill|hunt|fight|defend|guard|mob|zombie|skeleton|creeper|spider|enderman|food|meat|beef|pork|mutton|chicken|eat|hunger|health|survive|sheep|cow|pig|goat)\b/i.test(text)) {
+      cats.add('combat');
+      matchedDomain = true;
+    }
+    if (/\b(chest|store|deposit|withdraw|put\s+away|dump|drop|sort|stash|barrel)\b/i.test(text)) {
+      cats.add('storage');
+      matchedDomain = true;
+    }
+
+    return matchedDomain ? Array.from(cats) : null;
   }
 
   /**
@@ -84,10 +167,8 @@ class Planner {
     onThought = null,
     onChecklistUpdate = null,
   }) {
-    const systemPrompt = buildSystemPrompt({
-      botUsername: this.config.minecraft.username,
-      config: this.config,
-    });
+    this.preload();
+    const systemPrompt = this._preloadedSystemPrompt;
 
     const memoryContext = this.memoryManager
       ? this.memoryManager.getRelevantContext({
@@ -97,13 +178,23 @@ class Planner {
         })
       : null;
 
+    const fastMode = this.config?.ai?.fastMode !== false;
     const learnedLessons = this.autoLearner
-      ? this.autoLearner.getRelevantLearnings(task.instruction, 5)
+      ? this.autoLearner.getRelevantLearnings(task.instruction, fastMode ? 4 : 5)
       : [];
 
     const matchedSkills = this.skillLoader
-      ? this.skillLoader.getRelevantSkills(task.instruction, { maxSkills: 3, maxCharsPerSkill: 1150 })
+      ? this.skillLoader.getRelevantSkills(task.instruction, {
+          maxSkills: fastMode ? 2 : 3,
+          maxCharsPerSkill: fastMode ? 750 : 1150,
+        })
       : [];
+
+    const toolCategories = this.selectToolCategories({
+      instruction: task.instruction,
+      conversationHistory,
+      recoveryHint,
+    });
 
     const messages = Array.isArray(conversationHistory) ? [...conversationHistory] : [];
 
@@ -161,6 +252,7 @@ class Planner {
     const cycleResult = await this.toolCaller.runCycle({
       systemPrompt,
       messages,
+      categories: toolCategories,
       toolContext: {
         bot,
         config: this.config,

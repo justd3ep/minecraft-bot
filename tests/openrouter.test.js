@@ -12,6 +12,7 @@ function makeTestConfig(overrides = {}) {
     OPENROUTER_MODEL: 'openai/gpt-4o-mini',
     OPENROUTER_MAX_RETRIES: '2',
     OPENROUTER_TIMEOUT_MS: '5000',
+    OPENROUTER_REASONING_EFFORT: 'low',
     LLM_PROVIDER: 'openrouter',
     LLM_FALLBACK_ENABLED: 'false',
     NOUS_API_KEY: '',

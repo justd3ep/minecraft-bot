@@ -108,6 +108,10 @@ async function createApplication(customConfig = null) {
     config,
     logger: logger.childModule('planner'),
   });
+  const preloadInfo = planner.preload();
+  logger.info(
+    `Preloaded instructions & tool schemas (prompt=${preloadInfo.systemPromptLength} chars, skills=${preloadInfo.skillsLoaded}, fastMode=${config.ai.fastMode !== false}).`
+  );
 
   const recovery = new RecoveryEngine({
     config,
@@ -301,6 +305,10 @@ async function createApplication(customConfig = null) {
         });
         appInstance.terminalPrompt = terminalPrompt;
         terminalPrompt.start();
+      }
+
+      if (config.ai?.preloadWarmup !== false) {
+        openrouter.warmup().catch(() => {});
       }
 
       try {

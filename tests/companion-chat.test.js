@@ -40,6 +40,10 @@ test('classifyMessageIntent separates casual chat and questions from actionable 
     'yo mine 16 coal',
     'repair the broken roof and walls',
     'go to -160 68 -52',
+    'beat the game',
+    'get gear and whatever you need to get to end and slay the dragon',
+    'survive',
+    'upgrade my armor and tools',
   ];
   for (const msg of taskCases) {
     assert.equal(classifyMessageIntent(msg).intent, 'task', `Expected task for "${msg}"`);
@@ -104,6 +108,8 @@ test('ChatHandler replies to conversational mentions and follow-ups without inte
     BOT_CHAT_PREFIX: '@DimpyKhurana',
     AUTHORIZED_PLAYERS: 'Samn_7',
     ALLOW_ALL_PLAYERS: 'false',
+    CHAT_PUBLIC_CONVERSATION: 'false',
+    CHAT_ALIASES: '',
     CHAT_COOLDOWN_MS: '0',
     CHAT_REPLY_COOLDOWN_MS: '0',
     CHAT_FOLLOWUP_WINDOW_MS: '45000',
@@ -365,4 +371,142 @@ test('TerminalPrompt supports /chat and conversational bare lines without sendin
   assert.equal(enqueued[0].instruction, 'collect 16 oak logs');
 
   cli.stop();
+});
+
+test('Public conversation and aliases allow chatting in-game without granting command permissions', async () => {
+  const { buildSystemPrompt } = require('../src/ai/prompts');
+  const cfg = buildConfig({
+    MC_USERNAME: 'DimpyKhurana',
+    AUTHORIZED_PLAYERS: 'Samn_7',
+    ALLOW_ALL_PLAYERS: 'false',
+    CHAT_PUBLIC_CONVERSATION: 'true',
+    CHAT_ALLOW_AUTONOMOUS_CHAT: 'true',
+    CHAT_ALIASES: 'Dimpy,@Dimpy',
+    CHAT_COOLDOWN_MS: '0',
+    CHAT_REPLY_COOLDOWN_MS: '0',
+  });
+
+  const sysPrompt = buildSystemPrompt({ botUsername: 'DimpyKhurana', config: cfg });
+  assert.match(sysPrompt, /full permission to use send_chat/i);
+
+  const sentChats = [];
+  let enqueued = 0;
+  let stopped = false;
+  const fakeBot = {
+    username: 'DimpyKhurana',
+    health: 20,
+    food: 20,
+    entity: { position: new Vec3(0, 64, 0) },
+    players: { DimpyKhurana: {}, suzuu: {} },
+    inventory: { slots: [], items: () => [] },
+    chat: (m) => sentChats.push(m),
+  };
+
+  const handler = new ChatHandler({
+    config: cfg,
+    logger: { warn: () => {}, info: () => {} },
+    taskManager: {
+      enqueueTask: (t) => {
+        enqueued += 1;
+        return { id: 't1', ...t };
+      },
+      cancelAllTasks: () => {
+        stopped = true;
+      },
+      getStatusSnapshot: () => ({ activeTask: null, queuedCount: 0 }),
+    },
+    connectionManager: { getBot: () => fakeBot, isConnected: () => true, getStatus: () => ({ status: 'connected' }) },
+    openrouter: {
+      async chatCompletion() {
+        return { content: 'Hey suzuu, I am just passing through nearby!' };
+      },
+    },
+  });
+
+  // Non-authorized player can converse using alias
+  const chatRes = await handler.handleIncomingMessage({
+    username: 'suzuu',
+    message: 'hey Dimpy what are you doing?',
+  });
+  assert.equal(chatRes.handled, true);
+  assert.equal(chatRes.mode, 'chat_reply');
+  assert.equal(enqueued, 0);
+  assert.match(sentChats[sentChats.length - 1], /Hey suzuu/);
+
+  // Non-authorized player STILL cannot execute world commands or instant control commands
+  const mineCmd = await handler.handleIncomingMessage({
+    username: 'suzuu',
+    message: 'Dimpy mine 10 diamond',
+  });
+  assert.equal(mineCmd.handled, false);
+  assert.equal(mineCmd.reason, 'unauthorized');
+  assert.equal(enqueued, 0);
+
+  const stopCmd = await handler.handleIncomingMessage({
+    username: 'suzuu',
+    message: '@Dimpy stop',
+  });
+  assert.equal(stopCmd.handled, false);
+  assert.equal(stopCmd.reason, 'unauthorized');
+  assert.equal(stopped, false);
+});
+
+test('ChatHandler auto-accepts TPA from authorized players only and handles tpaccept commands', async () => {
+  const cfg = buildConfig({
+    MC_USERNAME: 'DimpyKhurana',
+    AUTHORIZED_PLAYERS: 'Samn_7',
+    ALLOW_ALL_PLAYERS: 'false',
+    CHAT_PUBLIC_CONVERSATION: 'true',
+    CHAT_AUTO_ACCEPT_TPA: 'true',
+    CHAT_COOLDOWN_MS: '0',
+  });
+
+  const sentChats = [];
+  const fakeBot = Object.assign(new EventEmitter(), {
+    username: 'DimpyKhurana',
+    entity: { position: new Vec3(0, 64, 0) },
+    chat: (m) => sentChats.push(m),
+  });
+
+  let enqueueCount = 0;
+  const handler = new ChatHandler({
+    config: cfg,
+    logger: { warn: () => {}, info: () => {} },
+    taskManager: {
+      enqueueTask: () => {
+        enqueueCount += 1;
+        return { id: 't1' };
+      },
+      getStatusSnapshot: () => ({ activeTask: null, queuedCount: 0 }),
+    },
+    connectionManager: { getBot: () => fakeBot, isConnected: () => true },
+  });
+  handler.attachToBot(fakeBot);
+
+  // Authorized player TPA system message triggers /tpaccept automatically
+  fakeBot.emit('messagestr', '§6Samn_7§r has requested to teleport to you.', 'system');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentChats.includes('/tpaccept'), true);
+
+  // Unauthorized player TPA system message is ignored
+  sentChats.length = 0;
+  fakeBot.emit('messagestr', 'suzuu has requested to teleport to you.', 'system');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentChats.includes('/tpaccept'), false);
+
+  // Spoofed player chat line <Samn_7> must not trigger system handler
+  fakeBot.emit('messagestr', '<Samn_7> suzuu has requested to teleport to you.', 'chat');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentChats.length, 0);
+
+  // Explicit authorized chat command "can you accept my tp request?" executes /tpaccept directly
+  const askTp = await handler.handleIncomingMessage({
+    username: 'Samn_7',
+    message: '@DimpyKhurana can you accept my tp request?',
+  });
+  assert.equal(askTp.handled, true);
+  assert.equal(askTp.command, 'tpaccept');
+  assert.equal(enqueueCount, 0);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sentChats.includes('/tpaccept'), true);
 });
