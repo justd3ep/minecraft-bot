@@ -31,9 +31,40 @@ function recordExplorePoint(state, x, z) {
   }
 }
 
+async function tryOpenAdjacentClosedDoor(bot, activatedDoors) {
+  if (!bot || !bot.entity?.position || typeof bot.blockAt !== 'function' || typeof bot.activateBlock !== 'function') {
+    return false;
+  }
+  const base = bot.entity.position.floored();
+  const offsets = [
+    [0, 0, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
+    [0, 1, 0], [1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1],
+  ];
+  for (const [dx, dy, dz] of offsets) {
+    const pos = base.offset(dx, dy, dz);
+    const key = `${pos.x},${pos.y},${pos.z}`;
+    if (activatedDoors.has(key)) continue;
+    const blk = bot.blockAt(pos);
+    const name = String(blk?.name || '');
+    if (!name || name.includes('iron')) continue;
+    if (name.includes('door') || name.includes('fence_gate') || name.includes('trapdoor')) {
+      if (blk._properties && blk._properties.open === true) continue;
+      activatedDoors.add(key);
+      try {
+        await bot.activateBlock(blk);
+        return true;
+      } catch (_err) {
+        // Ignore failed door toggle
+      }
+    }
+  }
+  return false;
+}
+
 async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal } = {}) {
   let lastPos = bot.entity.position.clone();
   let stuckChecks = 0;
+  const activatedDoors = new Set();
 
   return new Promise((resolve, reject) => {
     let finished = false;
@@ -95,7 +126,10 @@ async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal 
       lastPos = bot.entity.position.clone();
       if (moved < 0.35 && bot.pathfinder.isMoving()) {
         stuckChecks += 1;
-        if (stuckChecks === 2) {
+        if (stuckChecks === 1) {
+          void tryOpenAdjacentClosedDoor(bot, activatedDoors);
+        } else if (stuckChecks === 2) {
+          void tryOpenAdjacentClosedDoor(bot, activatedDoors);
           // Gentle jump nudge to clear 1-block lips/slabs
           bot.setControlState('jump', true);
           setTimeout(() => bot.setControlState('jump', false), 300);
@@ -659,6 +693,82 @@ function createMovementTools({ config, memoryManager }) {
             z: Math.round(pos.z * 100) / 100,
           },
           distanceRemaining: Number(pos.distanceTo(target).toFixed(2)),
+        };
+      },
+    },
+    {
+      name: 'go_to_surface',
+      category: 'movement',
+      description:
+        'Navigate upward to the highest safe open surface block near the current (x, z) column to escape caves, mineshafts, or deep water.',
+      parameters: {
+        type: 'object',
+        properties: {
+          searchRadius: { type: 'integer', minimum: 0, maximum: 12, default: 4 },
+        },
+        additionalProperties: false,
+      },
+      async execute({ searchRadius = 4 }, { bot, abortSignal }) {
+        if (!bot?.entity?.position || typeof bot.blockAt !== 'function') {
+          return { ok: false, errorCode: 'NOT_SPAWNED', error: 'Bot is not spawned.' };
+        }
+        const origin = bot.entity.position.floored();
+        const isAir = (name) => !name || name === 'air' || name === 'cave_air' || name === 'void_air';
+        const isUnsafeSurface = (name) =>
+          name === 'lava' || name === 'flowing_lava' || name === 'fire' || name === 'soul_fire' || name === 'magma_block' || name === 'cactus';
+
+        let bestSurface = null;
+        const maxY = 318;
+        const minY = Math.max(-63, origin.y - 2);
+
+        outer: for (let r = 0; r <= searchRadius; r += 2) {
+          for (let dx = -r; dx <= r; dx += Math.max(1, r)) {
+            for (let dz = -r; dz <= r; dz += Math.max(1, r)) {
+              const cx = origin.x + dx;
+              const cz = origin.z + dz;
+              for (let y = maxY; y >= minY; y--) {
+                const ground = bot.blockAt(new Vec3(cx, y, cz));
+                if (!ground || isAir(ground.name) || ground.name === 'water' || ground.name === 'flowing_water') continue;
+                if (isUnsafeSurface(ground.name)) break;
+                const above1 = bot.blockAt(new Vec3(cx, y + 1, cz));
+                const above2 = bot.blockAt(new Vec3(cx, y + 2, cz));
+                if (isAir(above1?.name) && isAir(above2?.name)) {
+                  bestSurface = new Vec3(cx, y + 1, cz);
+                  break outer;
+                }
+                break;
+              }
+            }
+          }
+        }
+
+        if (!bestSurface) {
+          return {
+            ok: false,
+            errorCode: 'SURFACE_NOT_FOUND',
+            error: `Could not find a safe open surface within ${searchRadius} blocks of (${origin.x}, ${origin.z}).`,
+          };
+        }
+
+        const safety = checkNavigationSafety(bot, bestSurface, config);
+        if (!safety.allowed) {
+          return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
+        }
+
+        await navigateWithRecovery(bot, new goals.GoalNear(bestSurface.x, bestSurface.y, bestSurface.z, 1.5), {
+          timeoutMs: config.safety.toolExecutionTimeoutMs,
+          abortSignal,
+        });
+
+        const pos = bot.entity.position;
+        return {
+          ok: true,
+          surfaceTarget: { x: bestSurface.x, y: bestSurface.y, z: bestSurface.z },
+          arrivedAt: {
+            x: Math.round(pos.x * 100) / 100,
+            y: Math.round(pos.y * 100) / 100,
+            z: Math.round(pos.z * 100) / 100,
+          },
         };
       },
     },

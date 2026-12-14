@@ -43,7 +43,7 @@ function markCoordUnreachable(bot, pos, ttlMs = UNREACHABLE_COOLDOWN_MS) {
 
 function scoreBlockCandidate(bot, pos, botPos, isLogBlock) {
   const dist = botPos.distanceTo(pos);
-  const exposedBonus = isBlockExposed(bot, pos) ? 6 : 0;
+  const exposedBonus = isBlockExposed(bot, pos) ? 20 : 0;
   const dy = pos.y - Math.floor(botPos.y);
   let verticalPenalty = 0;
   if (dy > 3.5) {
@@ -895,6 +895,7 @@ function createMiningTools({ config, memoryManager, logger }) {
           const fKey = `${failedPos.x},${failedPos.y},${failedPos.z}`;
           skippedCoords.add(fKey);
           markCoordUnreachable(bot, failedPos, cooldownMs);
+          memoryManager?.experienceBrain?.smartBrain?.markUnreachableTarget?.(failedPos, 'COLLECT_UNREACHABLE', cooldownMs);
           failedClusterCenters.push(failedPos.clone());
 
           if (veinQueue.length > 0) {

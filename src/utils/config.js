@@ -197,6 +197,9 @@ function buildConfig(overrides = {}) {
     },
     learning: {
       enabled: parseBool(env.EXPERIENCE_BRAIN_ENABLED, true),
+      smartBrainEnabled: parseBool(env.SMART_BRAIN_ENABLED, true),
+      voyagerEnabled: parseBool(env.VOYAGER_LEARNING_ENABLED, true),
+      voyagerCriticRetryEnabled: parseBool(env.VOYAGER_CRITIC_RETRY, true),
       writeSkills: parseBool(env.BRAIN_WRITE_SKILLS, true),
       localOnly: parseBool(env.BRAIN_LOCAL_ONLY, true),
     },
@@ -205,6 +208,13 @@ function buildConfig(overrides = {}) {
       learningsMdPath: path.resolve(process.cwd(), String(env.LEARNINGS_MD_PATH || './data/learnings.md')),
       skillsDir: path.resolve(process.cwd(), String(env.SKILLS_DIR || './skills')),
       brainSkillsDir: path.resolve(process.cwd(), String(env.BRAIN_SKILLS_DIR || './data/brain-skills')),
+      voyagerSkillsDir: path.resolve(
+        process.cwd(),
+        String(
+          env.VOYAGER_SKILLS_DIR ||
+            path.join(path.dirname(path.resolve(process.cwd(), String(env.BRAIN_SKILLS_DIR || './data/brain-skills'))), 'voyager-skills')
+        )
+      ),
     },
     logging: {
       level: String(env.LOG_LEVEL || 'info').trim().toLowerCase(),

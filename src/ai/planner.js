@@ -98,6 +98,10 @@ class Planner {
       cats.add('storage');
       matchedDomain = true;
     }
+    if (/\b(bed|sleep|night|respawn|door|gate|trapdoor|lever|button|bell|villager|trade|emerald|cleric|librarian|bucket|water_bucket|lava_bucket|flint_and_steel|portal|obsidian|ender_eye|shears|bone_meal|hoe|farm|seed|crop|surface)\b/i.test(text)) {
+      cats.add('interaction');
+      matchedDomain = true;
+    }
 
     return matchedDomain ? Array.from(cats) : null;
   }
@@ -175,6 +179,7 @@ class Planner {
           query: task.instruction,
           position: stateSnapshot?.position || bot?.entity?.position || null,
           dimension: stateSnapshot?.dimension || bot?.game?.dimension || 'overworld',
+          stateSnapshot,
         })
       : null;
 

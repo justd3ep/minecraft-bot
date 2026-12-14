@@ -203,9 +203,47 @@ function initializeSchema(db) {
       last_seen_at TEXT NOT NULL,
       PRIMARY KEY(scope,dimension,cell_x,cell_z,tool_name)
     );
+    CREATE TABLE IF NOT EXISTS voyager_skills (
+      scope TEXT NOT NULL,
+      skill_name TEXT NOT NULL,
+      version INTEGER NOT NULL DEFAULT 1,
+      description TEXT NOT NULL,
+      keywords TEXT NOT NULL DEFAULT '',
+      preconditions_json TEXT NOT NULL DEFAULT '{}',
+      steps_json TEXT NOT NULL DEFAULT '[]',
+      expected_deltas_json TEXT NOT NULL DEFAULT '{}',
+      critic_score REAL NOT NULL DEFAULT 1.0,
+      success_count INTEGER NOT NULL DEFAULT 1,
+      fail_count INTEGER NOT NULL DEFAULT 0,
+      best_reward REAL NOT NULL DEFAULT 0,
+      avg_duration_ms REAL NOT NULL DEFAULT 0,
+      code_preview TEXT NOT NULL DEFAULT '',
+      skill_path TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(scope, skill_name)
+    );
+    CREATE TABLE IF NOT EXISTS voyager_skill_tokens (
+      scope TEXT NOT NULL,
+      token TEXT NOT NULL,
+      skill_name TEXT NOT NULL,
+      PRIMARY KEY(scope, token, skill_name),
+      FOREIGN KEY(scope, skill_name) REFERENCES voyager_skills(scope, skill_name) ON DELETE CASCADE
+    );
+    CREATE TABLE IF NOT EXISTS voyager_curriculum (
+      scope TEXT NOT NULL,
+      task_key TEXT NOT NULL,
+      task_title TEXT NOT NULL,
+      status TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 1,
+      last_critique TEXT NOT NULL DEFAULT '',
+      tier INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(scope, task_key)
+    );
     CREATE INDEX IF NOT EXISTS idx_brain_experience_task ON brain_experiences(scope, task_id, id);
     CREATE INDEX IF NOT EXISTS idx_brain_experience_curve ON brain_experiences(scope, scope_index);
     CREATE INDEX IF NOT EXISTS idx_brain_hazards ON brain_action_values(scope, dimension, cell_x, cell_z);
+    CREATE INDEX IF NOT EXISTS idx_voyager_curriculum_status ON voyager_curriculum(scope, status, tier);
   `);
 }
 

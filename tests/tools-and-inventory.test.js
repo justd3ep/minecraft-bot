@@ -1314,3 +1314,105 @@ test('collect_blocks quarantines whole unreachable cluster on path timeout and a
   assert.equal(res.ok, true);
   assert.equal(res.minedCount, 1);
 });
+
+test('smelt_item places inventory furnace if distant furnace is unreachable, place_block steps out of hitbox, and eat_food restores low hunger in one call', async () => {
+  const { createBuildingTools } = require('../src/tools/building');
+  const cfg = buildConfig();
+  const registry = new ToolRegistry({ config: cfg });
+  registry.registerMany([
+    ...createCraftingTools({ memoryManager: null }),
+    ...createCombatTools({ config: cfg, memoryManager: null }),
+    ...createBuildingTools({ config: cfg, memoryManager: null }),
+  ]);
+
+  // 1. smelt_item falls back to placing inventory furnace when distant furnace throws path timeout
+  const furnaceId = mcData26.blocksByName.furnace.id;
+  const rawIronId = mcData26.itemsByName.raw_iron.id;
+  const coalId = mcData26.itemsByName.coal.id;
+  const ironIngotId = mcData26.itemsByName.iron_ingot.id;
+  const placedBlocks = new Map();
+  placedBlocks.set('-20,64,-20', { name: 'furnace', type: furnaceId, boundingBox: 'block', position: new Vec3(-20, 64, -20) });
+
+  const inv = [
+    { name: 'furnace', type: furnaceId, count: 1, slot: 9 },
+    { name: 'raw_iron', type: rawIronId, count: 1, slot: 10 },
+    { name: 'coal', type: coalId, count: 1, slot: 11 },
+  ];
+  let furnaceOpenedAt = null;
+  let furnaceStep = 0;
+
+  const smeltBot = {
+    version: '26.1',
+    health: 20,
+    food: 14,
+    entity: { position: new Vec3(0, 64, 0) },
+    game: { dimension: 'overworld' },
+    registry: mcData26,
+    inventory: { slots: new Array(46).fill(null), items: () => inv },
+    findBlocks: () => [new Vec3(-20, 64, -20)],
+    blockAt: (p) => {
+      const k = `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+      if (placedBlocks.has(k)) return placedBlocks.get(k);
+      if (Math.floor(p.y) <= 63) return { name: 'stone', type: 1, boundingBox: 'block', position: p.floored() };
+      return { name: 'air', type: 0, boundingBox: 'empty', position: p.floored() };
+    },
+    pathfinder: {
+      setGoal: () => {},
+      goto: async (goal) => {
+        if (Math.round(goal.x) === -20) throw new Error('Took to long to decide path to goal!');
+        smeltBot.entity.position = new Vec3(goal.x, goal.y, goal.z);
+      },
+    },
+    equip: async () => {},
+    lookAt: async () => {},
+    placeBlock: async (ref, face) => {
+      const target = ref.position.plus(face);
+      const itemName = placedBlocks.size === 1 ? 'furnace' : 'oak_planks';
+      placedBlocks.set(`${target.x},${target.y},${target.z}`, {
+        name: itemName,
+        type: furnaceId,
+        boundingBox: 'block',
+        position: target,
+      });
+    },
+    openFurnace: async (blk) => {
+      furnaceOpenedAt = blk.position;
+      return {
+        putFuel: async () => {},
+        putInput: async () => {},
+        outputItem: () => (furnaceStep++ >= 0 ? { name: 'iron_ingot', type: ironIngotId, count: 1 } : null),
+        takeOutput: async () => {
+          inv.push({ name: 'iron_ingot', type: ironIngotId, count: 1, slot: 12 });
+          return { name: 'iron_ingot', count: 1 };
+        },
+        close: () => {},
+      };
+    },
+  };
+
+  const smeltRes = await registry.executeTool('smelt_item', { outputItem: 'iron_ingot', count: 1 }, { bot: smeltBot });
+  assert.equal(smeltRes.ok, true);
+  assert.ok(furnaceOpenedAt);
+  assert.notEqual(furnaceOpenedAt.x, -20);
+
+  // 2. place_block steps aside when target overlaps bot's own hitbox
+  inv.push({ name: 'oak_planks', type: mcData26.itemsByName.oak_planks.id, count: 4, slot: 13 });
+  smeltBot.entity.position = new Vec3(5, 64, 5);
+  const placeRes = await registry.executeTool(
+    'place_block',
+    { blockType: 'oak_planks', x: 5, y: 64, z: 5 },
+    { bot: smeltBot }
+  );
+  assert.equal(placeRes.ok, true);
+  assert.equal(placeRes.placedBlock, 'oak_planks');
+
+  // 3. eat_food eats multiple low-saturation items in one call up to >= 18 food
+  inv.push({ name: 'potato', type: mcData26.itemsByName.potato.id, count: 6, slot: 14 });
+  smeltBot.consume = async () => {
+    smeltBot.food = Math.min(20, smeltBot.food + 1);
+  };
+  const eatRes = await registry.executeTool('eat_food', { foodName: 'potato' }, { bot: smeltBot });
+  assert.equal(eatRes.ok, true);
+  assert.equal(eatRes.itemsEaten.length, 4);
+  assert.equal(smeltBot.food, 18);
+});

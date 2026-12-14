@@ -35,17 +35,39 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
   const id = bot.registry.blocksByName[blockName]?.id;
   if (id === undefined) return null;
 
-  let block = bot.findBlock({ matching: id, maxDistance: 24 });
-  if (block) {
-    await gotoWithTimeout(bot, block.position, 3, 8000);
-    return block;
+  const botPos = bot.entity?.position;
+  let candidatePositions = [];
+  if (typeof bot.findBlocks === 'function') {
+    candidatePositions = bot.findBlocks({ matching: id, maxDistance: 24, count: 6 }) || [];
+  } else if (typeof bot.findBlock === 'function') {
+    const single = bot.findBlock({ matching: id, maxDistance: 24 });
+    if (single?.position) candidatePositions = [single.position];
   }
 
-  // Try placing from inventory
+  if (botPos && candidatePositions.length > 1) {
+    candidatePositions.sort((a, b) => botPos.distanceTo(a) - botPos.distanceTo(b));
+  }
+
+  let lastGotoErr = null;
+  for (const pos of candidatePositions) {
+    const block = bot.blockAt(pos);
+    if (!block || block.name !== blockName) continue;
+    try {
+      await gotoWithTimeout(bot, block.position, 3, 4500);
+      return block;
+    } catch (err) {
+      lastGotoErr = err;
+    }
+  }
+
+  // Try placing from inventory if no nearby station exists or existing stations are unreachable
   const item = (bot.inventory?.items() || []).find(
     (i) => normalizeMinecraftName(i.name) === blockName
   );
-  if (!item) return null;
+  if (!item) {
+    if (lastGotoErr) throw lastGotoErr;
+    return null;
+  }
 
   const basePos = bot.entity.position.floored();
   const candidateOffsets = [
@@ -53,8 +75,20 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
     new Vec3(-1, 0, 0),
     new Vec3(0, 0, 1),
     new Vec3(0, 0, -1),
+    new Vec3(1, 0, 1),
+    new Vec3(-1, 0, -1),
+    new Vec3(1, 1, 0),
+    new Vec3(-1, 1, 0),
+    new Vec3(0, 1, 1),
+    new Vec3(0, 1, -1),
+    new Vec3(1, -1, 0),
+    new Vec3(-1, -1, 0),
+    new Vec3(0, -1, 1),
+    new Vec3(0, -1, -1),
     new Vec3(2, 0, 0),
+    new Vec3(-2, 0, 0),
     new Vec3(0, 0, 2),
+    new Vec3(0, 0, -2),
   ];
 
   for (const offset of candidateOffsets) {
@@ -68,25 +102,31 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
       belowBlock &&
       belowBlock.boundingBox === 'block'
     ) {
-      await bot.equip(item, 'hand');
-      await bot.placeBlock(belowBlock, new Vec3(0, 1, 0));
-      const placed = bot.blockAt(placePos);
-      if (placed && placed.name === blockName) {
-        if (memoryManager) {
-          memoryManager.saveLocation({
-            name: `${blockName}_${placePos.x}_${placePos.y}_${placePos.z}`,
-            category: 'station',
-            dimension: bot.game?.dimension || 'overworld',
-            x: placePos.x,
-            y: placePos.y,
-            z: placePos.z,
-            notes: `Bot placed ${blockName}`,
-          });
+      try {
+        await bot.equip(item, 'hand');
+        await bot.placeBlock(belowBlock, new Vec3(0, 1, 0));
+        await sleep(80);
+        const placed = bot.blockAt(placePos);
+        if (placed && placed.name === blockName) {
+          if (memoryManager) {
+            memoryManager.saveLocation({
+              name: `${blockName}_${placePos.x}_${placePos.y}_${placePos.z}`,
+              category: 'station',
+              dimension: bot.game?.dimension || 'overworld',
+              x: placePos.x,
+              y: placePos.y,
+              z: placePos.z,
+              notes: `Bot placed ${blockName}`,
+            });
+          }
+          return placed;
         }
-        return placed;
+      } catch (_err) {
+        // Try next nearby offset
       }
     }
   }
+  if (lastGotoErr) throw lastGotoErr;
   return null;
 }
 

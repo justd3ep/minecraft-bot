@@ -16,6 +16,7 @@ data/*.sqlite
 data/learnings.md
 data/autobuild-analysis/
 data/brain-skills/
+data/voyager-skills/
 logs/*.log
 logs/*.log.*
 

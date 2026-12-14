@@ -177,6 +177,9 @@ class TerminalPrompt {
       this.printLine(`[BRAIN] ${entry.tool}: reward ${entry.reward >= 0 ? '+' : ''}${entry.reward}` +
         `${entry.diamonds ? ` | earned diamonds +${entry.diamonds}` : ''}${entry.healthLost ? ` | HP lost ${entry.healthLost}` : ''}${entry.deaths ? ' | DEATH' : ''}`);
     });
+    bind(this.experienceBrain?.voyager, 'voyager_skill_learned', (ev) => {
+      this.printLine(`[VOYAGER] ${ev.upgraded ? 'Upgraded' : 'Learned'} verified skill "${ev.skillName}" v${ev.version} (successes: ${ev.successCount})`);
+    });
 
     bind(this.autoLearner, 'task_reviewed', (review) => {
       if (review.source === 'ai') {
@@ -230,7 +233,8 @@ class TerminalPrompt {
           '  /thoughts           Show recent LLM reasoning and action decisions',
           '  /skills [name]      List loaded Markdown skills (or /skills reload, /skills <name>)',
           '  /learnings          Show saved survival & shortcut lessons from learnings.md',
-          '  /brain [curve|skills] Show persistent experience/Q-learning statistics, curve, or learned skill files',
+          '  /brain [curve|skills|voyager] Show experience stats, learning curve, Q-skills, or Voyager skills',
+          '  /curriculum         Show Voyager progression milestones and next suggested task',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
           '  /provider [name]    Show or switch active API provider (openrouter | nous)',
           '  /model [id]         Show or switch the exact active model ID',
@@ -256,13 +260,54 @@ class TerminalPrompt {
         const skills = brain.listSkills();
         for (const s of skills) this.printLine(`${s.tool_name} ${s.target}: Q=${s.q_value.toFixed(2)}, observations=${s.visits}, HP lost=${s.health_lost}, deaths=${s.deaths} | ${s.skill_path}`);
         if (!skills.length) this.printLine('No rewarded/harmful skills recorded yet.');
+      } else if (lower === '/brain voyager') {
+        const vSkills = brain.voyager?.listSkills(15) || [];
+        const vStats = brain.voyager?.getStats() || { skills: 0, upgradedVersions: 0, curriculumCompleted: 0, curriculumFailed: 0 };
+        this.printLine(
+          `Voyager Skill Library: ${vStats.skills} skill(s), ${vStats.upgradedVersions} upgrade(s) | Curriculum: ${vStats.curriculumCompleted} completed, ${vStats.curriculumFailed} failed`
+        );
+        for (const vs of vSkills) {
+          this.printLine(`  - ${vs.name} v${vs.version} [critic=${vs.criticScore}, ok=${vs.successCount}, fail=${vs.failCount}]: ${vs.steps.map((st) => st.tool).join(' -> ')}`);
+        }
+        if (!vSkills.length) this.printLine('No verified Voyager skills recorded yet.');
       } else {
         const s = brain.getStats();
         this.printLine(`Experience brain: SQLite + observational Q-learning (CPU) | events ${s.events} | actions ${s.actions} | verified safe progress ${s.safe_actions}`);
         this.printLine(`Reward ${s.total_reward.toFixed(1)} | diamonds earned ${s.diamonds} | HP lost ${s.health_lost} | deaths ${s.deaths}`);
+        if (s.voyager) {
+          this.printLine(
+            `Voyager Learning: verifiedSkills=${s.voyager.skills} (upgrades=${s.voyager.upgradedVersions}) | ` +
+              `curriculum=${s.voyager.curriculumCompleted} completed / ${s.voyager.curriculumFailed} failed`
+          );
+        }
+        if (s.smartBrain) {
+          this.printLine(
+            `SmartBrainLib: activity=${s.smartBrain.activity} | running=[${(s.smartBrain.runningBehaviours || []).join(', ') || 'none'}] | ` +
+              `hostiles=${s.smartBrain.nearbyHostiles?.length || 0} | projectiles=${s.smartBrain.incomingProjectiles || 0} | ` +
+              `stations=${s.smartBrain.nearbyStations?.length || 0} | unreachable=${s.smartBrain.unreachableTargets || 0}`
+          );
+        }
         this.printLine(`Generated skill files: ${brain.skillsDir}`);
       }
       return { handled: true, command: 'brain' };
+    }
+
+    if (lower === '/curriculum' || lower === 'curriculum') {
+      const voyager = this.experienceBrain?.voyager;
+      if (!voyager?.enabled) {
+        this.printLine('Voyager curriculum is disabled.');
+        return { handled: true, command: 'curriculum' };
+      }
+      const prog = voyager.getCurriculumProgress();
+      const next = voyager.proposeNextTask();
+      this.printLine(`Voyager Curriculum (${prog.completed.length}/${prog.totalMilestones} milestones completed, ${prog.failed.length} failed):`);
+      if (next) {
+        this.printLine(`  Next suggested task (tier ${next.tier}): "${next.task}"`);
+        this.printLine(`  Context: ${next.context}`);
+      } else {
+        this.printLine('  All curriculum milestones satisfied!');
+      }
+      return { handled: true, command: 'curriculum' };
     }
 
     if (lower === '/quit' || lower === '/exit' || lower === 'exit' || lower === 'quit') {

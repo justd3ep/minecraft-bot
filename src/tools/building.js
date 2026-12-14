@@ -115,8 +115,62 @@ function createBuildingTools({ config, memoryManager, logger }) {
           };
         }
 
+        const isInsideBotHitbox = () => {
+          const feet = bot.entity?.position?.floored?.();
+          if (!feet) return false;
+          return feet.x === x && feet.z === z && (y === feet.y || y === feet.y + 1);
+        };
+
+        if (isInsideBotHitbox() && typeof bot.pathfinder?.goto === 'function') {
+          for (const stepDir of [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)]) {
+            const standPos = targetPos.plus(stepDir);
+            const standBlock = bot.blockAt(standPos);
+            const headBlock = bot.blockAt(standPos.offset(0, 1, 0));
+            const floorBlock = bot.blockAt(standPos.offset(0, -1, 0));
+            if (
+              (!standBlock || standBlock.boundingBox === 'empty') &&
+              (!headBlock || headBlock.boundingBox === 'empty') &&
+              floorBlock &&
+              floorBlock.boundingBox === 'block'
+            ) {
+              let stepTimer = null;
+              try {
+                await Promise.race([
+                  bot.pathfinder.goto(new goals.GoalBlock(standPos.x, standPos.y, standPos.z)),
+                  new Promise((_, reject) => {
+                    stepTimer = setTimeout(() => reject(new Error('Step aside timed out')), 2500);
+                  }),
+                ]);
+              } catch (_err) {
+                bot.pathfinder?.setGoal?.(null);
+              } finally {
+                if (stepTimer) clearTimeout(stepTimer);
+              }
+              if (!isInsideBotHitbox()) break;
+            }
+          }
+        }
+
+        if (isInsideBotHitbox()) {
+          return {
+            ok: false,
+            errorCode: 'POSITION_OCCUPIED_BY_BOT',
+            error: `Cannot place ${targetName} at (${x}, ${y}, ${z}) because the bot is standing inside that block.`,
+          };
+        }
+
         if (bot.entity.position.distanceTo(targetPos) > 4.2) {
-          await bot.pathfinder.goto(new goals.GoalNear(x, y, z, 3));
+          let moveTimer = null;
+          try {
+            await Promise.race([
+              bot.pathfinder.goto(new goals.GoalNear(x, y, z, 3)),
+              new Promise((_, reject) => {
+                moveTimer = setTimeout(() => reject(new Error('Navigation timed out')), 5000);
+              }),
+            ]);
+          } finally {
+            if (moveTimer) clearTimeout(moveTimer);
+          }
         }
 
         const offsets = [
@@ -148,9 +202,16 @@ function createBuildingTools({ config, memoryManager, logger }) {
         }
 
         await bot.equip(item, 'hand');
+        if (typeof bot.lookAt === 'function') {
+          await bot.lookAt(refBlock.position.offset(0.5, 0.5, 0.5).plus(faceVec.scaled(0.5)), true);
+        }
         await bot.placeBlock(refBlock, faceVec);
 
-        const placed = bot.blockAt(targetPos);
+        let placed = bot.blockAt(targetPos);
+        if (placed?.name !== targetName) {
+          await new Promise((r) => setTimeout(r, 80));
+          placed = bot.blockAt(targetPos);
+        }
         return {
           ...(placed?.name === targetName
             ? { placedBlock: placed.name }

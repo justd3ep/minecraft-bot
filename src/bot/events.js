@@ -106,12 +106,32 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
 
   bot.on('entityHurt', (entity) => {
     if (!bot.entity || entity !== bot.entity) return;
+    const rangedMobTypes = new Set([
+      'skeleton',
+      'stray',
+      'bogged',
+      'pillager',
+      'blaze',
+      'ghast',
+      'witch',
+      'guardian',
+      'elder_guardian',
+      'shulker',
+      'breeze',
+    ]);
     const nearestThreat = bot.nearestEntity((e) => {
       if (!e || e === bot.entity || !e.position) return false;
       const dist = bot.entity.position.distanceTo(e.position);
-      if (dist > 20) return false;
       const name = normalizeMinecraftName(e.name || '');
-      return e.type === 'hostile' || HOSTILE_MOB_TYPES.has(name);
+      const isRanged = rangedMobTypes.has(name);
+      if (isRanged) {
+        return dist <= 18;
+      }
+      // Never falsely blame distant neutral endermen for fall/suffocation/environmental damage
+      if (name === 'enderman') {
+        return dist <= 4.5;
+      }
+      return dist <= 6.5 && (e.type === 'hostile' || HOSTILE_MOB_TYPES.has(name));
     });
 
     emitter.emit('bot_hurt', {

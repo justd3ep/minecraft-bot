@@ -19,6 +19,71 @@ const HEADER_TO_CATEGORY = Object.fromEntries(
 
 const MAX_ENTRIES_PER_SECTION = 25;
 
+const VOLATILE_ARG_KEYS = new Set([
+  'x', 'y', 'z',
+  'minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ',
+  'originX', 'originY', 'originZ',
+  'centerX', 'centerY', 'centerZ',
+  'planId',
+]);
+
+function stripVolatileArgs(args) {
+  if (!args || typeof args !== 'object') return null;
+  const cleaned = {};
+  for (const [k, v] of Object.entries(args)) {
+    if (!VOLATILE_ARG_KEYS.has(k) && v !== undefined) {
+      cleaned[k] = v;
+    }
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : null;
+}
+
+const RECOVERY_COMPATIBLE_FIXES = {
+  INSUFFICIENT_TOOL_TIER: new Set(['craft_item', 'equip_item', 'collect_blocks', 'smelt_item']),
+  MISSING_INGREDIENTS: new Set(['collect_blocks', 'craft_item', 'smelt_item', 'mine_block', 'store_items', 'open_chest']),
+  CRAFTING_TABLE_REQUIRED: new Set(['craft_item', 'collect_blocks', 'place_block']),
+  FURNACE_REQUIRED: new Set(['craft_item', 'collect_blocks', 'smelt_item', 'place_block']),
+  MISSING_FUEL: new Set(['collect_blocks', 'craft_item', 'smelt_item', 'store_items']),
+  MISSING_SMELT_INPUT: new Set(['collect_blocks', 'mine_block', 'store_items']),
+  MISSING_BUILD_MATERIALS: new Set(['collect_blocks', 'craft_item', 'smelt_item', 'store_items']),
+  NO_REACHABLE_BLOCKS: new Set(['explore_area', 'return_to_base']),
+  NO_MORE_REACHABLE_BLOCKS: new Set(['explore_area', 'return_to_base']),
+  RESOURCE_NOT_FOUND: new Set(['explore_area', 'return_to_base']),
+  BLOCK_NOT_FOUND: new Set(['explore_area', 'return_to_base']),
+  INVENTORY_FULL: new Set(['store_items', 'drop_items', 'return_to_base']),
+  NO_REFERENCE_BLOCK: new Set(['place_block', 'edit_structure', 'move_to']),
+  POSITION_OCCUPIED: new Set(['place_block', 'edit_structure', 'move_to']),
+  POSITION_OCCUPIED_BY_BOT: new Set(['place_block', 'move_to']),
+};
+
+function isCompatibleRecoveryFix(failedEntry, fixEntry) {
+  if (!failedEntry || !fixEntry) return false;
+  const code = String(failedEntry.errorCode || '').trim();
+  if (code === 'TOOL_TIMEOUT' || code === 'NAVIGATION_TIMEOUT' || code === 'MAX_MINING_DURATION_EXCEEDED') {
+    return false; // Timeouts on a single coordinate do not generalize into another tool rule
+  }
+  if (failedEntry.name === 'explore_area' && fixEntry.name === 'move_to') {
+    return false;
+  }
+  const allowedFixes = RECOVERY_COMPATIBLE_FIXES[code];
+  if (!allowedFixes) return false;
+  return allowedFixes.has(fixEntry.name);
+}
+
+function isStaleOrNoisyLesson(category, text) {
+  const s = String(text || '');
+  if (/openrouter rejected request|nous api rejected request|missing tags|rate limit exceeded/i.test(s)) {
+    return true;
+  }
+  if (
+    category === 'failures' &&
+    /^when\s+"(?:collect_blocks|explore_area|mine_block|find_nearest_block)"\s+failed.*fixed it by running\s+(?:mine_block|move_to|scan_structure|craft_item)\([^)]*"x"\s*:/i.test(s)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 function createEmptySections() {
   return {
     summaries: [],
@@ -259,6 +324,7 @@ class AutoLearner extends EventEmitter {
 
     this.reloadIfChanged();
     const targetCat = SECTION_HEADERS[category] ? category : 'notes';
+    if (isStaleOrNoisyLesson(targetCat, cleanText)) return null;
     const normKey = key ? normalizeEntryKey(key) : normalizeEntryKey(cleanText);
     const normFull = normalizeEntryKey(cleanText);
     const semSig = extractSemanticSignature(cleanText);
@@ -439,10 +505,12 @@ class AutoLearner extends EventEmitter {
       emitLearned: false,
     });
 
-    // 1. Learn fast winning workflow (filtered against noise / incomplete chest-open runs)
+    // 1. Learn fast winning workflow strictly from clean, low-damage, verified runs
     if (
-      review.verified.startsWith('verified') &&
+      review.verified === 'verified' &&
+      review.hpDelta > -4 &&
       review.actionTools.length > 0 &&
+      review.actionTools.length <= 6 &&
       !(
         review.actionTools.length === 1 &&
         review.actionTools[0].name === 'open_chest' &&
@@ -452,9 +520,8 @@ class AutoLearner extends EventEmitter {
       const chain = review.actionTools
         .slice(0, 5)
         .map((t) => {
-          const argSummary = t.args && Object.keys(t.args).length > 0
-            ? JSON.stringify(t.args)
-            : '';
+          const safeArgs = stripVolatileArgs(t.args);
+          const argSummary = safeArgs ? JSON.stringify(safeArgs) : '';
           return `${t.name}(${argSummary})`;
         })
         .join(' -> ');
@@ -575,9 +642,16 @@ class AutoLearner extends EventEmitter {
       'READ_ERROR',
       'HTTP_ERROR',
       'CANCELLED',
+      'TASK_REQUEST_LIMIT',
+      'NO_PROGRESS',
+      'MODEL_OUTPUT_LIMIT',
     ]);
     if (task.errorCode && ignoredCodes.has(task.errorCode)) return null;
-    if (/openrouter|nous api|rejected request|rate limit|api key|missing tags/i.test(String(task.errorMessage || ''))) {
+    if (
+      /openrouter|nous api|rejected request|rate limit|api key|missing tags|task limit of \d+ ai requests|box fills and bulk clearing are disabled/i.test(
+        String(task.errorMessage || '')
+      )
+    ) {
       return null;
     }
 
@@ -650,19 +724,20 @@ class AutoLearner extends EventEmitter {
       const entry = history[i];
       if (entry.ok !== false) continue;
       if (entry.errorCode === 'FOOD_FULL' || entry.errorCode === 'CANCELLED') continue;
-      const fix = history.slice(i + 1).find((next) => {
+      const fix = history.slice(i + 1, i + 4).find((next) => {
         if (!next.ok || skippedReadOnly.has(next.name) || nonRecoveryTools.has(next.name)) return false;
         // Ignore retrying the exact same tool (especially with identical args), which would teach a loop
         if (next.name === entry.name) return false;
-        return true;
+        return isCompatibleRecoveryFix(entry, next);
       });
       if (fix) {
+        const cleanFixArgs = stripVolatileArgs(fix.args);
         recoveredFailures.push({
           failedTool: entry.name,
           errorCode: entry.errorCode || null,
           error: entry.error || null,
           fixTool: fix.name,
-          fixArgs: fix.args && Object.keys(fix.args).length > 0 ? fix.args : null,
+          fixArgs: cleanFixArgs,
         });
       }
     }
@@ -873,9 +948,9 @@ class AutoLearner extends EventEmitter {
     };
 
     for (const [cat, entries] of Object.entries(this._sections)) {
+      if (cat === 'summaries') continue;
       for (const entry of entries) {
-        // Ignore stale API rejection error entries if any remain in learnings.md
-        if (/openrouter rejected request|nous api rejected request|missing tags|rate limit exceeded/i.test(entry.text)) {
+        if (isStaleOrNoisyLesson(cat, entry.text)) {
           continue;
         }
         const textLower = entry.text.toLowerCase();

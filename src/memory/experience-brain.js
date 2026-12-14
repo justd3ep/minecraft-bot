@@ -7,6 +7,7 @@ const EventEmitter = require('events');
 const { HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { redactSecrets } = require('../utils/logger');
 const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObjective } = require('../ai/objective');
+const { VoyagerLearner } = require('./voyager-learner');
 
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
 const STOP_WORDS = new Set(['the', 'and', 'this', 'that', 'with', 'from', 'then', 'please', 'now', 'again', 'into', 'your']);
@@ -45,14 +46,16 @@ function contextFor(state, critical = 5) {
 /** Persistent, observational tabular Q-learning. It never trains the remote LLM
  * or performs random/risky actions to collect training data. */
 class ExperienceBrain extends EventEmitter {
-  constructor({ memoryManager, config = {}, logger, getTask = () => null, now = Date.now } = {}) {
+  constructor({ memoryManager, config = {}, logger, getTask = () => null, smartBrain = null, now = Date.now } = {}) {
     super();
     this.memory = memoryManager;
     this.db = memoryManager.db;
     this.config = config;
     this.logger = logger;
     this.getTask = getTask;
+    this.smartBrain = smartBrain;
     this.now = now;
+    this.voyager = new VoyagerLearner({ memoryManager, config, logger });
     this.enabled = config.learning?.enabled !== false;
     this.scope = `${config.minecraft?.host || 'local'}:${config.minecraft?.port || 25565}/${config.minecraft?.username || 'bot'}`;
     this.sessionId = crypto.randomUUID();
@@ -75,18 +78,36 @@ class ExperienceBrain extends EventEmitter {
     try { return fn(); } catch (err) { this.logger?.warn(`Experience learning failed: ${err.message}`); return null; }
   }
 
+  setSmartBrain(smartBrain) {
+    this.smartBrain = smartBrain || null;
+    if (this.attached && this.smartBrain?.attachBot) {
+      this.smartBrain.attachBot(this.attached);
+    }
+    return this.smartBrain;
+  }
+
   attachBot(bot) {
     this.detachBot();
     if (!this.enabled || !bot?.on) return;
     this.attached = bot;
     this.lastState = captureLearningState(bot);
     this.dead = false;
+    this.smartBrain?.attachBot?.(bot);
     let lastSample = 0;
     const bind = (event, fn) => { bot.on(event, fn); this.listeners.push([event, fn]); };
-    bind('health', () => this._safe(() => this.observeState(bot)));
+    bind('health', () => {
+      this._safe(() => this.observeState(bot));
+      this._safe(() => this.smartBrain?.tick?.(this.now(), { force: (bot.health ?? 20) <= (this.config.safety?.criticalHealthThreshold ?? 5) }));
+    });
     bind('death', () => this._safe(() => this.observeDeath(bot)));
-    bind('respawn', () => { this.dead = false; this.lastState = captureLearningState(bot); this.lastAction = null; });
+    bind('respawn', () => {
+      this.dead = false;
+      this.lastState = captureLearningState(bot);
+      this.lastAction = null;
+      this.smartBrain?.attachBot?.(bot);
+    });
     bind('physicsTick', () => {
+      this._safe(() => this.smartBrain?.tick?.(this.now()));
       if (this.now() - lastSample < 1000) return;
       lastSample = this.now();
       this._safe(() => this.observeState(bot));
@@ -95,6 +116,7 @@ class ExperienceBrain extends EventEmitter {
   }
 
   detachBot() {
+    this.smartBrain?.detachBot?.();
     for (const [event, fn] of this.listeners) this.attached?.removeListener?.(event, fn);
     this.listeners = [];
     this.attached = null;
@@ -318,7 +340,7 @@ class ExperienceBrain extends EventEmitter {
     const steps = actions.filter(e => e.safe_success || JSON.parse(e.outcome_json).ok === false)
       .map(e => ({ tool: e.tool_name, args: JSON.parse(e.args_json), ok: JSON.parse(e.outcome_json).ok }));
     const signature = tokens(task.instruction).sort().join('-');
-    return this._record({ eventKey: `task:${this.scope}:${task.id}:${task.status}`, kind: 'workflow', toolName: 'workflow',
+    const id = this._record({ eventKey: `task:${this.scope}:${task.id}:${task.status}`, kind: 'workflow', toolName: 'workflow',
       actionKey: `workflow:${hash(`${signature}|${steps.map(s => s.tool).join('>')}`)}`, task, args: { steps },
       before: actions[0] ? JSON.parse(actions[0].before_json) : null,
       after: actions.at(-1) ? JSON.parse(actions.at(-1).after_json) : null,
@@ -326,11 +348,21 @@ class ExperienceBrain extends EventEmitter {
       updatePolicy: gameplay && actions.length > 0,
       safeSuccess: verified && !healthLoss && !deaths, outcome: { ok: verified, status: task.status, episodeReturn, steps },
     });
+    if (this.voyager?.enabled) {
+      const durationMs = task.createdAt ? Math.max(0, this.now() - (Date.parse(task.createdAt) || this.now())) : 0;
+      this.voyager.recordTaskOutcome(task, { reward: episodeReturn, durationMs });
+    }
+    return id;
   }
 
   getStats() {
-    return this.db.prepare('SELECT * FROM brain_metrics WHERE scope=?').get(this.scope) ||
+    const base = this.db.prepare('SELECT * FROM brain_metrics WHERE scope=?').get(this.scope) ||
       { events: 0, actions: 0, safe_actions: 0, diamonds: 0, health_lost: 0, deaths: 0, total_reward: 0 };
+    return {
+      ...base,
+      ...(this.smartBrain ? { smartBrain: this.smartBrain.getCompactSummary() } : {}),
+      ...(this.voyager?.enabled ? { voyager: this.voyager.getStats() } : {}),
+    };
   }
 
   close() {
@@ -358,7 +390,7 @@ class ExperienceBrain extends EventEmitter {
       FROM brain_experiences WHERE scope=? GROUP BY batch ORDER BY batch DESC LIMIT ?`).all(this.scope, limit).reverse();
   }
 
-  getRelevantContext({ query = '', position = null, dimension = 'overworld', limit = 4 } = {}) {
+  getRelevantContext({ query = '', position = null, dimension = 'overworld', stateSnapshot = null, limit = 4 } = {}) {
     if (!this.enabled) return null;
     const queryTokens = tokens(query);
     let candidates = [];
@@ -368,11 +400,12 @@ class ExperienceBrain extends EventEmitter {
         WHERE p.scope=? AND t.token IN (${queryTokens.map(() => '?').join(',')}) ORDER BY p.last_seen_at DESC LIMIT 80`).all(this.scope, ...queryTokens);
     }
     const score = row => queryTokens.reduce((n, token) => n + (`${row.instruction} ${row.tool_name} ${row.target}`.toLowerCase().includes(token) ? 2 : 0), 0) +
-      Math.min(3, Math.log1p(row.visits)) + (row.deaths || row.health_lost ? 1 : Math.min(2, Math.max(0, row.q_value) / 10));
-    const lessons = candidates.sort((a, b) => score(b) - score(a)).slice(0, limit).map(row => ({
+      Math.min(3, Math.log1p(row.visits)) + (row.deaths || row.health_lost ? 3 : row.safe_successes >= 2 ? 3 + Math.min(2, Math.max(0, row.q_value) / 10) : Math.min(1, Math.max(0, row.q_value) / 10));
+    const filtered = candidates.filter(row => !(row.tool_name === 'workflow' && row.safe_successes === 0 && row.health_lost === 0 && row.deaths === 0));
+    const lessons = filtered.sort((a, b) => score(b) - score(a)).slice(0, limit).map(row => ({
       tool: row.tool_name, target: row.target, q: Math.round(row.q_value * 100) / 100, observations: row.visits,
       safeSuccesses: row.safe_successes, healthLost: row.health_lost, deaths: row.deaths,
-      recommendation: row.deaths || row.health_lost ? 'caution: harm observed; use safer alternatives' : row.safe_successes >= 3 ? 'repeated safe success' : 'tentative evidence',
+      recommendation: row.deaths || row.health_lost ? 'caution: harm observed; use safer alternatives' : row.safe_successes >= 3 ? 'repeated safe success' : row.safe_successes > 0 ? 'tentative evidence' : 'caution: failed prerequisite or unverified',
       context: row.context_key, example: row.instruction.slice(0, 160), skillPath: row.skill_path,
       exampleWorkflow: (JSON.parse(row.args_json).steps || []).slice(0, 8).map(step => ({ tool: step.tool, ok: step.ok,
         args: Object.fromEntries(Object.entries(step.args || {}).filter(([key]) =>
@@ -382,7 +415,17 @@ class ExperienceBrain extends EventEmitter {
       WHERE scope=? AND dimension=? AND cell_x BETWEEN ? AND ? AND cell_z BETWEEN ? AND ? AND (health_lost>0 OR deaths>0)
       ORDER BY deaths DESC,health_lost DESC LIMIT 3`).all(this.scope, dimension, Math.floor(position.x / 16) - 1,
       Math.floor(position.x / 16) + 1, Math.floor(position.z / 16) - 1, Math.floor(position.z / 16) + 1) : [];
-    return { mode: 'observational tabular Q-learning (CPU)', safetyPriority: 'Health loss/death outweigh diamonds. Follow the current objective; never farm reward via transfers or risky experiments.', lessons, nearbyHazards: hazards };
+    const voyagerCtx = this.voyager?.enabled
+      ? this.voyager.getPromptContext({ query, stateSnapshot, limit: 3 })
+      : null;
+    return {
+      mode: 'observational tabular Q-learning (CPU) + SmartBrainLib + Voyager',
+      safetyPriority: 'Health loss/death outweigh diamonds. Follow the current objective; never farm reward via transfers or risky experiments.',
+      ...(this.smartBrain ? { smartBrain: this.smartBrain.getCompactSummary() } : {}),
+      ...(voyagerCtx ? { voyager: voyagerCtx } : {}),
+      lessons,
+      nearbyHazards: hazards,
+    };
   }
 }
 

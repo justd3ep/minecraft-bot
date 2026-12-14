@@ -296,3 +296,57 @@ test('AutoLearner prevents API error loops, blind self-retry rules, death spam, 
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('AutoLearner keeps learning strict: blocks noisy shortcuts, coordinate-locked fixes, and task-limit spam', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-autolearn-strict-'));
+  const mdPath = path.join(tmpDir, 'learnings.md');
+
+  const learner = new AutoLearner(mdPath, { llmReflectEnabled: false });
+
+  // 1. TASK_REQUEST_LIMIT and NO_PROGRESS aborts must not pollute learnings.md
+  assert.equal(
+    learner.observeTaskFailure({
+      status: 'failed',
+      instruction: 'finish your bunker bro',
+      errorCode: 'TASK_REQUEST_LIMIT',
+      errorMessage: 'Stopped at the task limit of 40 AI requests.',
+    }),
+    null
+  );
+
+  // 2. Recovered / heavy-damage runs must not be promoted to Fast Shortcuts, and TOOL_TIMEOUT -> mine_block(x,y,z) must be ignored
+  const noisyReview = learner.observeTaskCompletion({
+    status: 'completed',
+    instruction: 'mine 10 diamond',
+    createdAt: new Date(Date.now() - 5000).toISOString(),
+    _startSnapshot: { health: 20, inventoryCounts: {}, equipped: {} },
+    _endSnapshot: { health: 12, inventoryCounts: { diamond: 10 }, equipped: {} },
+    _toolHistory: [
+      { name: 'collect_blocks', args: { blockType: 'diamond_ore' }, ok: false, errorCode: 'TOOL_TIMEOUT' },
+      { name: 'mine_block', args: { blockType: 'deepslate_diamond_ore', x: -17, y: -53, z: -3 }, ok: true },
+    ],
+  });
+  assert.equal(noisyReview.recoveredFailures.length, 0);
+  assert.doesNotMatch(fs.readFileSync(mdPath, 'utf8'), /fastest path/);
+  assert.doesNotMatch(fs.readFileSync(mdPath, 'utf8'), /-53/);
+
+  // 3. Clean verified workflow strips ephemeral x/y/z coordinates from shortcuts and suppresses summaries in prompt retrieval
+  learner.observeTaskCompletion({
+    status: 'completed',
+    instruction: 'collect 8 oak_log',
+    createdAt: new Date(Date.now() - 2000).toISOString(),
+    _startSnapshot: { health: 20, inventoryCounts: {}, equipped: {} },
+    _endSnapshot: { health: 20, inventoryCounts: { oak_log: 8 }, equipped: {} },
+    _toolHistory: [
+      { name: 'move_to', args: { x: 100, y: 64, z: -40, range: 3 }, ok: true },
+      { name: 'collect_blocks', args: { blockType: 'oak_log', count: 8 }, ok: true },
+    ],
+  });
+  const md = fs.readFileSync(mdPath, 'utf8');
+  assert.match(md, /For "collect 8 oak_log": fastest path was move_to\(\{"range":3\}\) -> collect_blocks\(\{"blockType":"oak_log","count":8\}\)/);
+  assert.doesNotMatch(md, /"x":100/);
+  const retrieved = learner.getRelevantLearnings('collect 8 oak_log', 6);
+  assert.equal(retrieved.some((line) => line.startsWith('[summaries]')), false);
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

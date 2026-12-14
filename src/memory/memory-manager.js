@@ -455,7 +455,7 @@ class MemoryManager {
   // Selective Context Retrieval (Prevents sending entire DB to LLM)
   // ---------------------------------------------------------------------------
 
-  getRelevantContext({ query = '', position = null, dimension = 'overworld' } = {}) {
+  getRelevantContext({ query = '', position = null, dimension = 'overworld', stateSnapshot = null } = {}) {
     const tokens = tokenizeQuery(query);
 
     const scoreTextMatch = (text) => {
@@ -560,7 +560,7 @@ class MemoryManager {
       facts,
       players,
       recentTasks,
-      ...(this.experienceBrain?.enabled ? { experienceBrain: this.experienceBrain.getRelevantContext({ query, position, dimension }) } : {}),
+      ...(this.experienceBrain?.enabled ? { experienceBrain: this.experienceBrain.getRelevantContext({ query, position, dimension, stateSnapshot }) } : {}),
     };
   }
 }

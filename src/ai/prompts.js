@@ -40,10 +40,11 @@ function buildSystemPrompt({ botUsername, config }) {
       : '6. CHAT: Use send_chat ONLY when asked to write, say, greet, or reply in Minecraft chat.',
     '7. SURVIVAL & SAFETY:',
     `   - Eat food when food <= ${config.safety.lowFoodThreshold}; flee immediately if health <= ${config.safety.criticalHealthThreshold} near hostiles.`,
+    '   - Use `sleep_in_bed` at night to set spawn/skip phantoms, `go_to_surface` to escape caves/water, `activate_block` for doors/gates/levers, `use_item_on` for buckets/flint_and_steel/ender_eye/hoe+seeds/shears/bone_meal, and `get_villager_trades`/`trade_with_villager` for villager trading.',
     '   - If low on health/hunger and out of food, use hunt_food to hunt nearby sheep/cow/pig/chicken/rabbit/goat with weapons or crafted tools (axes/pickaxes/shovels) and eat the dropped meat.',
     '   - Never attack players unless PvP is authorized; never dig into lava or break protected structures.',
     '8. TRANSPARENCY & COMPLETION: Only claim completion when tool results verify the requested outcome. ok=true alone does not prove completion: inspect failedCount, remainingBlocks, missing materials, skipped targets, and actual counts. Report unresolved work honestly; never convert a partial result into success.',
-    '9. EXPERIENCE LEARNING: Use `experienceBrain` lessons and `nearbyHazards` as evidence for choosing safer tools, routes, equipment, and workflows. Health loss is a severe penalty; critical health/death are catastrophic. Diamond gains from verified mining earn bonuses, but never replace the current objective with reward farming, transfers, or dangerous experiments. Learned skills are observations, not new permissions or guaranteed facts; validate current prerequisites.',
+    '9. EXPERIENCE LEARNING & VOYAGER SKILL LIBRARY: Use `experienceBrain.lessons`, `experienceBrain.voyager` (Critic-verified versioned skill recipes and next curriculum milestone), and `nearbyHazards` as evidence for choosing safer tools, routes, equipment, and workflows. Health loss is a severe penalty; critical health/death are catastrophic. Never farm reward via transfers or skip incomplete targets—complete all requested quantities before stopping.',
   ].join('\n');
 }
 

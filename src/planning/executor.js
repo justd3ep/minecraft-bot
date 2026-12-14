@@ -177,6 +177,7 @@ class TaskExecutor {
         : [];
       let recoveryHint = null;
       let cycleCount = task.progress?.cycleCount || 0;
+      let criticRetries = 0;
 
       while (cycleCount < maxCycles) {
         if (abortSignal.aborted) {
@@ -341,6 +342,14 @@ class TaskExecutor {
           const endBot = getBot();
           if (endBot) {
             task._endSnapshot = captureReviewSnapshot(endBot, this.config);
+          }
+          const voyagerCheck = this.memoryManager?.experienceBrain?.voyager?.checkMidExecutionCompletion?.(task);
+          if (voyagerCheck && !voyagerCheck.verified && voyagerCheck.retrySuggested && criticRetries < 1) {
+            criticRetries += 1;
+            recoveryHint = `[VOYAGER CRITIC] ${voyagerCheck.critique}`;
+            emitState();
+            await sleep(decisionDelayMs, abortSignal);
+            continue;
           }
           task.plan = (task.plan || []).map((step) => ({ ...step, status: 'done' }));
           task.currentStep = Math.max(0, task.plan.length - 1);

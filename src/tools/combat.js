@@ -146,11 +146,37 @@ function createCombatTools({ config, memoryManager }) {
         }
 
         const beforeFood = bot.food;
-        await bot.equip(item, 'hand');
-        await bot.consume();
+        const eatenItems = [];
+        let bites = 0;
+        const maxBites = 4;
+
+        while ((bot.food ?? 20) < 18 && bites < maxBites) {
+          let nextItem = null;
+          if (foodName) {
+            const norm = normalizeMinecraftName(foodName);
+            nextItem = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
+          } else {
+            nextItem = findBestFoodInInventory(bot);
+          }
+          if (!nextItem) break;
+          await bot.equip(nextItem, 'hand');
+          await bot.consume();
+          eatenItems.push(nextItem.name);
+          bites += 1;
+          // If mock doesn't change bot.food or only 1 bite was requested via full bar (>=18), break after 1st bite
+          if (bites === 1 && bot.food === beforeFood) break;
+        }
+
+        if (eatenItems.length === 0) {
+          await bot.equip(item, 'hand');
+          await bot.consume();
+          eatenItems.push(item.name);
+        }
+
         return {
           ok: true,
-          ate: item.name,
+          ate: eatenItems[0],
+          itemsEaten: eatenItems,
           foodBefore: beforeFood,
           foodAfter: bot.food,
           health: bot.health,

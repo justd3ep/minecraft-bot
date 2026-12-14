@@ -5,6 +5,7 @@ const { createLogger } = require('./utils/logger');
 const { MemoryManager } = require('./memory/memory-manager');
 const { AutoLearner } = require('./memory/auto-learner');
 const { ExperienceBrain } = require('./memory/experience-brain');
+const { createDefaultSmartBrain } = require('./brain/sbl-behaviours');
 const { SkillLoader } = require('./skills/skill-loader');
 const { BotConnectionManager } = require('./bot/connection');
 const { OpenRouterClient } = require('./ai/openrouter');
@@ -127,6 +128,17 @@ async function createApplication(customConfig = null) {
     logger: logger.childModule('survival'),
   });
 
+  const smartBrain = createDefaultSmartBrain({
+    config,
+    logger: logger.childModule('smart-brain'),
+    survivalManager,
+    getTask: () => taskManager?.activeTask || null,
+  });
+  experienceBrain.setSmartBrain(smartBrain);
+  if (smartBrain.enabled) {
+    logger.info('SmartBrainLib enabled: priority CORE/SURVIVAL/DEFEND/WORK/IDLE brain loop, sensors, and expirable working memory.');
+  }
+
   const connectionManager = new BotConnectionManager({
     config,
     logger: logger.childModule('connection'),
@@ -206,9 +218,13 @@ async function createApplication(customConfig = null) {
     await survivalManager.handleCriticalHealth(bot, survival);
   });
 
-  connectionManager.on('bot_hurt', async ({ attacker }) => {
+  connectionManager.on('bot_hurt', async ({ attacker, health }) => {
     const bot = connectionManager.getBot();
     if (!bot || !bot.entity) return;
+    if (smartBrain?.enabled) {
+      smartBrain.notifyHurt({ attacker, health });
+      return;
+    }
     await survivalManager.handleAttacked(bot, { attacker });
   });
 
