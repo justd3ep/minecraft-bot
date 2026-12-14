@@ -5,6 +5,7 @@ const { createInventoryTools } = require('./inventory');
 const { createPerceptionTools } = require('./perception');
 const { createMovementTools } = require('./movement');
 const { createMiningTools } = require('./mining');
+const { createClearingTools } = require('./clearing');
 const { createCraftingTools } = require('./crafting');
 const { createCombatTools } = require('./combat');
 const { createBuildingTools } = require('./building');
@@ -24,6 +25,7 @@ function createDefaultToolRegistry({ config, logger, memoryManager, autoLearner,
     ...createInventoryTools({ config }),
     ...createMovementTools({ config, memoryManager }),
     ...createMiningTools({ config, memoryManager, logger }),
+    ...createClearingTools({ config, memoryManager, logger }),
     ...createCraftingTools({ memoryManager }),
     ...createCombatTools({ config, memoryManager }),
     ...createBuildingTools({ config, memoryManager, logger }),

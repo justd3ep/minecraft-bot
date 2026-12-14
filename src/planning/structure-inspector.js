@@ -8,6 +8,7 @@ const { stopPathfinder } = require('../bot/plugins');
 const { equipBestToolForBlock } = require('../tools/mining');
 const { summarizeInventory } = require('../tools/inventory');
 const { isCreative, ensureBuildItem, reachBuildTarget } = require('../bot/creative');
+const { clearCreativeTargets } = require('./creative-clear');
 
 const PASSABLE_REPLACEABLE = new Set([
   'air',
@@ -1063,8 +1064,23 @@ async function executeStructureEdits(
   let clearSkipped = 0;
   const clearFailed = [];
 
+  const creativeClearing = isCreative(bot) && clearTargets.length > 0;
+  if (creativeClearing) {
+    const sweep = await clearCreativeTargets(bot, clearTargets, {
+      config, memoryManager, logger, abortSignal, maxBlocks: 512,
+      durationMs: config?.safety?.creativeClearBatchDurationMs || 120000,
+      authorizedStructureBreak: block => authorizedStructureBreak || TERRAIN_DEBRIS_BLOCKS.has(block.name) || PASSABLE_REPLACEABLE.has(block.name),
+      canBreak: block => isUtilityOrStationBlock(block.name) && !authorizedStructureBreak
+        ? { allowed: false, reason: `Protected station ${block.name}` } : { allowed: true },
+    });
+    clearedCount = sweep.clearedCount;
+    clearSkipped = sweep.alreadyClear;
+    if (!sweep.complete) return { ...sweep, clearedCount, placedCount: 0, warnings,
+      hint: sweep.status === 'in_progress' ? 'Resume these same edit_structure operations to finish clearing before placement. For new large clear-only jobs use clear_area.' : 'Resolve clearing blockers before placing the planned structure.' };
+  }
+
   // 1. Execute clear operations first (e.g. removing doorway cobblestone or interior dirt)
-  for (const target of clearTargets) {
+  for (const target of creativeClearing ? [] : clearTargets) {
     if (abortSignal?.aborted) {
       stopPathfinder(bot);
       return { ok: false, errorCode: 'CANCELLED', error: 'Structure edit cancelled.' };

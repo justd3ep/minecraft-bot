@@ -126,14 +126,22 @@ function pause(ms, signal) {
   });
 }
 
+function startCreativeHover(bot) {
+  if (!isCreative(bot) || !bot.creative?.startFlying) throw error('CREATIVE_REQUIRED', 'Flight requires server-confirmed creative mode.');
+  const state = stateFor(bot);
+  bot.pathfinder?.setGoal?.(null); bot.clearControlStates?.();
+  bot.creative.startFlying(); state.flying = true;
+  bot.entity.velocity = new Vec3(0, 0, 0);
+  return state;
+}
+
 async function flyTo(bot, target, { abortSignal, timeoutMs = 15000, maxDistance = 150 } = {}) {
   if (!isCreative(bot) || !bot.creative?.startFlying) throw error('CREATIVE_REQUIRED', 'Flight requires server-confirmed creative mode.');
   if (!bot.entity || ![target.x, target.y, target.z].every(Number.isFinite)) throw error('INVALID_FLIGHT_TARGET', 'Flight requires a spawned bot and finite coordinates.');
   if (bot.entity.position.distanceTo(target) > maxDistance) throw error('FLIGHT_TOO_FAR', 'Flight exceeds the configured navigation distance.');
   if (abortSignal?.aborted) throw error('CANCELLED', 'Flight cancelled.');
   const route = flightRoute(bot, target), state = stateFor(bot), deadline = Date.now() + timeoutMs, dimension = bot.game?.dimension;
-  bot.pathfinder?.setGoal?.(null); bot.clearControlStates?.();
-  bot.creative.startFlying(); state.flying = true;
+  startCreativeHover(bot);
   try {
     for (const point of route) {
       while (bot.entity.position.distanceTo(point) > 0.05) {
@@ -185,4 +193,15 @@ async function reachBuildTarget(bot, target, { referenceBlock, faceVector, abort
   throw failure || error('BUILD_UNREACHABLE', 'No loaded creative flight position within placement reach.');
 }
 
-module.exports = { isCreative, capabilities, ensureBuildItem, prepareCreativeBreak, clearBody, flightRoute, flyTo, reachBuildTarget };
+function canReachBlock(bot, target) {
+  const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0), hit = target.offset(0.5, 0.5, 0.5);
+  const delta = hit.minus(eye), distance = delta.norm();
+  if (distance > 4.5) return false;
+  if (bot.world?.raycast && distance > 0.01) {
+    const obstruction = bot.world.raycast(eye, delta.scaled(1 / distance), distance - 0.01);
+    if (obstruction?.position && !obstruction.position.equals(target)) return false;
+  }
+  return true;
+}
+
+module.exports = { isCreative, capabilities, ensureBuildItem, prepareCreativeBreak, clearBody, flightRoute, flyTo, reachBuildTarget, canReachBlock, startCreativeHover };

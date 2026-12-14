@@ -44,9 +44,17 @@
 
 ## Creative building
 
+New build sites are compared across nearby elevations, using the full requested footprint. `find_flat_build_site` surveys loaded surface columns instead of a small band around the bot's current height, checks candidate origins at one-block resolution, and ranks level land before plots needing terrain removal or filling. Its default radius is 48 blocks (up to 96); results include preparation estimates and survey coverage. Trees are separated from ground elevation. Water, existing structures, protected positions and any unknown footprint columns exclude a candidate.
+
+By default, an uneven plot is not accepted as a flat site. If no level footprint fits, the tool reports that rather than saving the current hill as the base. `allowTerraforming=true` permits estimated uneven alternatives only when terrain reshaping is wanted. Site selection itself never clears blocks.
+
 The bot reads its actual server game mode on each task. In creative mode, blueprints, schematic builds, repairs and single-block placements select required items from the creative catalog automatically, even with an empty inventory. `equip_item` can also select missing equipment; `creative_get_item` explicitly selects another item. Keep one empty inventory slot for building material selection. Existing inventory is preserved.
 
 Creative clearing (`mine_block`, `excavate_pattern`, `edit_structure`) needs no mining tools or harvest tiers and uses flight for access. The bot switches away from held weapons/debug sticks that prevent creative breaking. Destruction is verified from world blocks; it is not resource collection. `collect_blocks` directs creative tasks to item selection or intentional clearing instead of destroying resources while waiting for nonexistent drops. Block protection and configured break permissions still apply.
+
+For large creative clearing, `clear_area` takes fixed inclusive bounds (`minX`, `maxX`, `minY`, `maxY`, `minZ`, `maxZ`). A 50x50 footprint uses `maxX=minX+49`, `maxZ=minZ+49`; choose the vertical range explicitly to preserve the ground. It clears all visible blocks within reach around each hover position, then flies to the nearest remaining work. Each invocation removes up to 512 blocks or uses its time budget; `status=in_progress` returns a `planId` to resume the same region without selecting new coordinates. Completion requires `complete=true` and zero remaining targets. Filters, protected stations, unloaded chunks, server rejections and cancellation remain visible in the result. Creative `edit_structure` clearing also uses the local sweep.
+
+`MAX_CLEAR_VOLUME` defaults to 32768 cells per region. `CREATIVE_CLEAR_BATCH_DURATION_MS` defaults to 120000 ms per batch. These limit each operation, not the total amount of resumable work; the model does not need one API request per block. Plans live for the current bot session and cannot be retargeted during continuation.
 
 `move_to` uses flight in creative, and builders automatically fly within reach of elevated targets. Flight checks loaded chunks and player collision space, detours around obstacles, and stops advancing when cancelled. The bot hovers after flight; switching to survival restores normal gravity and survival material requirements. Creative tasks skip resource gathering and hunger/health emergency routines.
 

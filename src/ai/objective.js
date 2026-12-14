@@ -35,10 +35,11 @@ function isGameplayObjective(instruction) {
   const text = String(instruction || '').trim();
   if (getStructureObjective(text)) return true;
   if (/^(what|where|why|how|list|show|tell|describe|explain)\b/i.test(text)) return false;
-  return /\b(fix(?:ing)?|repair(?:ing)?|patch|restore|finish|build(?:ing)?|construct|collect|gather|mine|mining|craft|smelt|add|make|create|install|extend|expand|upgrade|put|place|decorate|assemble|remove|schematics?)\b/i.test(text);
+  return /\b(fix(?:ing)?|repair(?:ing)?|patch|restore|finish|build(?:ing)?|construct|collect|gather|mine|mining|craft|smelt|add|make|create|install|extend|expand|upgrade|put|place|decorate|assemble|remove|clear|flatten|excavate|schematics?)\b/i.test(text);
 }
 
 function getStructureCompletionIssue(task) {
+  if (Object.values(task?.progress?.clearAreaPlans || {}).some(plan => !plan.complete)) return 'Requested clearing is incomplete. Resume the same clear_area planId until every requested cell is verified clear, or report its exact blocker.';
   const objective = getTaskStructureObjective(task);
   if (objective === 'repair' && !task.progress?.structureVerification?.isIntact) return 'Repair has not been verified by an intact structure scan after the latest edits.';
   if (objective === 'build' && !task.progress?.buildVerification) return 'Build has not been verified.';

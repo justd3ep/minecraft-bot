@@ -283,7 +283,7 @@ class Planner {
             task.progress.inferredConstruction = 'modify';
           }
         }
-        if (['edit_structure', 'add_upper_floor', 'build_blueprint', 'build_schematic', 'place_block', 'mine_block', 'excavate_pattern'].includes(event.toolCall.name)) {
+        if (['edit_structure', 'add_upper_floor', 'build_blueprint', 'build_schematic', 'place_block', 'mine_block', 'excavate_pattern', 'clear_area'].includes(event.toolCall.name)) {
           task.progress.structureVerification = null;
           task.progress.buildVerification = null;
           task.progress.additionVerification = null;
@@ -314,6 +314,9 @@ class Planner {
           (event.result.placed > 0 || event.result.placedCount > 0 || event.result.clearedCount > 0 || event.result.placedBlock)
         ) {
           task.progress.constructionChanged = true;
+          task.progress.structureEditCount = (task.progress.structureEditCount || 0) + 1;
+        }
+        if (event.toolCall.name === 'clear_area' && event.result.clearedCount > 0) {
           task.progress.structureEditCount = (task.progress.structureEditCount || 0) + 1;
         }
         if (event.toolCall.name === 'scan_structure') {
@@ -356,7 +359,9 @@ class Planner {
           cycleResult.finalText = completionIssue;
           cycleResult.messages.push({
             role: 'user',
-            content: getTaskStructureObjective(task) === 'modify'
+            content: Object.values(task.progress.clearAreaPlans || {}).some(plan => !plan.complete)
+              ? 'Area clearing is incomplete. Continue clear_area with the SAME returned planId; clear the remaining blocks within the existing bounds. Do not pick a new site or start construction before clearing completes. If blocked, report the failed coordinates and reason.'
+              : getTaskStructureObjective(task) === 'modify'
               ? 'The requested additions are not complete. Use the observed geometry and your chosen design to gather/craft missing materials and execute the next small blueprint or edit batch. Cover every requested component. Verify the new target blocks; a scan of the old structure is not evidence that additions exist. Adapt the design or report the exact blocker when necessary.'
               : getTaskStructureObjective(task) === 'repair'
                 ? 'The repair is not complete. Movement, scans, and checklist success do not repair blocks. Use the last scan bounds, matching palette, and defect coordinates to gather/craft needed materials and execute edit_structure, then scan the SAME full bounds to verify. Do not restart discovery. If safe repair is blocked, state the exact blocker.'

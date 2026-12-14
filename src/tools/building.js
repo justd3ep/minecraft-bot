@@ -4,7 +4,7 @@ const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { BlueprintEngine } = require('../planning/blueprint-engine');
-const { executeStructureEdits, isStrongArchitecturalBlock } = require('../planning/structure-inspector');
+const { executeStructureEdits } = require('../planning/structure-inspector');
 const { loadSchematic } = require('../builder/schematic-library');
 const { SKILL_GENERATOR_NAMES, listSkillGenerators } = require('../builder/skill-adapter');
 const { summarizeInventory } = require('./inventory');
@@ -12,6 +12,7 @@ const { planUpperFloor } = require('../planning/upper-floor-planner');
 const { verifyAdditions } = require('../planning/addition-verifier');
 const { getStructureObjective } = require('../ai/objective');
 const { isCreative, ensureBuildItem, reachBuildTarget } = require('../bot/creative');
+const { findBuildSites } = require('../planning/build-site-planner');
 
 const ALL_BUILD_TEMPLATES = Array.from(
   new Set([
@@ -536,7 +537,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
       name: 'find_flat_build_site',
       category: 'building',
       description:
-        'Find the best flat, hazard-free, non-protected (originX, originY, originZ) footprint nearby for a schematic or structure without overlapping existing buildings.',
+        'Compare nearby terrain at different elevations and return a naturally level, fully loaded footprint with minimal clearing. Surveys the whole requested plot, not just corners. Does not authorize flattening hills; allowTerraforming must be explicit for uneven sites.',
       parameters: {
         type: 'object',
         properties: {
@@ -550,7 +551,8 @@ function createBuildingTools({ config, memoryManager, logger }) {
           centerX: { type: 'integer' },
           centerY: { type: 'integer' },
           centerZ: { type: 'integer' },
-          radius: { type: 'integer', minimum: 6, maximum: 48, default: 28 },
+          radius: { type: 'integer', minimum: 6, maximum: 96, default: 48 },
+          allowTerraforming: { type: 'boolean', default: false, description: 'Only true when the user wants terrain reshaped. Otherwise never recommend a hill or a footprint needing cut/fill work.' },
           saveAsBase: {
             type: 'boolean',
             default: true,
@@ -559,7 +561,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
         },
         additionalProperties: false,
       },
-      async execute(args, { bot }) {
+      async execute(args, { bot, abortSignal }) {
         let width = args.width || 10;
         let length = args.length || 10;
         let height = args.height || 8;
@@ -571,171 +573,22 @@ function createBuildingTools({ config, memoryManager, logger }) {
         }
 
         const pos = bot.entity.position.floored();
-        const cx = Number.isFinite(args.centerX) ? Math.floor(args.centerX) : pos.x;
-        const cy = Number.isFinite(args.centerY) ? Math.floor(args.centerY) : pos.y;
-        const cz = Number.isFinite(args.centerZ) ? Math.floor(args.centerZ) : pos.z;
-        const r = Math.max(6, Math.min(48, Math.floor(args.radius || 28)));
-
-        const HAZARDS = new Set(['lava', 'flowing_lava', 'water', 'flowing_water', 'fire', 'soul_fire']);
-        const PASSABLE = new Set([
-          'air',
-          'cave_air',
-          'void_air',
-          'short_grass',
-          'tall_grass',
-          'short_dry_grass',
-          'tall_dry_grass',
-          'grass',
-          'fern',
-          'large_fern',
-          'dandelion',
-          'poppy',
-          'blue_orchid',
-          'allium',
-          'azure_bluet',
-          'oxeye_daisy',
-          'cornflower',
-          'lily_of_the_valley',
-          'pink_petals',
-          'wildflowers',
-          'sunflower',
-          'lilac',
-          'rose_bush',
-          'peony',
-          'bush',
-          'firefly_bush',
-          'dead_bush',
-          'moss_carpet',
-          'snow',
-          'vine',
-          'leaf_litter',
-        ]);
-        const isCanopy = (n) => n.endsWith('_leaves') || n === 'bee_nest' || n === 'beehive';
-
-        // Cache surface Y & flags in radius + plot extents so evaluating candidate windows is O(1) per cell
-        const minX = cx - r - Math.floor(width / 2);
-        const maxX = cx + r + width;
-        const minZ = cz - r - Math.floor(length / 2);
-        const maxZ = cz + r + length;
-        const colCache = new Map();
-
-        for (let x = minX; x <= maxX; x++) {
-          for (let z = minZ; z <= maxZ; z++) {
-            let surfaceY = null;
-            let topLeafY = null;
-            let hazard = false;
-            let arch = false;
-            for (let y = Math.min(319, cy + 8); y >= Math.max(-63, cy - 8); y--) {
-              const blk = bot.blockAt(new Vec3(x, y, z));
-              if (!blk) continue;
-              const name = normalizeMinecraftName(blk.name);
-              if (HAZARDS.has(name)) {
-                hazard = true;
-                break;
-              }
-              if (isCanopy(name)) {
-                if (topLeafY === null) topLeafY = y;
-                continue;
-              }
-              if (!PASSABLE.has(name) && blk.boundingBox !== 'empty') {
-                surfaceY = y;
-                if (isStrongArchitecturalBlock(name)) arch = true;
-                break;
-              }
-            }
-            colCache.set(`${x},${z}`, { surfaceY, topLeafY, hazard, arch });
-          }
-        }
-
-        const step = width >= 14 || length >= 14 ? 3 : 1;
-        const candidates = [];
-
-        for (let ox = cx - r; ox <= cx + r; ox += step) {
-          for (let oz = cz - r; oz <= cz + r; oz += step) {
-            let hazards = 0;
-            let archOverlap = 0;
-            let unloaded = 0;
-            let protectedOverlap = false;
-            const yFreq = new Map();
-
-            for (let dx = 0; dx < width; dx++) {
-              for (let dz = 0; dz < length; dz++) {
-                const col = colCache.get(`${ox + dx},${oz + dz}`);
-                if (!col || col.surfaceY === null) {
-                  unloaded += 1;
-                  continue;
-                }
-                if (col.hazard) hazards += 1;
-                if (col.arch) archOverlap += 1;
-                yFreq.set(col.surfaceY, (yFreq.get(col.surfaceY) || 0) + 1);
-                if (!protectedOverlap && memoryManager && (dx % 4 === 0 || dz % 4 === 0)) {
-                  if (memoryManager.isProtectedPosition(new Vec3(ox + dx, col.surfaceY + 1, oz + dz)).protected) {
-                    protectedOverlap = true;
-                  }
-                }
-              }
-            }
-
-            if (hazards > 0 || archOverlap > 0 || protectedOverlap || unloaded > width * length * 0.25) {
-              continue;
-            }
-
-            // Pick dominant surface Y -> candidate originY sits cleanly on surfaceY + 1
-            let dominantSurfaceY = cy - 1;
-            let bestCount = -1;
-            for (const [sy, cnt] of yFreq.entries()) {
-              if (cnt > bestCount) {
-                bestCount = cnt;
-                dominantSurfaceY = sy;
-              }
-            }
-            const originY = dominantSurfaceY + 1;
-
-            let airBelowCount = 0;
-            let bumpCount = 0;
-            let canopyCount = 0;
-            for (let dx = 0; dx < width; dx++) {
-              for (let dz = 0; dz < length; dz++) {
-                const col = colCache.get(`${ox + dx},${oz + dz}`);
-                if (!col || col.surfaceY === null) {
-                  airBelowCount += 1;
-                  continue;
-                }
-                if (col.surfaceY < dominantSurfaceY) airBelowCount += dominantSurfaceY - col.surfaceY;
-                else if (col.surfaceY > dominantSurfaceY) bumpCount += col.surfaceY - dominantSurfaceY;
-                if (col.topLeafY !== null && col.topLeafY >= originY && col.topLeafY < originY + height) {
-                  canopyCount += 1;
-                }
-              }
-            }
-
-            const dist = Math.round(Math.hypot(ox + width / 2 - cx, oz + length / 2 - cz) * 10) / 10;
-            const directBonus = airBelowCount === 0 && bumpCount === 0 && canopyCount === 0 ? -1000 : 0;
-            const score = directBonus + airBelowCount * 12 + bumpCount * 4 + canopyCount * 15 + dist * 0.5;
-            candidates.push({
-              originX: ox,
-              originY,
-              originZ: oz,
-              airBelowCount,
-              terrainBumpBlocks: bumpCount,
-              distanceFromCenter: dist,
-              flatEnoughDirect: airBelowCount === 0 && bumpCount === 0,
-              score,
-            });
-          }
-        }
-
-        candidates.sort((a, b) => a.score - b.score);
-        if (candidates.length === 0) {
-          return {
-            ok: false,
-            errorCode: 'NO_FLAT_SITE_FOUND',
-            error: `No ${width}x${length} hazard-free, non-overlapping site found within ${r} blocks of (${cx}, ${cy}, ${cz}).`,
-          };
-        }
-
-        const top = candidates.slice(0, 3).map(({ score: _score, ...rest }) => rest);
-        const best = top[0];
+        const radius = args.radius || 48;
+        const report = await findBuildSites(bot, {
+          width, length, height,
+          centerX: args.centerX ?? pos.x, centerY: args.centerY ?? pos.y, centerZ: args.centerZ ?? pos.z,
+          radius, memoryManager, abortSignal,
+        });
+        if (!report.ok) return report;
+        const eligible = args.allowTerraforming ? report.sites : report.sites.filter(site => !site.requiresTerraforming);
+        if (!eligible.length) return {
+          ok: false, errorCode: 'NO_FLAT_SITE_FOUND',
+          error: `No fully loaded, naturally level ${width}x${length} site found in the surveyed area. Scout or survey farther instead of clearing the current hill.`,
+          dimensions: { width, height, length }, survey: report.survey,
+          alternatives: report.sites.slice(0, 3),
+          hint: 'Nearby uneven sites are estimates only. Set allowTerraforming=true only when terrain reshaping is explicitly wanted.',
+        };
+        const top = eligible.slice(0, 3), best = top[0];
         let savedBaseLocation = null;
         if (memoryManager && best) {
           const dim = bot.game?.dimension || 'overworld';
@@ -765,6 +618,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
           ok: true,
           dimensions: { width, height, length },
           bestSite: best,
+          survey: report.survey,
           savedBaseLocation,
           alternatives: top.slice(1),
         };

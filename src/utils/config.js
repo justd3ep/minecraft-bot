@@ -169,6 +169,8 @@ function buildConfig(overrides = {}) {
       maxNavigationDistance: parseNumber(env.MAX_NAVIGATION_DISTANCE, 250, { min: 10, max: 2000 }),
       maxMiningDurationMs: parseNumber(env.MAX_MINING_DURATION_MS, 90000, { min: 5000, max: 600000 }),
       maxBuildBlocks: parseNumber(env.MAX_BUILD_BLOCKS, 4000, { min: 1, max: 10000 }),
+      maxClearVolume: parseNumber(env.MAX_CLEAR_VOLUME, 32768, { min: 1, max: 131072 }),
+      creativeClearBatchDurationMs: parseNumber(env.CREATIVE_CLEAR_BATCH_DURATION_MS, 120000, { min: 1000, max: 150000 }),
       toolExecutionTimeoutMs: parseNumber(env.TOOL_EXECUTION_TIMEOUT_MS, 45000, { min: 2000, max: 300000 }),
       allowBlockBreaking: parseBool(env.ALLOW_BLOCK_BREAKING, true),
       allowPlayerStructureBreaking: parseBool(env.ALLOW_PLAYER_STRUCTURE_BREAKING, false),
