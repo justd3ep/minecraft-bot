@@ -9,6 +9,7 @@ const { redactSecrets } = require('../utils/logger');
 const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObjective } = require('../ai/objective');
 const { VoyagerLearner } = require('./voyager-learner');
 const { LocalThoughtCache } = require('../brain/local-thought-cache');
+const { scopeFor, liveContext, sameContext } = require('../bot/runtime-context');
 
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
 const STOP_WORDS = new Set(['the', 'and', 'this', 'that', 'with', 'from', 'then', 'please', 'now', 'again', 'into', 'your']);
@@ -29,6 +30,7 @@ function captureLearningState(bot) {
     (e.type === 'hostile' || HOSTILE_MOB_TYPES.has(e.name)) && p.distanceTo?.(e.position) < 20)
     .map(e => e.name).slice(0, 5);
   return { health: Number.isFinite(bot.health) ? bot.health : 20, food: Number.isFinite(bot.food) ? bot.food : 20,
+    gameMode: liveContext(bot).gameMode,
     dimension: bot.game?.dimension || 'overworld', position: { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) },
     inventory, heldItem: bot.heldItem?.name || null,
     armor: [5, 6, 7, 8].map(slot => bot.inventory?.slots?.[slot]?.name || null),
@@ -41,7 +43,7 @@ function contextFor(state, critical = 5) {
   const tier = ['netherite', 'diamond', 'iron', 'stone', 'wooden'].find(t => state.inventory[`${t}_pickaxe`]) || 'none';
   return [state.dimension, Math.floor(state.position.x / 16), Math.floor(state.position.z / 16), health,
     state.food < 10 ? 'hungry' : 'fed', state.hostiles.length ? 'hostiles' : 'clear', tier,
-    (state.armor || []).filter(Boolean).join(',') || 'unarmored', state.offHand || 'empty-offhand'].join('|');
+    (state.armor || []).filter(Boolean).join(',') || 'unarmored', state.offHand || 'empty-offhand', `mode:${state.gameMode || 'unknown'}`].join('|');
 }
 
 /** Persistent, observational tabular Q-learning. It never trains the remote LLM
@@ -59,7 +61,7 @@ class ExperienceBrain extends EventEmitter {
     this.voyager = new VoyagerLearner({ memoryManager, config, logger });
     this.localThoughts = new LocalThoughtCache({ memoryManager, config, logger, now });
     this.enabled = config.learning?.enabled !== false;
-    this.scope = `${config.minecraft?.host || 'local'}:${config.minecraft?.port || 25565}/${config.minecraft?.username || 'bot'}`;
+    this.scope = scopeFor(config);
     this.sessionId = crypto.randomUUID();
     this.skillsDir = path.resolve(config.storage?.brainSkillsDir || './data/brain-skills');
     this.active = new Map();
@@ -92,6 +94,15 @@ class ExperienceBrain extends EventEmitter {
     this.detachBot();
     if (!this.enabled || !bot?.on) return;
     this.attached = bot;
+    const scope = liveContext(bot, this.config).scope;
+    if (scope !== this.scope) {
+      this.active.clear();
+      this.lastAction = null;
+      this.scope = scope;
+      this.voyager.scope = scope;
+      this.sessionId = crypto.randomUUID();
+      this.db.prepare('INSERT OR IGNORE INTO brain_metrics(scope) VALUES (?)').run(scope);
+    }
     this.lastState = captureLearningState(bot);
     this.dead = false;
     this.smartBrain?.attachBot?.(bot);
@@ -115,6 +126,18 @@ class ExperienceBrain extends EventEmitter {
       this._safe(() => this.observeState(bot));
     });
     bind('end', () => this.detachBot());
+    let previousContext = liveContext(bot, this.config);
+    bind('game', () => {
+      const current = liveContext(bot, this.config);
+      if (!sameContext(previousContext, current)) {
+        this.active.clear();
+        this.lastAction = null;
+        this.lastState = captureLearningState(bot);
+        this.smartBrain?.detachBot?.();
+        this.smartBrain?.attachBot?.(bot);
+      }
+      previousContext = current;
+    });
   }
 
   detachBot() {
@@ -186,6 +209,7 @@ class ExperienceBrain extends EventEmitter {
     const rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.filename || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
     const target = typeof rawTarget === 'string' || typeof rawTarget === 'number' ? String(rawTarget).slice(0, 120) : '';
     const token = { id: crypto.randomUUID(), name, args: safeArgs, target, before, task: context.task || this.getTask(),
+      executionContext: liveContext(context.bot, this.config),
       contextKey: contextFor(before, this.config.safety?.criticalHealthThreshold), actionKey: `${name}:${target}`,
       healthLoss: 0, deaths: 0, hasChildren: false, startedAt: this.now() };
     const parent = this.active.get(context._experienceParentId);
@@ -197,6 +221,10 @@ class ExperienceBrain extends EventEmitter {
   finishAction(token, result, context = {}) {
     if (!token || !this.enabled) return;
     if (token.finalized) return token.receipt;
+    if (token.executionContext && !sameContext(token.executionContext, liveContext(context.bot, this.config))) {
+      this.active.delete(token.id);
+      return null;
+    }
     this.observeState(context.bot);
     const after = captureLearningState(context.bot);
     this.active.delete(token.id);
@@ -424,7 +452,8 @@ class ExperienceBrain extends EventEmitter {
     }
     const score = row => queryTokens.reduce((n, token) => n + (`${row.instruction} ${row.tool_name} ${row.target}`.toLowerCase().includes(token) ? 2 : 0), 0) +
       Math.min(3, Math.log1p(row.visits)) + (row.deaths || row.health_lost ? 3 : row.safe_successes >= 2 ? 3 + Math.min(2, Math.max(0, row.q_value) / 10) : Math.min(1, Math.max(0, row.q_value) / 10));
-    const filtered = candidates.filter(row => !(row.tool_name === 'workflow' && row.safe_successes === 0 && row.health_lost === 0 && row.deaths === 0));
+    const mode = liveContext({ game: { gameMode: stateSnapshot?.gameMode } }).gameMode;
+    const filtered = candidates.filter(row => (!mode || row.context_key.endsWith(`|mode:${mode}`)) && !(row.tool_name === 'workflow' && row.safe_successes === 0 && row.health_lost === 0 && row.deaths === 0));
     const lessons = filtered.sort((a, b) => score(b) - score(a)).slice(0, limit).map(row => ({
       tool: row.tool_name, target: row.target, q: Math.round(row.q_value * 100) / 100, observations: row.visits,
       safeSuccesses: row.safe_successes, healthLost: row.health_lost, deaths: row.deaths,

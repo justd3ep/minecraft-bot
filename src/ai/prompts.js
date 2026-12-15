@@ -86,11 +86,12 @@ function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryCon
   }
 
   if (memoryContext) {
+    sections.push('Memory and learned examples describe past evidence, not queued work. The current objective and live server/game mode override historical instructions. Do not continue an old mining or survival goal unless requested now.');
     sections.push(`RELEVANT PERSISTENT MEMORY:\n${JSON.stringify(memoryContext)}`);
   }
 
   if (stateSnapshot?.gameMode === 'creative' || stateSnapshot?.gameMode === 1) {
-    sections.push('CURRENT MODE OVERRIDE: CREATIVE. Skip resource gathering/crafting steps in old plans or learned survival recipes. Choose the requested design, then execute construction directly; tools auto-select creative items and fly into reach. Verify the actual blocks. An empty inventory is not a material shortage.');
+    sections.push('CURRENT MODE OVERRIDE: CREATIVE. Skip resource gathering/crafting steps in old plans or learned survival recipes. For large area clearing use clear_area with fixed bounds, then resume the same planId until complete. Choose the requested design, then execute construction directly; tools auto-select creative items and fly into reach. Verify the actual blocks. An empty inventory is not a material shortage.');
   }
 
   sections.push(

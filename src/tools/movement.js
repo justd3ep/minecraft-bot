@@ -5,7 +5,7 @@ const { goals } = require('mineflayer-pathfinder');
 const { checkNavigationSafety } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
-const { isCreative, flyTo } = require('../bot/creative');
+const { isCreative, flyTo, flyNear } = require('../bot/creative');
 const { runWithMovementLock } = require('../planning/movement-arbiter');
 
 const botExploreMemory = new WeakMap();
@@ -179,29 +179,27 @@ async function _navigateWithRecoveryInner(bot, goal, { timeoutMs = 35000, abortS
 
 async function moveCreativeSafely(bot, target, { range = 1.5, timeoutMs = 25000, abortSignal = null, maxDistance = 250 } = {}) {
   const base = target.offset ? target : new Vec3(target.x, target.y, target.z);
+  let lastErr = null;
+  try {
+    await flyNear(bot, base, { range, timeoutMs, abortSignal, maxDistance });
+    return;
+  } catch (err) {
+    if (!['FLIGHT_BLOCKED', 'FLIGHT_NOT_VERIFIED', 'FLIGHT_TIMEOUT'].includes(err.code)) throw err;
+    lastErr = err;
+  }
   const tryPoints = [
     base,
     base.offset(0.5, 0, 0.5),
     base.offset(0.5, 1, 0.5),
     base.offset(0.5, 2, 0.5),
   ];
-  const r = Math.min(2, Math.max(0, Math.floor(range)));
-  if (r >= 1) {
-    tryPoints.push(
-      base.offset(1.5, 0, 0.5),
-      base.offset(-0.5, 0, 0.5),
-      base.offset(0.5, 0, 1.5),
-      base.offset(0.5, 0, -0.5)
-    );
-  }
-  let lastErr = null;
   for (const pt of tryPoints) {
     if (abortSignal?.aborted) break;
     try {
       await flyTo(bot, pt, { abortSignal, timeoutMs, maxDistance });
       return;
     } catch (err) {
-      if (err.code !== 'FLIGHT_BLOCKED' && err.code !== 'FLIGHT_NOT_VERIFIED') throw err;
+      if (err.code !== 'FLIGHT_BLOCKED' && err.code !== 'FLIGHT_NOT_VERIFIED' && err.code !== 'FLIGHT_TIMEOUT') throw err;
       lastErr = err;
     }
   }

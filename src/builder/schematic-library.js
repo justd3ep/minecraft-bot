@@ -26,11 +26,19 @@ const LEGACY_BLOCK_IDS = {
   163: 'acacia_stairs', 164: 'dark_oak_stairs', 169: 'sea_lantern',
 };
 
+const MOJANG_BLOCK_RENAMES = {
+  grass: 'short_grass',
+  chain: 'iron_chain',
+};
+
 function formatBlockEntry(mc, name, properties = {}, blocks, air, unsupported, pos, hasNbt = false) {
-  const cleanName = String(name || 'air').replace(/^minecraft:/, '');
+  let cleanName = String(name || 'air').replace(/^minecraft:/, '');
   if (AIR.has(cleanName)) {
     air.push({ dx: pos.x, dy: pos.y, dz: pos.z, block: cleanName });
     return;
+  }
+  if (!mc.blocksByName[cleanName] && MOJANG_BLOCK_RENAMES[cleanName] && mc.blocksByName[MOJANG_BLOCK_RENAMES[cleanName]]) {
+    cleanName = MOJANG_BLOCK_RENAMES[cleanName];
   }
   if (!mc.blocksByName[cleanName]) {
     throw new Error(`Unsupported block ${cleanName}; no material substitutions are allowed.`);
@@ -254,12 +262,23 @@ async function loadSchematic(filename, version) {
   return result;
 }
 
-function matchesBlock(actual, expected, { ignoreProperties = false } = {}) {
+function matchesBlock(actual, expected, { ignoreProperties = false, placement = false } = {}) {
   if (!actual || actual.name !== expected.block) return false;
   if (ignoreProperties) return true;
   const properties = expected.properties || parseProperties(expected.rawBlockState);
   const found = actual.getProperties?.() || {};
-  return Object.entries(properties).every(([key, value]) => String(found[key]) === String(value));
+  return Object.entries(properties).every(([key, value]) => {
+    // Neighbor-computed properties (stair corners, fence/wall/pane connections)
+    // settle once adjacent blocks exist. Defer them during placement; verify strictly at the end.
+    if (placement && isNeighborProperty(expected.block, key)) return true;
+    return String(found[key]) === String(value);
+  });
+}
+
+function isNeighborProperty(block, key) {
+  if (block.endsWith('_stairs')) return key === 'shape';
+  if (/(?:_fence|_pane|_wall)$/.test(block) || block === 'iron_bars') return ['north', 'south', 'east', 'west', 'up'].includes(key);
+  return false;
 }
 
 function parseProperties(state) {

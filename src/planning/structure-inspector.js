@@ -7,9 +7,15 @@ const { checkBlockBreakPermission } = require('../utils/safety');
 const { stopPathfinder } = require('../bot/plugins');
 const { equipBestToolForBlock } = require('../tools/mining');
 const { summarizeInventory } = require('../tools/inventory');
-const { isCreative, ensureBuildItem, reachBuildTarget } = require('../bot/creative');
+const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak, listExposedNeighbors } = require('../bot/creative');
 const { clearCreativeTargets } = require('./creative-clear');
-const { placeBlockSafely } = require('../builder/autobuild-policy');
+const {
+  placeWithState,
+  placeBlockSafely,
+  isHorizontalDirectionalBlock,
+  inferDefaultFacing,
+  stairSupportBlock,
+} = require('../builder/autobuild-policy');
 
 const PASSABLE_REPLACEABLE = new Set([
   'air',
@@ -536,7 +542,15 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
         } else {
           archCounts[name] = (archCounts[name] || 0) + 1;
           if (isUtilityOrStationBlock(name)) {
-            stationsFound.push({ name, x, y, z });
+            const props = blk?.getProperties?.() || {};
+            stationsFound.push({
+              name,
+              x,
+              y,
+              z,
+              ...(props.facing ? { facing: props.facing } : {}),
+              ...(props.type ? { type: props.type } : {}),
+            });
           }
         }
       }
@@ -856,6 +870,11 @@ function expandEditOperations(bot, operations) {
   const clearMap = new Map();
   const placeMap = new Map();
   const warnings = [];
+  const stairFlights = [];
+  const reservedStairAir = new Set();
+  const reservedStairSolids = new Set();
+  const deferredFacingKeys = [];
+  let blockedStairCellSkipped = false;
 
   for (const opSpec of operations || []) {
     const op = normalizeMinecraftName(opSpec.op);
@@ -905,13 +924,21 @@ function expandEditOperations(bot, operations) {
         warnings.push('Skipped place op missing block or coordinates.');
         continue;
       }
-      placeMap.set(coordKey(x, y, z), {
+      const key = coordKey(x, y, z);
+      const explicitFacing = opSpec.facing ? String(opSpec.facing).toLowerCase() : null;
+      const explicitHalf = opSpec.half ? String(opSpec.half).toLowerCase() : null;
+      placeMap.set(key, {
         x,
         y,
         z,
         block,
+        ...(explicitFacing ? { facing: explicitFacing } : {}),
+        ...(explicitHalf ? { half: explicitHalf } : {}),
         replaceExisting: Boolean(opSpec.replaceExisting),
       });
+      if (!explicitFacing && isHorizontalDirectionalBlock(block)) {
+        deferredFacingKeys.push(key);
+      }
       continue;
     }
 
@@ -923,18 +950,50 @@ function expandEditOperations(bot, operations) {
         warnings.push('Skipped stairs op: provide block, x/y/z, 2..16 steps, and direction.');
         continue;
       }
+      const isStairBlock = block.endsWith('_stairs');
+      const supportBlock = isStairBlock
+        ? normalizeMinecraftName(opSpec.supportBlock || stairSupportBlock(block, bot?.registry))
+        : block;
+      const treads = [];
       for (let i = 0; i < steps; i++) {
+        const stepX = x + direction[0] * i;
+        const stepZ = z + direction[1] * i;
         for (let rise = 0; rise <= i; rise++) {
+          const isTread = rise === i;
           const target = {
-            x: x + direction[0] * i,
+            x: stepX,
             y: y + rise,
-            z: z + direction[1] * i,
-            block,
+            z: stepZ,
+            block: isTread ? block : supportBlock,
+            ...(isTread && isStairBlock ? { facing: opSpec.direction, half: 'bottom' } : {}),
             replaceExisting: Boolean(opSpec.replaceExisting),
           };
-          placeMap.set(coordKey(target.x, target.y, target.z), target);
+          const k = coordKey(target.x, target.y, target.z);
+          placeMap.set(k, target);
+          reservedStairSolids.add(k);
+          reservedStairAir.delete(k);
+        }
+        const tread = { x: stepX, y: y + i, z: stepZ };
+        treads.push(tread);
+        for (let dy = 1; dy <= 2; dy++) {
+          const headKey = coordKey(tread.x, tread.y + dy, tread.z);
+          reservedStairAir.add(headKey);
+          const existingPlanned = placeMap.get(headKey);
+          if (existingPlanned && existingPlanned._fromSpanFill) {
+            placeMap.delete(headKey);
+            blockedStairCellSkipped = true;
+          }
+          const worldBlk = bot?.blockAt?.(new Vec3(tread.x, tread.y + dy, tread.z));
+          const worldName = normalizeMinecraftName(worldBlk?.name);
+          if (worldBlk && worldBlk.boundingBox === 'block' && !isPassableOrAir(worldName) && !isUtilityOrStationBlock(worldName)) {
+            clearMap.set(headKey, { x: tread.x, y: tread.y + dy, z: tread.z, expectedName: worldName });
+          }
         }
       }
+      stairFlights.push({
+        x, y, z, steps, direction: opSpec.direction,
+        dx: direction[0], dz: direction[1], block, treads,
+      });
       continue;
     }
 
@@ -979,6 +1038,14 @@ function expandEditOperations(bot, operations) {
     for (let y = minY; y <= maxY; y++) {
       for (let z = minZ; z <= maxZ; z++) {
         for (let x = minX; x <= maxX; x++) {
+          const cellKey = coordKey(x, y, z);
+          if (reservedStairAir.has(cellKey)) {
+            blockedStairCellSkipped = true;
+            continue;
+          }
+          if (reservedStairSolids.has(cellKey)) {
+            continue;
+          }
           if (op === 'walls') {
             const isEdgeX = x === minX || x === maxX;
             const isEdgeZ = z === minZ || z === maxZ;
@@ -989,16 +1056,17 @@ function expandEditOperations(bot, operations) {
               continue;
             }
             const isCorner = isEdgeX && isEdgeZ;
-            placeMap.set(coordKey(x, y, z), {
+            placeMap.set(cellKey, {
               x,
               y,
               z,
               block: isCorner ? pillarBlock : block,
               replaceExisting: Boolean(opSpec.replaceExisting),
+              _fromSpanFill: true,
             });
           } else {
             // roof, floor, or fill_air
-            placeMap.set(coordKey(x, y, z), {
+            placeMap.set(cellKey, {
               x,
               y,
               z,
@@ -1006,6 +1074,7 @@ function expandEditOperations(bot, operations) {
               replaceExisting:
                 op === 'floor' ? Boolean(opSpec.replaceNaturalGround || opSpec.replaceExisting) : Boolean(opSpec.replaceExisting),
               onlyReplaceTerrain: op === 'floor' && Boolean(opSpec.replaceNaturalGround) && !opSpec.replaceExisting,
+              _fromSpanFill: true,
             });
           }
         }
@@ -1013,9 +1082,22 @@ function expandEditOperations(bot, operations) {
     }
   }
 
+  for (const key of deferredFacingKeys) {
+    const entry = placeMap.get(key);
+    if (!entry || entry.facing) continue;
+    const inferred = inferDefaultFacing(bot, new Vec3(entry.x, entry.y, entry.z), entry.block, placeMap);
+    if (inferred) entry.facing = inferred;
+  }
+
+  const placeTargets = Array.from(placeMap.values()).map(({ _fromSpanFill, ...rest }) => rest);
+  if (blockedStairCellSkipped) {
+    warnings.push('Preserved stair headroom opening by skipping overlapping floor/roof cells above placed stairs.');
+  }
+
   return {
     clearTargets: Array.from(clearMap.values()),
-    placeTargets: Array.from(placeMap.values()),
+    placeTargets,
+    stairFlights,
     warnings,
   };
 }
@@ -1053,15 +1135,24 @@ function findInventoryBlockItem(bot, blockName) {
   return (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === clean) || null;
 }
 
-function findSolidReference(bot, pos) {
-  const offsets = [
-    new Vec3(0, -1, 0),
-    new Vec3(1, 0, 0),
-    new Vec3(-1, 0, 0),
-    new Vec3(0, 0, 1),
-    new Vec3(0, 0, -1),
-    new Vec3(0, 1, 0),
-  ];
+function findSolidReference(bot, pos, half = null) {
+  const offsets = half === 'top'
+    ? [
+        new Vec3(0, 1, 0),
+        new Vec3(1, 0, 0),
+        new Vec3(-1, 0, 0),
+        new Vec3(0, 0, 1),
+        new Vec3(0, 0, -1),
+        new Vec3(0, -1, 0),
+      ]
+    : [
+        new Vec3(0, -1, 0),
+        new Vec3(1, 0, 0),
+        new Vec3(-1, 0, 0),
+        new Vec3(0, 0, 1),
+        new Vec3(0, 0, -1),
+        new Vec3(0, 1, 0),
+      ];
   for (const dir of offsets) {
     const neighbor = bot.blockAt(pos.plus(dir));
     if (neighbor && neighbor.boundingBox === 'block') {
@@ -1069,6 +1160,55 @@ function findSolidReference(bot, pos) {
     }
   }
   return null;
+}
+
+function verifyStairFlightsAccessibility(bot, stairFlights) {
+  if (!bot?.blockAt || !Array.isArray(stairFlights) || stairFlights.length === 0) {
+    return { checked: false, ok: true, blockedCells: [] };
+  }
+  const blockedCells = [];
+  for (const flight of stairFlights) {
+    for (const tread of flight.treads || []) {
+      const treadBlk = bot.blockAt(new Vec3(tread.x, tread.y, tread.z));
+      if (!treadBlk || isPassableOrAir(normalizeMinecraftName(treadBlk.name))) {
+        blockedCells.push({ x: tread.x, y: tread.y, z: tread.z, reason: 'Missing stair step block' });
+      }
+      for (let dy = 1; dy <= 2; dy++) {
+        const abovePos = new Vec3(tread.x, tread.y + dy, tread.z);
+        const above = bot.blockAt(abovePos);
+        if (above && !isPassableOrAir(normalizeMinecraftName(above.name)) && above.boundingBox === 'block') {
+          blockedCells.push({ x: abovePos.x, y: abovePos.y, z: abovePos.z, block: above.name, reason: 'Blocked 2-block stair headroom' });
+        }
+      }
+    }
+    const top = flight.treads?.[flight.treads.length - 1];
+    if (top) {
+      const exitCandidates = [
+        [flight.dx, flight.dz],
+        [-flight.dz, flight.dx],
+        [flight.dz, -flight.dx],
+      ];
+      const hasOpenExit = exitCandidates.some(([exDx, exDz]) => {
+        const adjUpFloor = bot.blockAt(new Vec3(top.x + exDx, top.y + 1, top.z + exDz));
+        const hasUpperFloorStep = adjUpFloor && adjUpFloor.boundingBox === 'block' && !isPassableOrAir(normalizeMinecraftName(adjUpFloor.name));
+        const landingY = hasUpperFloorStep ? top.y + 1 : top.y;
+        const feet = bot.blockAt(new Vec3(top.x + exDx, landingY + 1, top.z + exDz));
+        const head = bot.blockAt(new Vec3(top.x + exDx, landingY + 2, top.z + exDz));
+        const feetOpen = !feet || isPassableOrAir(normalizeMinecraftName(feet.name)) || feet.boundingBox !== 'block';
+        const headOpen = !head || isPassableOrAir(normalizeMinecraftName(head.name)) || head.boundingBox !== 'block';
+        return feetOpen && headOpen;
+      });
+      if (!hasOpenExit) {
+        blockedCells.push({
+          x: top.x + flight.dx,
+          y: top.y + 1,
+          z: top.z + flight.dz,
+          reason: 'Top stair exit is obstructed by solid blocks',
+        });
+      }
+    }
+  }
+  return { checked: true, ok: blockedCells.length === 0, blockedCells: blockedCells.slice(0, 8) };
 }
 
 /**
@@ -1079,7 +1219,7 @@ async function executeStructureEdits(
   { operations, authorizedStructureBreak = false },
   { config, memoryManager, logger, abortSignal } = {}
 ) {
-  const { clearTargets, placeTargets, warnings } = expandEditOperations(bot, operations);
+  const { clearTargets, placeTargets, stairFlights, warnings } = expandEditOperations(bot, operations);
   if (clearTargets.length === 0 && placeTargets.length === 0) {
     return {
       ok: false,
@@ -1344,7 +1484,7 @@ async function executeStructureEdits(
         }
       }
 
-      const ref = findSolidReference(bot, targetPos);
+      const ref = findSolidReference(bot, targetPos, step.half);
       if (!ref) {
         nextRemaining.push(step);
         continue;
@@ -1396,10 +1536,30 @@ async function executeStructureEdits(
         const existingBefore = bot.blockAt(targetPos);
         const beforeSnap = existingBefore ? { name: existingBefore.name, properties: { ...(existingBefore.getProperties?.() || {}) } } : { name: 'air', properties: {} };
         await bot.equip(item, 'hand');
-        await placeBlockSafely(bot, ref.referenceBlock, ref.faceVector);
+        const effectiveFacing = step.facing || (isHorizontalDirectionalBlock(step.block) ? inferDefaultFacing(bot, targetPos, step.block) : null);
+        const effectiveHalf = step.half || null;
+        if (effectiveFacing || effectiveHalf) {
+          await placeWithState(
+            bot,
+            ref.referenceBlock,
+            ref.faceVector,
+            step,
+            { ...(effectiveFacing ? { facing: effectiveFacing } : {}), ...(effectiveHalf ? { half: effectiveHalf } : {}) },
+            { abortSignal }
+          );
+        } else {
+          await placeBlockSafely(bot, ref.referenceBlock, ref.faceVector);
+        }
         const actual = bot.blockAt(targetPos);
-        if (!actual || normalizeMinecraftName(actual.name) !== normalizeMinecraftName(step.block)) {
-          placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: 'Placement was not verified in the world.' });
+        const actualProps = actual?.getProperties?.() || {};
+        const facingMismatch = effectiveFacing && step.facing && actualProps.facing && String(actualProps.facing) !== String(step.facing);
+        if (!actual || normalizeMinecraftName(actual.name) !== normalizeMinecraftName(step.block) || facingMismatch) {
+          placeFailed.push({
+            x: step.x, y: step.y, z: step.z, block: step.block,
+            reason: facingMismatch
+              ? `Placed ${step.block} facing ${actualProps.facing}, expected ${step.facing}.`
+              : 'Placement was not verified in the world.',
+          });
           continue;
         }
         changes.push({
@@ -1440,9 +1600,21 @@ async function executeStructureEdits(
     logger.info(`Structure edits complete: cleared=${clearedCount}, placed=${placedCount}, failed=${placeFailed.length + clearFailed.length}`);
   }
 
+  const stairVerification = (placeFailed.length === 0 && clearFailed.length === 0)
+    ? verifyStairFlightsAccessibility(bot, stairFlights)
+    : { checked: false, ok: false, blockedCells: [] };
+
+  const editOk = placeFailed.length === 0 && clearFailed.length === 0 && stairVerification.ok;
   return {
-    ok: placeFailed.length === 0 && clearFailed.length === 0,
-    errorCode: (placeFailed.length || clearFailed.length) ? 'STRUCTURE_EDIT_INCOMPLETE' : undefined,
+    ok: editOk,
+    ...((placeFailed.length || clearFailed.length)
+      ? { errorCode: 'STRUCTURE_EDIT_INCOMPLETE' }
+      : !stairVerification.ok
+        ? {
+            errorCode: 'STAIR_HEADROOM_BLOCKED',
+            error: `Placed stairs cannot be climbed cleanly: ${stairVerification.blockedCells.map((c) => `${c.reason} at (${c.x},${c.y},${c.z})`).join('; ')}`,
+          }
+        : {}),
     clearedCount,
     clearSkipped,
     placedCount,
@@ -1452,6 +1624,7 @@ async function executeStructureEdits(
     failedCount: clearFailed.length + placeFailed.length,
     missingMaterials,
     failedSample: [...clearFailed, ...placeFailed].slice(0, 6),
+    ...(stairVerification.checked ? { stairVerification } : {}),
     warnings,
   };
 }

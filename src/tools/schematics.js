@@ -9,6 +9,7 @@ const { validateArchitecture } = require('../builder/architecture-validator');
 const { BlueprintEngine, isReplaceableGroundCover, isNaturalSiteObstacle } = require('../planning/blueprint-engine');
 const { summarizeInventory } = require('./inventory');
 const { isCreative } = require('../bot/creative');
+const { projectsFor } = require('../memory/build-projects');
 const {
   sameOrigin,
   getActiveBuildSite,
@@ -50,6 +51,7 @@ function inspectPlan(bot, plan, memoryManager) {
 }
 
 function createSchematicTools({ config, memoryManager, logger }) {
+  const projects = projectsFor(memoryManager, config);
   const plans = new Map();
   const fileHash = async filename => crypto.createHash('sha256')
     .update(await fs.readFile(path.join(LIBRARY, filename))).digest('hex');
@@ -125,7 +127,8 @@ function createSchematicTools({ config, memoryManager, logger }) {
         const planOrigin = new Vec3(requestedOrigin.x, requestedOrigin.y, requestedOrigin.z);
         await ensureNearBuildOrigin(bot, planOrigin, { config, abortSignal });
         const plan = { blueprint, origin: planOrigin, filename: args.filename, dimension, version: bot.version, mode, schematicHash };
-        const planId = crypto.randomUUID();
+        const saved = projects?.register(task, bot, 'schematic', { origin: planOrigin, blueprint, mode, filename: args.filename, identity: { origin: planOrigin, blueprint } });
+        const planId = saved ? `${saved.project.id}:${saved.component.id}` : crypto.randomUUID();
         if (plans.size >= 20) {
           const evictKey = [...plans.keys()].find((k) => k !== activeSite?.planId);
           if (evictKey) plans.delete(evictKey);
@@ -178,6 +181,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
         return {
           ok: true,
           planId,
+          ...(saved ? { projectId: saved.project.id } : {}),
           mode,
           dimensions: blueprint.dimensions,
           origin: plan.origin,
@@ -212,9 +216,27 @@ function createSchematicTools({ config, memoryManager, logger }) {
       async execute({ planId, allowPartial = false, clearArea = false }, { bot, abortSignal, task }) {
         const dimension = bot.game?.dimension || 'overworld';
         let plan = plans.get(planId);
+        const [projectId, componentId] = String(planId).split(':');
+        const project = projectId ? projects?.get(projectId) : null;
+        const component = project?.components.find(c => c.id === componentId && c.kind === 'schematic');
+        if (!plan && component) {
+          plan = {
+            ...component.data,
+            origin: new Vec3(component.data.origin.x, component.data.origin.y, component.data.origin.z),
+            dimension: project.dimension,
+            version: project.version,
+          };
+          plans.set(planId, plan);
+        }
+        const savedActive = getActiveBuildSite({ task, memoryManager, dimension });
+        if (plan?.filename) {
+          const expectedHash = (savedActive?.planId === planId && savedActive.schematicHash) || plan.schematicHash;
+          if (expectedHash && (await fileHash(plan.filename)) !== expectedHash) {
+            return { ok: false, errorCode: 'SCHEMATIC_CHANGED', error: 'The saved schematic file changed. Inspect it again before building.' };
+          }
+        }
         if (!plan) {
           const persistedPlan = memoryManager?.getSchematicPlan?.(planId);
-          const savedActive = getActiveBuildSite({ task, memoryManager, dimension });
           const saved = persistedPlan || (savedActive?.planId === planId ? savedActive : null);
           const expectedHash = (savedActive?.planId === planId && savedActive.schematicHash) || saved?.schematicHash;
           if (saved && saved.filename && expectedHash &&
@@ -406,7 +428,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
             },
           });
         }
-        return {
+        const outcome = {
           ...result,
           ok: finished || partialOk,
           complete: finished,
@@ -422,6 +444,11 @@ function createSchematicTools({ config, memoryManager, logger }) {
           conflictCount: after.conflicts.length,
           missingMaterials: after.materials.missing,
         };
+        if (component) {
+          projects.update(project.id, component.id, outcome, task);
+          outcome.projectId = project.id;
+        }
+        return outcome;
       } },
   ];
 }

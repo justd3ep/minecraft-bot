@@ -5,6 +5,139 @@
 // Mineflayer places through normal inventory and movement APIs.
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
+const { normalizeMinecraftName } = require('../utils/validation');
+
+const CARDINAL_DIRS = [
+  ['north', 0, -1],
+  ['south', 0, 1],
+  ['east', 1, 0],
+  ['west', -1, 0],
+];
+
+const HORIZONTAL_DIRECTIONAL_EXACT = new Set([
+  'chest', 'trapped_chest', 'ender_chest', 'furnace', 'blast_furnace',
+  'smoker', 'barrel', 'loom', 'stonecutter', 'lectern', 'grindstone',
+  'bell', 'observer', 'dispenser', 'dropper', 'piston', 'sticky_piston',
+  'carved_pumpkin', 'jack_o_lantern', 'beehive', 'bee_nest', 'repeater', 'comparator',
+]);
+
+function isHorizontalDirectionalBlock(blockName) {
+  const n = normalizeMinecraftName(blockName);
+  if (!n) return false;
+  return (
+    HORIZONTAL_DIRECTIONAL_EXACT.has(n) ||
+    /_(stairs|door|fence_gate|trapdoor|bed|glazed_terracotta)$/.test(n)
+  );
+}
+
+const STAIR_SUPPORT_EXACT = {
+  stone_brick_stairs: 'stone_bricks',
+  mossy_stone_brick_stairs: 'mossy_stone_bricks',
+  deepslate_brick_stairs: 'deepslate_bricks',
+  deepslate_tile_stairs: 'deepslate_tiles',
+  mud_brick_stairs: 'mud_bricks',
+  nether_brick_stairs: 'nether_bricks',
+  red_nether_brick_stairs: 'red_nether_bricks',
+  polished_blackstone_brick_stairs: 'polished_blackstone_bricks',
+  end_stone_brick_stairs: 'end_stone_bricks',
+  quartz_stairs: 'quartz_block',
+  smooth_quartz_stairs: 'smooth_quartz',
+  purpur_stairs: 'purpur_block',
+  prismarine_brick_stairs: 'prismarine_bricks',
+  brick_stairs: 'bricks',
+  bamboo_mosaic_stairs: 'bamboo_mosaic',
+  resin_brick_stairs: 'resin_bricks',
+};
+
+function stairSupportBlock(stairsBlock, registry = null) {
+  const clean = normalizeMinecraftName(stairsBlock);
+  if (!clean.endsWith('_stairs')) return clean;
+  if (STAIR_SUPPORT_EXACT[clean]) return STAIR_SUPPORT_EXACT[clean];
+  const stem = clean.slice(0, -'_stairs'.length);
+  const blocks = registry?.blocksByName;
+  const candidates = [`${stem}_planks`, stem, `${stem}s`, `${stem}_block`];
+  if (blocks) {
+    for (const candidate of candidates) {
+      if (blocks[candidate]) return candidate;
+    }
+  }
+  if (/^(?:oak|spruce|birch|jungle|acacia|dark_oak|mangrove|cherry|bamboo|crimson|warped|pale_oak)$/.test(stem)) {
+    return `${stem}_planks`;
+  }
+  return stem;
+}
+
+function readNeighborCell(bot, pos, plannedMap = null) {
+  const key = `${pos.x},${pos.y},${pos.z}`;
+  const planned = plannedMap?.get?.(key);
+  if (planned) {
+    const name = normalizeMinecraftName(planned.block);
+    const empty = !name || ['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'snow'].includes(name);
+    return { name, facing: planned.facing || null, boundingBox: empty ? 'empty' : 'block' };
+  }
+  const blk = bot?.blockAt?.(pos);
+  if (!blk) return { name: 'air', facing: null, boundingBox: 'empty' };
+  return {
+    name: normalizeMinecraftName(blk.name),
+    facing: blk.getProperties?.()?.facing || null,
+    boundingBox: blk.boundingBox || 'empty',
+  };
+}
+
+function inferDefaultFacing(bot, targetPos, blockName, plannedMap = null) {
+  const clean = normalizeMinecraftName(blockName);
+  if (!isHorizontalDirectionalBlock(clean) || !targetPos) return null;
+  const base = targetPos.floored ? targetPos.floored() : new Vec3(Math.floor(targetPos.x), Math.floor(targetPos.y), Math.floor(targetPos.z));
+
+  if (clean === 'chest' || clean === 'trapped_chest' || clean === 'ender_chest') {
+    for (const [, dx, dz] of CARDINAL_DIRS) {
+      const adj = readNeighborCell(bot, base.offset(dx, 0, dz), plannedMap);
+      if (adj.name === clean && ['north', 'south', 'east', 'west'].includes(adj.facing)) {
+        const frontVec = CARDINAL_DIRS.find(([d]) => d === adj.facing);
+        if (frontVec) {
+          const front = readNeighborCell(bot, base.offset(frontVec[1], 0, frontVec[2]), plannedMap);
+          if (front.boundingBox !== 'block') return adj.facing;
+        }
+      }
+    }
+  }
+
+  const botPos = bot?.entity?.position;
+  let bestDir = 'south';
+  let bestScore = -Infinity;
+
+  for (const [dir, dx, dz] of CARDINAL_DIRS) {
+    const front = readNeighborCell(bot, base.offset(dx, 0, dz), plannedMap);
+    const frontHead = readNeighborCell(bot, base.offset(dx, 1, dz), plannedMap);
+    const back = readNeighborCell(bot, base.offset(-dx, 0, -dz), plannedMap);
+
+    let score = 0;
+    if (front.boundingBox === 'block') score -= 10;
+    else if (frontHead.boundingBox === 'block') score -= 4;
+    else score += 6;
+
+    if (back.boundingBox === 'block' && back.name !== clean) score += 4;
+
+    if (clean === 'chest' || clean === 'trapped_chest' || clean === 'furnace' || clean === 'blast_furnace' || clean === 'smoker') {
+      const sideA = readNeighborCell(bot, base.offset(dz, 0, dx), plannedMap);
+      const sideB = readNeighborCell(bot, base.offset(-dz, 0, -dx), plannedMap);
+      if (sideA.name === clean || sideB.name === clean) score += 1.5;
+    }
+
+    if (botPos) {
+      const toBotX = botPos.x - (base.x + 0.5);
+      const toBotZ = botPos.z - (base.z + 0.5);
+      const len = Math.hypot(toBotX, toBotZ) || 1;
+      score += ((toBotX / len) * dx + (toBotZ / len) * dz) * 0.5;
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestDir = dir;
+    }
+  }
+  return bestDir;
+}
 
 const DIRT_SUBSTRATES = new Set([
   'dirt', 'grass_block', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium', 'mud', 'moss_block', 'farmland',
@@ -62,8 +195,8 @@ async function placeBlockSafely(bot, reference, face, { options = null, usePlace
     }
   }
   try {
-    if (usePlaceOptions && bot._placeBlockWithOptions) {
-      await bot._placeBlockWithOptions(reference, face, options || {});
+    if ((usePlaceOptions || typeof bot.placeBlock !== 'function') && bot._placeBlockWithOptions) {
+      await bot._placeBlockWithOptions(reference, face, options || { swingArm: 'right' });
     } else {
       await bot.placeBlock(reference, face);
     }
@@ -194,7 +327,10 @@ async function placeWithState(bot, reference, face, step, properties = {}, delta
       // Most functional/orientable blocks (furnaces, chests, dispensers, observers, trapdoors) face toward the player.
       const same = /_(stairs|door|fence_gate|bed)$/.test(blockName) || ['repeater', 'comparator'].includes(blockName);
       const yaw = { north: 0, south: Math.PI, east: -Math.PI / 2, west: Math.PI / 2 }[facing];
-      await bot.look(yaw + (same ? 0 : Math.PI), 0, true);
+      let rawYaw = yaw + (same ? 0 : Math.PI);
+      while (rawYaw > Math.PI) rawYaw -= 2 * Math.PI;
+      while (rawYaw <= -Math.PI) rawYaw += 2 * Math.PI;
+      await bot.look(rawYaw, 0, true);
       options.forceLook = 'ignore'; // placeBlock otherwise turns back toward the clicked face.
     }
     // Mineflayer updates local yaw before the server receives its rotation
@@ -255,4 +391,18 @@ function clickWithinReach(bot, reference, face, reach = 4.5) {
   return eye.distanceTo(hit) <= reach;
 }
 
-module.exports = { placementGoal, visibleReference, orderBuildBlocks, sleep, placeWithState, placeBlockSafely, isInteractiveBlock, snapshotBlock, clickWithinReach, getSupportConstraint };
+module.exports = {
+  placementGoal,
+  visibleReference,
+  orderBuildBlocks,
+  sleep,
+  placeWithState,
+  placeBlockSafely,
+  isInteractiveBlock,
+  snapshotBlock,
+  clickWithinReach,
+  getSupportConstraint,
+  isHorizontalDirectionalBlock,
+  inferDefaultFacing,
+  stairSupportBlock,
+};

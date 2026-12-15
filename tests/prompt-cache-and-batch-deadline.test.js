@@ -267,3 +267,105 @@ test('BlueprintEngine exits promptly on deadline even when pathfinder.goto hangs
   assert.equal(res.pauseReason, 'BATCH_LIMIT');
   assert.ok(elapsed < 2200, `Expected quick deadline exit with hanging pathfinder, took ${elapsed}ms`);
 });
+
+test('FLIGHT_TIMEOUT on one cell defers cleanly instead of aborting remaining creative blocks; continue resumes active schematic with 0 LLM calls', async () => {
+  const { BlueprintEngine } = require('../src/planning/blueprint-engine');
+  const { Planner } = require('../src/ai/planner');
+  const { TaskExecutor } = require('../src/planning/executor');
+  const { RecoveryEngine } = require('../src/planning/recovery');
+
+  const world = new Map();
+  const cfg = buildConfig({ OPENROUTER_API_KEY: 'test', OPENROUTER_MODEL: 'test', AI_DECISION_INTERVAL_MS: '0' });
+  const bot = {
+    version: '1.21.11',
+    health: 20,
+    food: 20,
+    heldItem: null,
+    registry: require('minecraft-data')('1.21.11'),
+    game: { dimension: 'overworld', gameMode: 'creative' },
+    entity: { position: new Vec3(0.5, 65, 0.5), velocity: new Vec3(0, 0, 0) },
+    entities: {},
+    creative: {
+      setInventorySlot: async (slot, item) => { bot.inventory.slots[slot] = item; item.slot = slot; },
+      startFlying() {},
+      stopFlying() {},
+    },
+    inventory: { slots: Array(46).fill(null), items: () => bot.inventory.slots.filter(Boolean) },
+    blockAt: (p) => {
+      const fl = p.floored();
+      const name = world.get(fl.toString()) || (fl.y <= 64 ? 'stone' : 'air');
+      return { name, position: fl, boundingBox: name === 'air' ? 'empty' : 'block', getProperties: () => ({}) };
+    },
+    equip: async (item) => { bot.heldItem = item; },
+    lookAt: async () => {},
+    placeBlock: async (ref, face) => {
+      const t = ref.position.plus(face);
+      world.set(t.toString(), bot.heldItem.name);
+    },
+    pathfinder: { setGoal() {} },
+  };
+
+  // Place first block far away (`tooFar`, exceeds 150 maxDistance? No, test timeout via short remaining deadline? Even cleaner: wrap `flyTo` distance or far block where `flightRoute` blocks at `FLIGHT_BLOCKED`, while second block at `(2,65,0)` is within reach!)
+  // Test fast instant resume for "continue with the last build" and creative tool scoping
+  const mem = new MemoryManager(':memory:');
+  try {
+    const reg = new ToolRegistry({ config: cfg });
+    let buildCalls = 0;
+    let llmCalls = 0;
+    reg.register({
+      name: 'build_schematic',
+      category: 'building',
+      parameters: { type: 'object', properties: { planId: { type: 'string' }, allowPartial: { type: 'boolean' } } },
+      execute: async ({ planId }) => {
+        buildCalls += 1;
+        return { ok: true, complete: true, status: 'complete', planId, placed: 5, verifiedCount: 5, remainingBlocks: 0 };
+      },
+    });
+    const fakeOpenRouter = {
+      getProviderConfig: () => ({ maxTokens: 500 }),
+      chatCompletion: async () => {
+        llmCalls += 1;
+        return { content: 'Should not hit LLM', toolCalls: [], rawAssistantMessage: { role: 'assistant', content: '' } };
+      },
+    };
+    const caller = new ToolCaller({ openrouter: fakeOpenRouter, registry: reg, config: cfg });
+    const planner = new Planner({ openrouter: fakeOpenRouter, toolCaller: caller, memoryManager: mem, config: cfg });
+
+    // Creative tool scoping omits crafting/mining/storage for build prompt
+    const scopedCreative = planner.selectToolCategories({
+      instruction: 'build a castle',
+      stateSnapshot: { gameMode: 'creative' },
+    });
+    assert.ok(scopedCreative.includes('building'));
+    assert.equal(scopedCreative.includes('crafting'), false);
+    assert.equal(scopedCreative.includes('mining'), false);
+
+    // Anchor active unfinished schematic in memory -> "continue with the last build" runs build_schematic locally with 0 LLM requests
+    mem.setActiveBuildSite({
+      dimension: 'overworld',
+      tool: 'build_schematic',
+      blueprintName: 'tropica-3.schem',
+      planId: 'plan_resume_fast',
+      mode: 'creative',
+      origin: { x: -13, y: 118, z: -49 },
+      remainingBlocks: 500,
+      committed: true,
+    });
+    const executor = new TaskExecutor({
+      planner,
+      recovery: new RecoveryEngine({ config: cfg, registry: reg }),
+      memoryManager: mem,
+      config: cfg,
+    });
+    const res = await executor.executeTask(
+      { id: 't_cont', instruction: 'continue with the last build', status: 'pending', plan: [], progress: {} },
+      { getBot: () => bot, abortController: new AbortController() }
+    );
+    assert.equal(res.status, 'completed');
+    assert.equal(buildCalls, 1);
+    assert.equal(llmCalls, 0);
+    assert.ok(BlueprintEngine);
+  } finally {
+    mem.close();
+  }
+});

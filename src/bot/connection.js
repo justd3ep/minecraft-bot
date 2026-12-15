@@ -4,6 +4,7 @@ const EventEmitter = require('events');
 const mineflayer = require('mineflayer');
 const { loadBotPlugins, configureBotMovements } = require('./plugins');
 const { attachBotEvents } = require('./events');
+const { bindConnection, scopeFor } = require('./runtime-context');
 
 /**
  * Manages the Mineflayer client lifecycle, offline Aternos authentication,
@@ -74,6 +75,7 @@ class BotConnectionManager extends EventEmitter {
     this._setStatus(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
 
     const mc = this.config.minecraft;
+    this.memoryManager?.setWorldScope?.(scopeFor(this.config));
     this.logger.info(
       `Connecting to Minecraft server ${mc.host}:${mc.port} as "${mc.username}" (auth=offline, version=${mc.version || 'auto'})...`
     );
@@ -107,6 +109,7 @@ class BotConnectionManager extends EventEmitter {
       let bot;
       try {
         bot = this.createBotImpl(botOptions);
+        bindConnection(bot, this.config);
         this.bot = bot;
         loadBotPlugins(bot);
       } catch (err) {

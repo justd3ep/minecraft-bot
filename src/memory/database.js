@@ -113,6 +113,20 @@ function initializeSchema(db) {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS build_projects (
+      id TEXT PRIMARY KEY,
+      scope TEXT NOT NULL,
+      instruction TEXT NOT NULL,
+      task_id TEXT,
+      dimension TEXT NOT NULL,
+      version TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'unfinished',
+      data_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_build_projects_scope ON build_projects(scope, status, updated_at DESC);
+
     CREATE TABLE IF NOT EXISTS usage_stats (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       model TEXT NOT NULL,
@@ -306,6 +320,22 @@ function initializeSchema(db) {
     CREATE INDEX IF NOT EXISTS idx_brain_experience_curve ON brain_experiences(scope, scope_index);
     CREATE INDEX IF NOT EXISTS idx_brain_hazards ON brain_action_values(scope, dimension, cell_x, cell_z);
     CREATE INDEX IF NOT EXISTS idx_voyager_curriculum_status ON voyager_curriculum(scope, status, tier);
+
+    CREATE TABLE IF NOT EXISTS prompt_plan_cache (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      scope TEXT NOT NULL,
+      prompt_key TEXT NOT NULL,
+      instruction TEXT NOT NULL,
+      game_mode TEXT NOT NULL,
+      dimension TEXT NOT NULL,
+      tool_name TEXT NOT NULL,
+      args_json TEXT NOT NULL,
+      hits INTEGER NOT NULL DEFAULT 1,
+      last_used_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      UNIQUE(scope, prompt_key, game_mode, dimension)
+    );
+    CREATE INDEX IF NOT EXISTS idx_prompt_plan_cache ON prompt_plan_cache(scope, prompt_key, game_mode, dimension);
   `);
 }
 

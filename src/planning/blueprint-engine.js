@@ -6,7 +6,7 @@ const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
 const { SKILL_GENERATOR_NAMES, generateSkillBlueprint } = require('../builder/skill-adapter');
 const { matchesBlock, parseProperties } = require('../builder/schematic-library');
-const { placementGoal, visibleReference, orderBuildBlocks, sleep: buildSleep, placeWithState, placeBlockSafely, isInteractiveBlock, snapshotBlock, clickWithinReach, getSupportConstraint } = require('../builder/autobuild-policy');
+const { placementGoal, visibleReference, orderBuildBlocks, sleep: buildSleep, placeWithState, placeBlockSafely, isInteractiveBlock, snapshotBlock, clickWithinReach, getSupportConstraint, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
 const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak } = require('../bot/creative');
 
 const REPLACEABLE_FOLIAGE = new Set([
@@ -365,7 +365,7 @@ class BlueprintEngine {
   /**
    * Inspect a world area starting at origin for hazards, terrain, and protected zones.
    */
-  static inspectBuildArea(bot, origin, blueprint, { memoryManager, ownZonePrefix = null } = {}) {
+  static inspectBuildArea(bot, origin, blueprint, { memoryManager, ownZonePrefix = null, allowedProtectionNames = [] } = {}) {
     const start = new Vec3(Math.floor(origin.x), Math.floor(origin.y), Math.floor(origin.z));
     const dims = blueprint.dimensions || _computeBounds(blueprint.blocks || []);
 
@@ -387,7 +387,7 @@ class BlueprintEngine {
         for (let y = 0; y < dims.height; y++) {
           const p = start.offset(x, y, z);
           if (memoryManager) {
-            const check = memoryManager.isProtectedPosition(p);
+            const check = memoryManager.isProtectedPosition(p, bot.game?.dimension || 'overworld', { ignoredZoneNames: allowedProtectionNames });
             const isOwnZone =
               ownZonePrefix &&
               String(check.reason || '').toLowerCase().startsWith(String(ownZonePrefix).toLowerCase());
@@ -502,25 +502,43 @@ class BlueprintEngine {
     const perCellAttempts = new Map();
     while (pending.length) {
       if (placed >= maxPlacements || Date.now() >= deadline) { pauseReason = 'BATCH_LIMIT'; break; }
-      let readyIndex = -1;
-      let bestPriority = null;
+      let naturalFirstIdx = -1;
+      let naturalFirstDistSq = Infinity;
+      let naturalFirstPhase = Infinity;
+      let naturalFirstLayer = Infinity;
+      let nearbyIdx = -1;
+      let nearbyDistSq = Infinity;
       let readyCandidates = 0;
       for (let index = 0; index < pending.length; index++) {
         const candidate = pending[index].step;
         const pos = start.offset(candidate.dx, candidate.dy, candidate.dz);
-        if (!matchesBlock(bot.blockAt(pos), candidate, { ignoreProperties: survivalBestEffort }) &&
-            !findReferenceBlock(bot, pos, candidate.properties, candidate.block)) continue;
+        if (matchesBlock(bot.blockAt(pos), candidate, { ignoreProperties: survivalBestEffort, placement: true })) {
+          naturalFirstIdx = index;
+          nearbyIdx = -1;
+          break;
+        }
+        if (!findReferenceBlock(bot, pos, candidate.properties, candidate.block)) continue;
         readyCandidates++;
         const phase = candidate.phase || getSupportConstraint(candidate.block, candidate.properties).phase || 0;
-        const priority = [phase, candidate.dy, bot.entity.position.distanceTo(pos)];
-        if (!bestPriority || priority[0] < bestPriority[0] ||
-            (priority[0] === bestPriority[0] && (priority[1] < bestPriority[1] ||
-            (priority[1] === bestPriority[1] && priority[2] < bestPriority[2])))) {
-          readyIndex = index;
-          bestPriority = priority;
+        const distSq = bot.entity?.position ? bot.entity.position.distanceSquared(pos.offset(0.5, 0.5, 0.5)) : index;
+        if (naturalFirstIdx < 0 || phase < naturalFirstPhase || (phase === naturalFirstPhase && candidate.dy < naturalFirstLayer)) {
+          naturalFirstIdx = index;
+          naturalFirstDistSq = distSq;
+          naturalFirstPhase = phase;
+          naturalFirstLayer = candidate.dy;
+        } else if (
+          naturalFirstDistSq > 5.5 * 5.5 &&
+          phase === naturalFirstPhase &&
+          candidate.dy === naturalFirstLayer &&
+          distSq <= 4.5 * 4.5 &&
+          distSq < nearbyDistSq
+        ) {
+          nearbyIdx = index;
+          nearbyDistSq = distSq;
         }
-        if (readyCandidates >= 12) break;
+        if (readyCandidates >= 24 && naturalFirstDistSq <= 5.5 * 5.5) break;
       }
+      const readyIndex = nearbyIdx >= 0 ? nearbyIdx : naturalFirstIdx;
       if (readyIndex < 0) {
         // Temporary scaffolding fallback for elevated overhangs when spare scaffold material is available
         let scaffoldFixed = false;
@@ -605,12 +623,12 @@ class BlueprintEngine {
       const cellKey = `${step.dx},${step.dy},${step.dz}`;
       const cellTry = (perCellAttempts.get(cellKey) || 0) + 1;
       perCellAttempts.set(cellKey, cellTry);
-      const deferOrFail = (reasonCode, reasonText) => {
+      const deferOrFail = (reasonCode, reasonText, extra = {}) => {
         if (!deferredOnce && cellTry < 2 && pending.length > 0) {
           pending.push({ step, deferredOnce: true });
           return false;
         }
-        failed.push({ pos: start.offset(step.dx, step.dy, step.dz), block: step.block, reason: reasonText });
+        failed.push({ pos: start.offset(step.dx, step.dy, step.dz), block: step.block, ...extra, reason: reasonText });
         if (!pauseReason) pauseReason = reasonCode;
         return true;
       };
@@ -629,7 +647,7 @@ class BlueprintEngine {
       const targetPos = start.offset(step.dx, step.dy, step.dz);
       const existing = bot.blockAt(targetPos);
 
-      if (matchesBlock(existing, step, { ignoreProperties: survivalBestEffort })) {
+      if (matchesBlock(existing, step, { ignoreProperties: survivalBestEffort, placement: true })) {
         alreadyCorrect += 1;
         continue;
       }
@@ -682,7 +700,7 @@ class BlueprintEngine {
             pauseReason = 'BATCH_LIMIT';
             break;
           }
-          if (['BUILD_UNREACHABLE', 'FLIGHT_BLOCKED', 'FLIGHT_NOT_VERIFIED'].includes(err.code)) {
+          if (['BUILD_UNREACHABLE', 'FLIGHT_BLOCKED', 'FLIGHT_NOT_VERIFIED', 'FLIGHT_TIMEOUT'].includes(err.code)) {
             deferOrFail(err.code, err.message);
             continue;
           }
@@ -780,7 +798,7 @@ class BlueprintEngine {
           attempts++;
           let placementError;
           const live = bot.blockAt(targetPos);
-          if (matchesBlock(live, step, { ignoreProperties: survivalBestEffort })) { placed++; break; }
+          if (matchesBlock(live, step, { ignoreProperties: survivalBestEffort, placement: true })) { placed++; break; }
           if (!live || (!['air', 'cave_air', 'void_air'].includes(live.name) && !isReplaceableGroundCover(live))) {
             throw new Error(`Target occupied by ${live?.name || 'unloaded'} during retry`);
           }
@@ -791,22 +809,39 @@ class BlueprintEngine {
             }
           }
           const activeRef = usableRefs[Math.min(retry, usableRefs.length - 1)];
-          try { await placeWithState(bot, activeRef.referenceBlock, activeRef.faceVector, step, properties, activeRef.delta); }
+          const effectiveProperties = { ...properties };
+          if (!effectiveProperties.facing) {
+            const inferred = step.preferredFacing || (isHorizontalDirectionalBlock(step.block) ? inferDefaultFacing(bot, targetPos, step.block) : null);
+            if (inferred) effectiveProperties.facing = inferred;
+          }
+          try { await placeWithState(bot, activeRef.referenceBlock, activeRef.faceVector, step, effectiveProperties, activeRef.delta, { abortSignal }); }
           catch (err) { placementError = err; }
           lastPlacementAt = Date.now();
           const actual = bot.blockAt(targetPos);
           if (actual && actual.name !== before?.name) changes.push({ position: { x: targetPos.x, y: targetPos.y, z: targetPos.z }, before, after: snapshotBlock(actual) });
-          if (matchesBlock(actual, step, { ignoreProperties: survivalBestEffort })) { placed++; break; }
+          if (matchesBlock(actual, step, { ignoreProperties: survivalBestEffort, placement: true })) { placed++; break; }
           if (actual && !['air', 'cave_air', 'void_air'].includes(actual.name) && !isReplaceableGroundCover(actual)) {
-            throw new Error('Placed block or state differs from blueprint; stopped without replace loop');
+            const stateErr = new Error('Placed block or state differs from blueprint; stopped without replace loop');
+            stateErr.doNotDefer = true;
+            throw stateErr;
           }
           if (retry === 1) throw placementError || new Error('Server did not confirm the requested block');
           await buildSleep(Math.max(delayMs, 100), abortSignal);
         }
       } catch (err) {
-        if (!deferOrFail('PLACEMENT_NOT_VERIFIED', err.message)) continue;
+        if (err.doNotDefer) {
+          failed.push({ pos: targetPos, block: step.block, expected: { ...properties }, actual: snapshotBlock(bot.blockAt(targetPos)), reason: err.message });
+          pauseReason = 'PLACEMENT_NOT_VERIFIED';
+          break;
+        }
+        if (!deferOrFail('PLACEMENT_NOT_VERIFIED', err.message, { expected: { ...properties }, actual: snapshotBlock(bot.blockAt(targetPos)) })) continue;
         break;
       }
+    }
+
+    // Allow neighbor-computed block states (stair corners, fences, walls, panes) to settle before final check.
+    if (placed > 0 && ordered.some(step => /(?:_stairs|_fence|_pane|_wall)$/.test(step.block) || step.block === 'iron_bars')) {
+      await buildSleep(100, abortSignal);
     }
 
     // Verify placed blocks & register structure protection
@@ -814,8 +849,17 @@ class BlueprintEngine {
     for (const step of ordered) {
       const targetPos = start.offset(step.dx, step.dy, step.dz);
       const blk = bot.blockAt(targetPos);
-      if (matchesBlock(blk, step)) {
+      if (matchesBlock(blk, step, { ignoreProperties: survivalBestEffort })) {
         verifiedCount += 1;
+      } else if (!pending.length && failed.length < 5 && !survivalBestEffort && matchesBlock(blk, step, { placement: true })) {
+        failed.push({
+          pos: targetPos,
+          block: step.block,
+          expected: step.properties || parseProperties(step.rawBlockState),
+          actual: snapshotBlock(blk),
+          reason: 'Neighbor-dependent state did not match after all placement dependencies were processed. Do not mine and replace this correctly oriented block.',
+        });
+        pauseReason ||= 'NEIGHBOR_STATE_MISMATCH';
       }
     }
 
@@ -878,12 +922,20 @@ class BlueprintEngine {
         : {}),
       blueprint: blueprint.name,
       origin: { x: start.x, y: start.y, z: start.z },
+      bounds: {
+        minX: start.x,
+        minY: start.y,
+        minZ: start.z,
+        maxX: start.x + (blueprint.dimensions || _computeBounds(blueprint.blocks)).width - 1,
+        maxY: start.y + (blueprint.dimensions || _computeBounds(blueprint.blocks)).height - 1,
+        maxZ: start.z + (blueprint.dimensions || _computeBounds(blueprint.blocks)).length - 1,
+      },
       totalPlanned: ordered.length,
       placed,
       alreadyCorrect,
       verifiedCount,
       failedCount: failed.length,
-      failedSample: failed.slice(0, 5),
+      failedSample: failed.slice(0, 20),
     };
   }
 
