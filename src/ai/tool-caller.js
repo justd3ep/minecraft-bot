@@ -1,5 +1,6 @@
 'use strict';
 
+const crypto = require('crypto');
 const { getTaskStructureObjective, isGameplayObjective } = require('./objective');
 
 const OBSERVATION_TOOLS = new Set([
@@ -33,6 +34,7 @@ class ToolCaller {
     this.registry = registry;
     this.config = config;
     this.logger = logger;
+    this.observationCache = new WeakMap();
   }
 
   /**
@@ -70,22 +72,99 @@ class ToolCaller {
     const blocked = (errorCode, finalText) => ({
       status: 'blocked', errorCode, finalText, executedTools, messages: workingMessages,
     });
-    const isObservation = (name) => OBSERVATION_TOOLS.has(name) ||
+    const isObservation = (name, args) => (name === 'rollback_structure_edits' && args?.previewOnly === true) ||
+      OBSERVATION_TOOLS.has(name) ||
       this.registry.get?.(name)?.category === 'perception';
+    const cacheOwner = toolContext?.task || null;
+    const observationCache = cacheOwner
+      ? (this.observationCache.get(cacheOwner) || new Map()) : new Map();
+    if (cacheOwner) this.observationCache.set(cacheOwner, observationCache);
+    const executeCached = async (name, args, context) => {
+      if (!isObservation(name, args) || (name === 'rollback_structure_edits' && args?.previewOnly === true)) {
+        return this.registry.executeTool(name, args, context);
+      }
+      const key = JSON.stringify([name, args || {}]);
+      const cached = observationCache.get(key);
+      if (cached) return { ...cached, cached: true };
+      const result = await this.registry.executeTool(name, args, context);
+      if (result?.ok) observationCache.set(key, result);
+      return result;
+    };
     const trackResult = (name, args, result) => {
       if (name === 'run_checklist') return; // Substeps are counted individually.
-      if (isObservation(name)) {
+      if (result?.ok && this.registry.get?.(name)?.category === 'movement') {
+        observationCache.clear();
+      }
+      const isBuildMutation = ['place_block', 'edit_structure', 'build_blueprint', 'build_schematic', 'add_upper_floor', 'clear_build_area'].includes(name);
+      const explicitZeroBuild =
+        isBuildMutation &&
+        (result?.ok === false ||
+          ((result?.placed === 0 || result?.placedCount === 0) &&
+            (result?.complete === false || (result?.remainingBlocks || 0) > 0 || (result?.failedCount || 0) > 0)));
+      const hasBuildDelta =
+        (result?.placed || 0) > 0 ||
+        (result?.placedCount || 0) > 0 ||
+        (result?.clearedCount || 0) > 0 ||
+        (result?.correctedStates || 0) > 0 ||
+        Boolean(result?.placedBlock);
+      const madeBuildChange =
+        hasBuildDelta ||
+        Boolean(result?.complete) ||
+        (result?.ok === true && !explicitZeroBuild);
+
+      // A partial build can report ok=false after placing some blocks. Any
+      // cached scan or inventory from before that mutation is now stale.
+      if (isBuildMutation && hasBuildDelta) {
+        observationCache.clear();
+        efficiency.observations = 0;
+        efficiency.repeatedObservations = 0;
+      }
+
+      if (isBuildMutation && explicitZeroBuild && !madeBuildChange) {
+        const targetSig = args?.planId ||
+          (Number.isFinite(args?.x) ? `${args.x},${args.y},${args.z}` : null) ||
+          (Number.isFinite(args?.originX) ? `${args.originX},${args.originY},${args.originZ}` : name);
+        const loopKey = `${targetSig}|${result?.errorCode || 'NO_DELTA'}`;
+        if (efficiency.lastZeroBuildLoopKey === loopKey) {
+          efficiency.zeroBuildLoopCount = (efficiency.zeroBuildLoopCount || 1) + 1;
+          if (
+            efficiency.zeroBuildLoopCount >= 3 ||
+            (['PLACEMENT_NOT_VERIFIED', 'POSITION_OCCUPIED_BY_BOT', 'NO_REFERENCE_BLOCK'].includes(result?.errorCode) &&
+              efficiency.zeroBuildLoopCount >= 2)
+          ) {
+            blockedReason = `Stopped repeating zero-progress placement at ${targetSig} (${result?.errorCode || 'no blocks placed'}). ${result?.error || ''}`;
+          }
+        } else {
+          efficiency.lastZeroBuildLoopKey = loopKey;
+          efficiency.zeroBuildLoopCount = 1;
+        }
+      } else if (isBuildMutation && madeBuildChange) {
+        efficiency.lastZeroBuildLoopKey = null;
+        efficiency.zeroBuildLoopCount = 0;
+      }
+
+      if (isObservation(name, args)) {
+        if (result?.cached) {
+          efficiency.repeatedObservations = (efficiency.repeatedObservations || 0) + 1;
+          if (efficiency.repeatedObservations >= 3) {
+            blockedReason = 'Repeated the same inspection without a world change. Use the existing result or choose a different action.';
+          }
+          return;
+        }
         if (ONE_SHOT_SETUP_TOOLS.has(name) && result?.ok && !efficiency.setupSeen?.[name]) {
           efficiency.setupSeen = { ...(efficiency.setupSeen || {}), [name]: true };
         } else {
           efficiency.observations += 1;
         }
       } else if (result?.ok && this.registry.get?.(name)?.category !== 'system' &&
-                 !(structureObjective && this.registry.get?.(name)?.category === 'movement')) {
+                 !(structureObjective && this.registry.get?.(name)?.category === 'movement') &&
+                 !(isBuildMutation && !madeBuildChange)) {
         efficiency.actionCalls = (efficiency.actionCalls || 0) + 1;
         efficiency.observations = 0;
         efficiency.setupSeen = {};
         efficiency.failures = {};
+        efficiency.repeatedObservations = 0;
+        observationCache.clear();
       }
       if (result?.ok === false) {
         const key = JSON.stringify([name, args, result.errorCode]);
@@ -100,6 +179,7 @@ class ToolCaller {
     const executedTools = [];
     let finalText = '';
     let rounds = 0;
+    let lastOutboundSig = null;
 
     while (rounds < limit + 1) {
       if (toolContext?.abortSignal?.aborted) {
@@ -126,9 +206,19 @@ class ToolCaller {
       }
 
       rounds += 1;
+      const outboundMessages = this._trimConversation(systemPrompt, workingMessages);
+      const outboundSig = crypto
+        .createHash('sha256')
+        .update(JSON.stringify(outboundMessages))
+        .digest('hex');
+      if (rounds > 1 && lastOutboundSig === outboundSig) {
+        return blocked('NO_PROGRESS', 'Skipped duplicate unchanged LLM prompt; state has not changed.');
+      }
+      lastOutboundSig = outboundSig;
+
       efficiency.requests += 1;
       const completion = await this.openrouter.chatCompletion({
-        messages: this._trimConversation(systemPrompt, workingMessages),
+        messages: outboundMessages,
         tools,
         // Keep 'auto' universally; providers like Meta reject tool_choice: 'none'
         toolChoice: 'auto',
@@ -268,13 +358,13 @@ class ToolCaller {
           const enrichedContext = {
             ...toolContext,
             executeTool: async (subName, subArgs, subCtx = toolContext) => {
-              if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(subName)) {
+              if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(subName, subArgs)) {
                 blockedReason = `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`;
               }
               if (blockedReason) {
                 return { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason };
               }
-              return this.registry.executeTool(subName, subArgs, subCtx);
+              return executeCached(subName, subArgs, subCtx);
             },
             onSubStepResult: async ({ toolCall: subCall, result: subRes, ignoredByChecklist = false }) => {
               trackResult(subCall.name, subCall.arguments, subRes);
@@ -289,13 +379,13 @@ class ToolCaller {
               }
             },
           };
-          if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(tc.name)) {
+          if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(tc.name, tc.arguments)) {
             blockedReason = `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`;
           }
           if (blockedReason) {
             result = { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason };
           } else {
-            result = await this.registry.executeTool(tc.name, tc.arguments, enrichedContext);
+            result = await executeCached(tc.name, tc.arguments, enrichedContext);
           }
         }
         trackResult(tc.name, tc.arguments, result);
@@ -373,7 +463,31 @@ class ToolCaller {
     if (objective && !sanitized.includes(objective)) {
       sanitized.unshift({ role: 'user', content: objective.content.split('\n\n')[0] });
     }
-    return [{ role: 'system', content: systemPrompt }, ...sanitized];
+
+    // Compress older verbose tool outputs and stale cycle updates while preserving recent turns
+    const preserveTailStart = Math.max(0, sanitized.length - 6);
+    const compressed = sanitized.map((msg, idx) => {
+      if (idx < preserveTailStart && msg.role === 'tool' && typeof msg.content === 'string' && msg.content.length > 220) {
+        try {
+          const parsed = JSON.parse(msg.content);
+          const compact = { ok: parsed.ok };
+          for (const k of ['tool', 'errorCode', 'planId', 'placed', 'placedCount', 'clearedCount', 'verifiedCount', 'remainingBlocks', 'collected', 'crafted', 'smelted']) {
+            if (parsed[k] !== undefined) compact[k] = parsed[k];
+          }
+          compact.summary = parsed.error || parsed.blueprint || 'compressed';
+          compact.compressedHistory = true;
+          return { ...msg, content: JSON.stringify(compact) };
+        } catch (_err) {
+          return { ...msg, content: `${msg.content.slice(0, 200)}... [compressed]` };
+        }
+      }
+      if (idx > 0 && idx < preserveTailStart && msg.role === 'user' && typeof msg.content === 'string' && msg.content.length > 700) {
+        return { ...msg, content: `${msg.content.slice(0, 480)}... [older state compacted]` };
+      }
+      return msg;
+    });
+
+    return [{ role: 'system', content: systemPrompt }, ...compressed];
   }
 
   _truncateToolOutput(result) {

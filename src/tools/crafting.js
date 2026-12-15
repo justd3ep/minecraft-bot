@@ -6,6 +6,7 @@ const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
 const { CraftingPlanner, SMELTING_SOURCES, FUEL_ITEMS } = require('../planning/crafting-planner');
 const { summarizeInventory, countItem } = require('./inventory');
+const { isCreativeMode, ensureCreativeItem } = require('../utils/creative');
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -211,6 +212,18 @@ function createCraftingTools({ memoryManager }) {
           // Check recipes requiring a crafting_table
           const tableRecipes = bot.recipesFor(item.id, null, 1, true);
           if (!tableRecipes || tableRecipes.length === 0) {
+            if (isCreativeMode(bot)) {
+              const supplied = await ensureCreativeItem(bot, target, count);
+              if (supplied) {
+                return {
+                  ok: true,
+                  craftedItem: target,
+                  craftedGain: count,
+                  totalInInventory: countItem(bot, target) || count,
+                  creativeProvisioned: true,
+                };
+              }
+            }
             const planner = CraftingPlanner.fromBot(bot);
             const plan = planner.planItems([{ item: target, count }], summarizeInventory(bot).counts);
             return {
@@ -223,6 +236,18 @@ function createCraftingTools({ memoryManager }) {
 
           craftingTable = await findOrPlaceUtilityBlock(bot, 'crafting_table', memoryManager);
           if (!craftingTable) {
+            if (isCreativeMode(bot)) {
+              const supplied = await ensureCreativeItem(bot, target, count);
+              if (supplied) {
+                return {
+                  ok: true,
+                  craftedItem: target,
+                  craftedGain: count,
+                  totalInInventory: countItem(bot, target) || count,
+                  creativeProvisioned: true,
+                };
+              }
+            }
             return {
               ok: false,
               errorCode: 'CRAFTING_TABLE_REQUIRED',
@@ -249,6 +274,18 @@ function createCraftingTools({ memoryManager }) {
           : requestedIterations;
 
         if (iterations <= 0) {
+          if (isCreativeMode(bot)) {
+            const supplied = await ensureCreativeItem(bot, target, count);
+            if (supplied) {
+              return {
+                ok: true,
+                craftedItem: target,
+                craftedGain: count,
+                totalInInventory: countItem(bot, target) || count,
+                creativeProvisioned: true,
+              };
+            }
+          }
           const planner = CraftingPlanner.fromBot(bot);
           const plan = planner.planItems([{ item: target, count }], summarizeInventory(bot).counts);
           return {
@@ -342,6 +379,18 @@ function createCraftingTools({ memoryManager }) {
 
         const chosenInputName = candidateInputs.find((name) => countItem(bot, name) > 0);
         if (!chosenInputName) {
+          if (isCreativeMode(bot)) {
+            const supplied = await ensureCreativeItem(bot, targetOutput, count);
+            if (supplied) {
+              return {
+                ok: true,
+                smeltedItem: targetOutput,
+                smeltedCount: count,
+                totalInInventory: countItem(bot, targetOutput) || count,
+                creativeProvisioned: true,
+              };
+            }
+          }
           return {
             ok: false,
             errorCode: 'MISSING_SMELT_INPUT',

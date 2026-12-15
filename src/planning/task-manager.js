@@ -128,18 +128,22 @@ class TaskManager extends EventEmitter {
    * Load unfinished tasks from SQLite (e.g. after reconnect or bot restart)
    * and resume them when connected.
    */
-  resumePersistedTasks() {
+  resumePersistedTasks({ includeManual = true, includeEmergency = false } = {}) {
     if (!this.memoryManager) return [];
     const resumable = this.memoryManager.getActiveOrResumableTasks();
     const added = [];
 
     for (const task of resumable) {
       if (task.progress?.waitingForRepairDesign) continue;
+      if (!includeManual && task.status === 'paused' && task.progress?.pauseKind !== 'disconnect' &&
+          !(includeEmergency && task.progress?.pauseKind === 'emergency')) continue;
+      if (!includeEmergency && task.status === 'paused' && task.progress?.pauseKind === 'emergency') continue;
       const alreadyQueued =
         (this.activeTask && this.activeTask.id === task.id) ||
         this.queue.some((t) => t.id === task.id);
       if (!alreadyQueued) {
         task.status = 'pending';
+        if (task.progress) delete task.progress.pauseKind;
         this.queue.push(task);
         added.push(task);
       }
@@ -155,16 +159,51 @@ class TaskManager extends EventEmitter {
     return added;
   }
 
-  pauseCurrentTask(reason = 'Paused') {
+  pauseCurrentTask(reason = 'Paused', { resumeOnReconnect = false, pauseKind = null } = {}) {
     if (this.rerunTimer) {
       clearTimeout(this.rerunTimer);
       this.rerunTimer = null;
     }
     if (!this.activeTask || !this.activeAbortController) return false;
+    this.activeTask.progress ||= {};
+    this.activeTask.progress.pauseKind = pauseKind || (resumeOnReconnect ? 'disconnect' : 'manual');
     this.activeTask._pauseRequested = true;
     this.activeTask._pauseReason = reason;
+    if (this.memoryManager) this.memoryManager.saveTask(this.activeTask);
+    const bot = this.connectionManager?.getBot();
+    if (bot) stopPathfinder(bot);
     this.activeAbortController.abort();
     return true;
+  }
+
+  async beginEmergency() {
+    const taskId = this.activeTask?.id;
+    if (!taskId || !this.activeAbortController) return null;
+    const paused = new Promise(resolve => {
+      const onPaused = task => {
+        if (task.id !== taskId) return;
+        clearTimeout(timer);
+        this.off('task_paused', onPaused);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        this.off('task_paused', onPaused);
+        resolve(false);
+      }, 3000);
+      this.on('task_paused', onPaused);
+    });
+    if (!this.pauseCurrentTask('Survival emergency', { pauseKind: 'emergency' })) return null;
+    await paused;
+    return taskId;
+  }
+
+  endEmergency(taskId, { safe = true } = {}) {
+    if (!taskId || !safe) return;
+    if (this.activeTask?.id === taskId) {
+      this._emergencyResumeRequested = taskId;
+      return;
+    }
+    this.resumePersistedTasks({ includeManual: false, includeEmergency: true });
   }
 
   cancelCurrentTask(reason = 'Cancelled by user') {
@@ -218,7 +257,18 @@ class TaskManager extends EventEmitter {
             progress: {
               cycleCount: this.activeTask.progress?.cycleCount || 0,
               lastTool: this.activeTask.progress?.lastTool || null,
+              evidence: this.activeTask.progress?.evidence || [],
               lastToolOk: this.activeTask.progress?.lastToolOk ?? null,
+              efficiency: this.activeTask.progress?.efficiency
+                ? {
+                    requests: this.activeTask.progress.efficiency.requests || 0,
+                    observations: this.activeTask.progress.efficiency.observations || 0,
+                    actionCalls: this.activeTask.progress.efficiency.actionCalls || 0,
+                    repeatedObservations: this.activeTask.progress.efficiency.repeatedObservations || 0,
+                    localBrainHits: this.activeTask.progress.efficiency.localBrainHits || 0,
+                  }
+                : null,
+              localBrainUsed: Boolean(this.activeTask.progress?.localBrainUsed),
             },
             errorMessage: this.activeTask.errorMessage,
             resultSummary: this.activeTask.resultSummary,
@@ -286,6 +336,33 @@ class TaskManager extends EventEmitter {
           this.emit('task_cancelled', finishedTask);
         } else if (finishedTask.status === 'paused') {
           this.emit('task_paused', finishedTask);
+          // Reconnect may arrive before the aborting tool has finished.
+          // Queue the same persisted task once it is actually paused.
+          const connected = this.connectionManager?.getBot();
+          if (finishedTask.progress?.pauseKind === 'disconnect' && connected?.entity) {
+            finishedTask.status = 'pending';
+            delete finishedTask.progress.pauseKind;
+            if (this.memoryManager) this.memoryManager.saveTask(finishedTask);
+            this.queue.unshift(finishedTask);
+            continue;
+          }
+          if (finishedTask.progress?.pauseKind === 'emergency' &&
+              this._emergencyResumeRequested === finishedTask.id && connected?.entity) {
+            this._emergencyResumeRequested = null;
+            finishedTask.status = 'pending';
+            delete finishedTask.progress.pauseKind;
+            if (this.memoryManager) this.memoryManager.saveTask(finishedTask);
+            this.queue.unshift(finishedTask);
+            continue;
+          }
+          if (finishedTask.errorCode === 'PROVIDER_COOLDOWN_PAUSED') {
+            const delay = Math.min(300000, Math.max(2000, Number(finishedTask.resumeAfterMs) || 60000));
+            if (this.rerunTimer) clearTimeout(this.rerunTimer);
+            this.rerunTimer = setTimeout(() => {
+              this.rerunTimer = null;
+              this.resumePersistedTasks({ includeManual: false, includeEmergency: true });
+            }, delay);
+          }
           break; // Wait for reconnect/resume
         }
 
@@ -318,6 +395,7 @@ class TaskManager extends EventEmitter {
       'MAX_PLANNING_CYCLES',
     ]);
 
+    if (['QUANTITY_UNVERIFIED', 'CHECKLIST_INCOMPLETE'].includes(failedTask.errorCode)) return;
     if (!autoRerun || maxReruns <= 0) return;
     if (failedTask.errorCode && nonRerunnable.has(failedTask.errorCode)) return;
 

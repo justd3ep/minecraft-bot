@@ -8,6 +8,7 @@ const { HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { redactSecrets } = require('../utils/logger');
 const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObjective } = require('../ai/objective');
 const { VoyagerLearner } = require('./voyager-learner');
+const { LocalThoughtCache } = require('../brain/local-thought-cache');
 
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
 const STOP_WORDS = new Set(['the', 'and', 'this', 'that', 'with', 'from', 'then', 'please', 'now', 'again', 'into', 'your']);
@@ -56,6 +57,7 @@ class ExperienceBrain extends EventEmitter {
     this.smartBrain = smartBrain;
     this.now = now;
     this.voyager = new VoyagerLearner({ memoryManager, config, logger });
+    this.localThoughts = new LocalThoughtCache({ memoryManager, config, logger, now });
     this.enabled = config.learning?.enabled !== false;
     this.scope = `${config.minecraft?.host || 'local'}:${config.minecraft?.port || 25565}/${config.minecraft?.username || 'bot'}`;
     this.sessionId = crypto.randomUUID();
@@ -352,7 +354,27 @@ class ExperienceBrain extends EventEmitter {
       const durationMs = task.createdAt ? Math.max(0, this.now() - (Date.parse(task.createdAt) || this.now())) : 0;
       this.voyager.recordTaskOutcome(task, { reward: episodeReturn, durationMs });
     }
+    if (this.localThoughts?.isEnabled() && !task._localThoughtSaved) {
+      const durationMs = task.createdAt ? Math.max(0, this.now() - (Date.parse(task.createdAt) || this.now())) : 0;
+      const savedThought = this.localThoughts.saveFromTask(task, { durationMs });
+      if (savedThought) task._localThoughtSaved = true;
+    }
     return id;
+  }
+
+  findLocalThoughtProcess(instruction, context = {}) {
+    if (!this.enabled || this.closed || !this.localThoughts?.isEnabled()) return null;
+    return this.localThoughts.findMatch(instruction, context);
+  }
+
+  recordLocalThoughtOutcome(thoughtKey, outcome = {}) {
+    if (!this.enabled || this.closed || !this.localThoughts?.isEnabled()) return null;
+    return this.localThoughts.recordOutcome(thoughtKey, outcome);
+  }
+
+  listLocalThoughtProcesses(limit = 20) {
+    if (!this.enabled || this.closed || !this.localThoughts?.isEnabled()) return [];
+    return this.localThoughts.listThoughts(limit);
   }
 
   getStats() {
@@ -362,6 +384,7 @@ class ExperienceBrain extends EventEmitter {
       ...base,
       ...(this.smartBrain ? { smartBrain: this.smartBrain.getCompactSummary() } : {}),
       ...(this.voyager?.enabled ? { voyager: this.voyager.getStats() } : {}),
+      ...(this.localThoughts?.isEnabled() ? { localThoughts: this.localThoughts.getStats() } : {}),
     };
   }
 

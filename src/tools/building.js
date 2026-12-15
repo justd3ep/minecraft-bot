@@ -3,14 +3,26 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
-const { BlueprintEngine } = require('../planning/blueprint-engine');
-const { executeStructureEdits, isStrongArchitecturalBlock } = require('../planning/structure-inspector');
+const { BlueprintEngine, isReplaceableGroundCover, findReferenceCandidates, stepOutOfBlock, isInsideBotHitbox } = require('../planning/blueprint-engine');
+const { clickWithinReach, getSupportConstraint, placeBlockSafely } = require('../builder/autobuild-policy');
+const { executeStructureEdits, previewStructureEdits, isStrongArchitecturalBlock } = require('../planning/structure-inspector');
 const { loadSchematic } = require('../builder/schematic-library');
+const { findBuildSites } = require('../planning/build-site-planner');
 const { SKILL_GENERATOR_NAMES, listSkillGenerators } = require('../builder/skill-adapter');
 const { summarizeInventory } = require('./inventory');
 const { planUpperFloor } = require('../planning/upper-floor-planner');
 const { verifyAdditions } = require('../planning/addition-verifier');
 const { getStructureObjective } = require('../ai/objective');
+const { validateArchitecture } = require('../builder/architecture-validator');
+const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak } = require('../bot/creative');
+const {
+  sameOrigin,
+  getActiveBuildSite,
+  anchorPendingBuildSite,
+  recordBuildProgress,
+  clearUncommittedAnchor,
+  ensureNearBuildOrigin,
+} = require('../planning/build-site-anchor');
 
 const ALL_BUILD_TEMPLATES = Array.from(
   new Set([
@@ -29,6 +41,39 @@ function resolveOrigin(bot, originX, originY, originZ) {
   }
   const pos = bot.entity.position.floored();
   return pos.offset(2, 0, 2);
+}
+
+function matchesSavedBlock(block, snapshot) {
+  if (!block || !snapshot || normalizeMinecraftName(block.name) !== normalizeMinecraftName(snapshot.name || 'air')) return false;
+  const actual = block.getProperties?.() || {};
+  return Object.entries(snapshot.properties || {}).every(([key, value]) => String(actual[key]) === String(value));
+}
+
+function previewRollbackBatch(bot, batch) {
+  const byPosition = new Map();
+  for (const change of batch.changes) {
+    const pos = change.position;
+    if (!pos) continue;
+    const key = `${pos.x},${pos.y},${pos.z}`;
+    const prior = byPosition.get(key);
+    byPosition.set(key, { ...change, before: prior?.before || change.before });
+  }
+  const changes = [...byPosition.values()].map(change => {
+    const live = bot.blockAt(new Vec3(change.position.x, change.position.y, change.position.z));
+    const status = !live ? 'unloaded'
+      : matchesSavedBlock(live, change.before) ? 'already_restored'
+        : matchesSavedBlock(live, change.after) ? 'ready' : 'conflict';
+    return { position: change.position, before: change.before, after: change.after,
+      current: live ? { name: live.name, properties: live.getProperties?.() || {} } : null, status };
+  });
+  return {
+    totalChanges: batch.changes.length,
+    targetCount: changes.length,
+    conflictCount: changes.filter(change => change.status === 'conflict').length,
+    unloadedCount: changes.filter(change => change.status === 'unloaded').length,
+    changes: changes.slice(0, 30),
+    omittedCount: Math.max(0, changes.length - 30),
+  };
 }
 
 function createBuildingTools({ config, memoryManager, logger }) {
@@ -80,7 +125,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
     {
       name: 'place_block',
       category: 'building',
-      description: 'Place a single block from inventory at coordinates (x, y, z).',
+      description: 'Place a single block at coordinates (x, y, z). Creative mode selects the item automatically and flies into reach; survival uses inventory.',
       parameters: {
         type: 'object',
         properties: {
@@ -92,11 +137,9 @@ function createBuildingTools({ config, memoryManager, logger }) {
         required: ['blockType', 'x', 'y', 'z'],
         additionalProperties: false,
       },
-      async execute({ blockType, x, y, z }, { bot }) {
+      async execute({ blockType, x, y, z }, { bot, abortSignal }) {
         const targetName = normalizeMinecraftName(blockType);
-        const item = (bot.inventory?.items() || []).find(
-          (i) => normalizeMinecraftName(i.name) === targetName
-        );
+        const item = await ensureBuildItem(bot, targetName, { abortSignal });
         if (!item) {
           return {
             ok: false,
@@ -107,117 +150,106 @@ function createBuildingTools({ config, memoryManager, logger }) {
 
         const targetPos = new Vec3(x, y, z);
         const existing = bot.blockAt(targetPos);
-        if (existing && existing.boundingBox === 'block') {
+        if (existing && existing.boundingBox === 'block' && !isReplaceableGroundCover(existing)) {
           return {
             ok: false,
             errorCode: 'POSITION_OCCUPIED',
             error: `Position (${x}, ${y}, ${z}) is already occupied by ${existing.name}.`,
           };
         }
+        if (
+          existing &&
+          isReplaceableGroundCover(existing) &&
+          typeof bot.dig === 'function' &&
+          config?.safety?.allowBlockBreaking !== false
+        ) {
+          try {
+            await prepareCreativeBreak(bot);
+            await bot.dig(existing);
+          } catch (_digErr) {
+            // Best-effort clear; server may still replace grass/snow
+          }
+        }
 
-        const isInsideBotHitbox = () => {
-          const feet = bot.entity?.position?.floored?.();
-          if (!feet) return false;
-          return feet.x === x && feet.z === z && (y === feet.y || y === feet.y + 1);
-        };
-
-        if (isInsideBotHitbox() && typeof bot.pathfinder?.goto === 'function') {
-          for (const stepDir of [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)]) {
-            const standPos = targetPos.plus(stepDir);
-            const standBlock = bot.blockAt(standPos);
-            const headBlock = bot.blockAt(standPos.offset(0, 1, 0));
-            const floorBlock = bot.blockAt(standPos.offset(0, -1, 0));
-            if (
-              (!standBlock || standBlock.boundingBox === 'empty') &&
-              (!headBlock || headBlock.boundingBox === 'empty') &&
-              floorBlock &&
-              floorBlock.boundingBox === 'block'
-            ) {
-              let stepTimer = null;
-              try {
-                await Promise.race([
-                  bot.pathfinder.goto(new goals.GoalBlock(standPos.x, standPos.y, standPos.z)),
-                  new Promise((_, reject) => {
-                    stepTimer = setTimeout(() => reject(new Error('Step aside timed out')), 2500);
-                  }),
-                ]);
-              } catch (_err) {
-                bot.pathfinder?.setGoal?.(null);
-              } finally {
-                if (stepTimer) clearTimeout(stepTimer);
-              }
-              if (!isInsideBotHitbox()) break;
+        if (isCreative(bot)) {
+          await reachBuildTarget(bot, targetPos, { abortSignal, config });
+        } else {
+          if (isInsideBotHitbox(bot, targetPos)) {
+            await stepOutOfBlock(bot, targetPos, { abortSignal });
+          }
+          if (isInsideBotHitbox(bot, targetPos)) {
+            return {
+              ok: false,
+              errorCode: 'POSITION_OCCUPIED_BY_BOT',
+              error: `Cannot place ${targetName} at (${x}, ${y}, ${z}) because the bot is standing inside that block.`,
+            };
+          }
+          if (bot.entity.position.distanceTo(targetPos) > 4.2) {
+            let moveTimer = null;
+            try {
+              await Promise.race([
+                bot.pathfinder.goto(new goals.GoalNear(x, y, z, 3)),
+                new Promise((_, reject) => {
+                  moveTimer = setTimeout(() => reject(new Error('Navigation timed out')), 5000);
+                }),
+              ]);
+            } finally {
+              if (moveTimer) clearTimeout(moveTimer);
+            }
+          }
+          if (isInsideBotHitbox(bot, targetPos)) {
+            await stepOutOfBlock(bot, targetPos, { abortSignal });
+            if (isInsideBotHitbox(bot, targetPos)) {
+              return {
+                ok: false,
+                errorCode: 'POSITION_OCCUPIED_BY_BOT',
+                error: `Cannot place ${targetName} at (${x}, ${y}, ${z}) because the bot is still inside that block.`,
+              };
             }
           }
         }
 
-        if (isInsideBotHitbox()) {
-          return {
-            ok: false,
-            errorCode: 'POSITION_OCCUPIED_BY_BOT',
-            error: `Cannot place ${targetName} at (${x}, ${y}, ${z}) because the bot is standing inside that block.`,
-          };
-        }
-
-        if (bot.entity.position.distanceTo(targetPos) > 4.2) {
-          let moveTimer = null;
-          try {
-            await Promise.race([
-              bot.pathfinder.goto(new goals.GoalNear(x, y, z, 3)),
-              new Promise((_, reject) => {
-                moveTimer = setTimeout(() => reject(new Error('Navigation timed out')), 5000);
-              }),
-            ]);
-          } finally {
-            if (moveTimer) clearTimeout(moveTimer);
-          }
-        }
-
-        const offsets = [
-          new Vec3(0, -1, 0),
-          new Vec3(1, 0, 0),
-          new Vec3(-1, 0, 0),
-          new Vec3(0, 0, 1),
-          new Vec3(0, 0, -1),
-          new Vec3(0, 1, 0),
-        ];
-
-        let refBlock = null;
-        let faceVec = null;
-        for (const dir of offsets) {
-          const neighbor = bot.blockAt(targetPos.plus(dir));
-          if (neighbor && neighbor.boundingBox === 'block') {
-            refBlock = neighbor;
-            faceVec = dir.scaled(-1);
-            break;
-          }
-        }
-
-        if (!refBlock) {
+        const allRefs = findReferenceCandidates(bot, targetPos, null, targetName);
+        if (allRefs.length === 0) {
+          const constraint = getSupportConstraint(targetName);
+          const belowBlk = bot.blockAt(targetPos.offset(0, -1, 0));
           return {
             ok: false,
             errorCode: 'NO_REFERENCE_BLOCK',
-            error: `Cannot place block in mid-air at (${x}, ${y}, ${z}) with no adjacent solid block.`,
+            error: constraint.bottomOnly
+              ? `Cannot place ${targetName} at (${x}, ${y}, ${z}) because block below (${x}, ${y - 1}, ${z}) is "${belowBlk?.name || 'air'}" instead of a valid supporting substrate. Place the supporting block (e.g. dirt/sand/solid block) at (${x}, ${y - 1}, ${z}) first.`
+              : `Cannot place block in mid-air at (${x}, ${y}, ${z}) with no adjacent solid block.`,
           };
         }
+        const reachableRefs = allRefs.filter((r) => clickWithinReach(bot, r.referenceBlock, r.faceVector));
+        const tryRefs = (reachableRefs.length > 0 ? reachableRefs : allRefs).slice(0, 2);
 
         await bot.equip(item, 'hand');
-        if (typeof bot.lookAt === 'function') {
-          await bot.lookAt(refBlock.position.offset(0.5, 0.5, 0.5).plus(faceVec.scaled(0.5)), true);
-        }
-        await bot.placeBlock(refBlock, faceVec);
-
         let placed = bot.blockAt(targetPos);
-        if (placed?.name !== targetName) {
-          await new Promise((r) => setTimeout(r, 80));
+        for (let attemptIdx = 0; attemptIdx < tryRefs.length; attemptIdx++) {
+          const activeRef = tryRefs[attemptIdx];
+          if (typeof bot.lookAt === 'function') {
+            await bot.lookAt(activeRef.referenceBlock.position.offset(0.5, 0.5, 0.5).plus(activeRef.faceVector.scaled(0.5)), true);
+          }
+          try {
+            await placeBlockSafely(bot, activeRef.referenceBlock, activeRef.faceVector);
+          } catch (_err) {
+            // Try alternative face if available
+          }
           placed = bot.blockAt(targetPos);
+          if (placed?.name !== targetName) {
+            await new Promise((r) => setTimeout(r, 90));
+            placed = bot.blockAt(targetPos);
+          }
+          if (placed?.name === targetName) break;
+          if (placed && placed.boundingBox === 'block' && !isReplaceableGroundCover(placed)) break;
         }
         return {
           ...(placed?.name === targetName
             ? { placedBlock: placed.name }
             : {
                 errorCode: 'PLACEMENT_NOT_VERIFIED',
-                error: `Expected ${targetName} at (${x}, ${y}, ${z}); placement was not verified.`,
+                error: `Expected ${targetName} at (${x}, ${y}, ${z}); placement was not verified after trying ${tryRefs.length} support face(s).`,
               }),
           ok: placed?.name === targetName,
           position: { x, y, z },
@@ -291,16 +323,132 @@ function createBuildingTools({ config, memoryManager, logger }) {
             default: false,
             description: 'Set true when user explicitly asked to remodel/remove blocks in a protected build.',
           },
+          previewOnly: { type: 'boolean', default: false, description: 'Return the exact planned block changes without editing the world.' },
         },
         required: ['operations'],
         additionalProperties: false,
       },
-      async execute({ operations, authorizedStructureBreak = false }, { bot, abortSignal }) {
+      async execute({ operations, authorizedStructureBreak = false, previewOnly = false }, { bot, abortSignal, task }) {
+        const preview = previewStructureEdits(bot, operations);
+        if (previewOnly) return { ok: true, preview };
+        const repair = getStructureObjective(task?.instruction) === 'repair';
+        const explicitRemodel = /\b(remove|demolish|replace|tear down|rebuild)\b/i.test(task?.instruction || '');
+        if (repair && !explicitRemodel) {
+          const broad = operations.some(op =>
+            !['place', 'clear'].includes(op.op) ||
+            op.replaceExisting ||
+            (op.op === 'clear' && !Number.isInteger(op.x)));
+          const clearsBuiltBlocks = preview.changes.some(change =>
+            change.action === 'clear' && isStrongArchitecturalBlock(change.before));
+          if (broad || clearsBuiltBlocks || preview.changeCount > 16 || preview.unloaded.length) {
+            return { ok: false, errorCode: 'REPAIR_DESIGN_UNVERIFIED',
+              error: 'This repair exceeds confirmed point changes. Use the original blueprint or identify individual defects before editing.',
+              preview };
+          }
+          authorizedStructureBreak = false;
+        }
         return executeStructureEdits(
           bot,
           { operations, authorizedStructureBreak },
           { config, memoryManager, logger, abortSignal }
         );
+      },
+    },
+    {
+      name: 'rollback_structure_edits',
+      category: 'building',
+      description: 'Preview or revert the most recent recorded building/repair edit batch in this dimension. Refuses changed or unloaded target blocks and keeps history if rollback fails.',
+      timeoutMs: 120000,
+      parameters: {
+        type: 'object',
+        properties: {
+          previewOnly: { type: 'boolean', default: false, description: 'Show recorded before/after targets and conflicts without editing the world.' },
+        },
+        additionalProperties: false,
+      },
+      async execute({ previewOnly = false }, { bot, abortSignal }) {
+        const dimension = bot.game?.dimension || 'overworld';
+        const batch = memoryManager?.getLastBuildEditHistory?.(dimension);
+        if (!batch || !Array.isArray(batch.changes) || batch.changes.length === 0) {
+          return {
+            ok: false,
+            errorCode: 'NO_EDIT_HISTORY',
+            error: 'No recorded structure edit batch is available to roll back in this dimension.',
+          };
+        }
+        const preview = previewRollbackBatch(bot, batch);
+        if (previewOnly) return { ok: true, previewOnly: true, dimension, description: batch.description, ...preview };
+        if (preview.conflictCount || preview.unloadedCount) {
+          return {
+            ok: false,
+            errorCode: 'ROLLBACK_CONFLICT',
+            error: 'Rollback stopped before editing because saved targets changed or are unloaded.',
+            dimension,
+            description: batch.description,
+            ...preview,
+          };
+        }
+        let restored = 0;
+        let failed = 0;
+        let processed = 0;
+        for (const change of [...batch.changes].reverse()) {
+          if (abortSignal?.aborted) break;
+          processed += 1;
+          const pos = new Vec3(change.position.x, change.position.y, change.position.z);
+          const targetName = normalizeMinecraftName(change.before?.name || 'air');
+          const live = bot.blockAt(pos);
+          if (matchesSavedBlock(live, change.before)) {
+            restored += 1;
+            continue;
+          }
+          if (['air', 'cave_air', 'void_air'].includes(targetName)) {
+            if (live && !['air', 'cave_air', 'void_air'].includes(live.name) && typeof bot.dig === 'function') {
+              try {
+                if (isCreative(bot)) await reachBuildTarget(bot, pos, { abortSignal, config });
+                await bot.dig(live);
+                if (matchesSavedBlock(bot.blockAt(pos), change.before)) restored += 1;
+                else failed += 1;
+              } catch (_e) {
+                failed += 1;
+              }
+            } else {
+              failed += 1;
+            }
+            continue;
+          }
+          try {
+            if (live && !['air', 'cave_air', 'void_air'].includes(live.name) && typeof bot.dig === 'function') {
+              await bot.dig(live);
+            }
+            const item = await ensureBuildItem(bot, targetName, { abortSignal });
+            if (!item) { failed += 1; continue; }
+            const ref = [
+              new Vec3(0, -1, 0), new Vec3(1, 0, 0), new Vec3(-1, 0, 0),
+              new Vec3(0, 0, 1), new Vec3(0, 0, -1), new Vec3(0, 1, 0),
+            ].map((d) => ({ ref: bot.blockAt(pos.plus(d)), face: d.scaled(-1) }))
+              .find((entry) => entry.ref && entry.ref.boundingBox === 'block');
+            if (!ref) { failed += 1; continue; }
+            if (isCreative(bot)) await reachBuildTarget(bot, pos, { referenceBlock: ref.ref, faceVector: ref.face, abortSignal, config });
+            await bot.equip(item, 'hand');
+            await placeBlockSafely(bot, ref.ref, ref.face);
+            const after = bot.blockAt(pos);
+            if (matchesSavedBlock(after, change.before)) restored += 1;
+            else failed += 1;
+          } catch (_e) {
+            failed += 1;
+          }
+        }
+        if (processed < batch.changes.length) failed += batch.changes.length - processed;
+        if (failed === 0) memoryManager?.deleteBuildEditHistory?.(batch.id, dimension);
+        return {
+          ok: failed === 0,
+          ...((abortSignal?.aborted) ? { errorCode: 'CANCELLED' } : failed > 0 ? { errorCode: 'ROLLBACK_INCOMPLETE' } : {}),
+          dimension,
+          description: batch.description,
+          restoredCount: restored,
+          failedCount: failed,
+          totalChanges: batch.changes.length,
+        };
       },
     },
     {
@@ -375,18 +523,25 @@ function createBuildingTools({ config, memoryManager, logger }) {
         },
         additionalProperties: false,
       },
-      async execute(args, { bot }) {
-        const origin = resolveOrigin(bot, args.originX, args.originY, args.originZ);
+      async execute(args, { bot, task }) {
+        const dimension = bot.game?.dimension || 'overworld';
+        const activeSite = getActiveBuildSite({ task, memoryManager, dimension });
+        const explicitOrigin = args.originX !== undefined && args.originY !== undefined && args.originZ !== undefined
+          ? new Vec3(Math.floor(args.originX), Math.floor(args.originY), Math.floor(args.originZ))
+          : null;
+        const origin = explicitOrigin || (activeSite?.origin ? new Vec3(activeSite.origin.x, activeSite.origin.y, activeSite.origin.z) : resolveOrigin(bot));
         const blueprint = await BlueprintEngine.resolveBlueprint(args, bot.version || '1.21.11');
-        const area = BlueprintEngine.inspectBuildArea(bot, origin, blueprint, { memoryManager });
+        const ownZonePrefix = `build_${blueprint.name}_${origin.x}_${origin.y}_${origin.z}`.toLowerCase();
+        const area = BlueprintEngine.inspectBuildArea(bot, origin, blueprint, { memoryManager, ownZonePrefix });
         const inv = summarizeInventory(bot).counts;
-        const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv);
+        const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv, bot);
 
         return {
           ok: true,
           blueprintName: blueprint.name,
           source: blueprint.source || 'builtin',
           lint: blueprint.lint || null,
+          architecture: validateArchitecture(blueprint),
           area,
           materials: materialCheck,
         };
@@ -438,6 +593,10 @@ function createBuildingTools({ config, memoryManager, logger }) {
             default: false,
             description: 'If true, builds what materials are currently available instead of failing upfront.',
           },
+          clearArea: {
+            type: 'boolean',
+            description: 'If true, nukes all non-protected blocks inside the footprint before building; by default natural terrain/foliage obstacles in the build volume are cleared automatically.',
+          },
           params: {
             type: 'object',
             description: 'Optional extra parameters passed directly to the builder generator (e.g. tiers, chimney, stripes, sails).',
@@ -462,7 +621,29 @@ function createBuildingTools({ config, memoryManager, logger }) {
         additionalProperties: false,
       },
       async execute(args, { bot, abortSignal, task }) {
-        const origin = resolveOrigin(bot, args.originX, args.originY, args.originZ);
+        const dimension = bot.game?.dimension || 'overworld';
+        const activeSite = getActiveBuildSite({ task, memoryManager, dimension });
+        const hasExplicitOrigin =
+          args.originX !== undefined && args.originY !== undefined && args.originZ !== undefined;
+        let origin = hasExplicitOrigin
+          ? new Vec3(Math.floor(args.originX), Math.floor(args.originY), Math.floor(args.originZ))
+          : activeSite?.origin
+            ? new Vec3(activeSite.origin.x, activeSite.origin.y, activeSite.origin.z)
+            : resolveOrigin(bot, args.originX, args.originY, args.originZ);
+
+        if (activeSite && (activeSite.remainingBlocks === undefined || activeSite.remainingBlocks > 0) && hasExplicitOrigin && !sameOrigin(origin, activeSite.origin)) {
+          return {
+            ok: false,
+            errorCode: 'ACTIVE_BUILD_IN_PROGRESS',
+            error: `Unfinished "${activeSite.blueprintName}" (${activeSite.remainingBlocks ?? 'unknown'} blocks left) is already underway at (${activeSite.origin.x}, ${activeSite.origin.y}, ${activeSite.origin.z}). Resume that exact origin instead of building somewhere else.`,
+            activeOrigin: activeSite.origin,
+          };
+        }
+
+        const maxBatchMs = Math.min(config?.safety?.buildBatchDurationMs ?? 125000, 125000);
+        const batchDeadlineAt = Date.now() + maxBatchMs;
+        await ensureNearBuildOrigin(bot, origin, { config, abortSignal });
+
         const blueprint = await BlueprintEngine.resolveBlueprint(args, bot.version || '1.21.11');
         if (task) {
           task.progress ||= {};
@@ -476,22 +657,26 @@ function createBuildingTools({ config, memoryManager, logger }) {
               }))
             : [];
         }
+
+        // Only require inventory materials for blocks NOT already placed at this origin
+        const remainingSteps = (blueprint.blocks || []).filter((step) => {
+          if (step.skipPlacement) return false;
+          const existing = bot.blockAt(origin.offset(step.dx, step.dy, step.dz));
+          return !existing || normalizeMinecraftName(existing.name) !== normalizeMinecraftName(step.block);
+        });
         const inv = summarizeInventory(bot).counts;
-        const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv);
+        const materialCheck = BlueprintEngine.checkInventoryMaterials(
+          { ...blueprint, blocks: remainingSteps },
+          inv,
+          bot
+        );
 
-        if (!materialCheck.hasAllMaterials && !args.allowPartial) {
-          return {
-            ok: false,
-            errorCode: 'MISSING_BUILD_MATERIALS',
-            error: `Missing required materials to build "${blueprint.name}". Gather or craft missing items first.`,
-            origin: { x: origin.x, y: origin.y, z: origin.z },
-            missingMaterials: materialCheck.missing,
-            requiredMaterials: materialCheck.required,
-          };
-        }
-
-        const area = BlueprintEngine.inspectBuildArea(bot, origin, blueprint, { memoryManager });
+        const ownZonePrefix = `build_${blueprint.name}_${origin.x}_${origin.y}_${origin.z}`.toLowerCase();
+        const area = BlueprintEngine.inspectBuildArea(bot, origin, blueprint, { memoryManager, ownZonePrefix });
         if (area.protectedConflict) {
+          if (activeSite && !activeSite.committed && sameOrigin(origin, activeSite.origin)) {
+            clearUncommittedAnchor({ task, memoryManager, dimension });
+          }
           return {
             ok: false,
             errorCode: 'PROTECTED_AREA_CONFLICT',
@@ -499,6 +684,9 @@ function createBuildingTools({ config, memoryManager, logger }) {
           };
         }
         if (area.hazardCount > 0) {
+          if (activeSite && !activeSite.committed && sameOrigin(origin, activeSite.origin)) {
+            clearUncommittedAnchor({ task, memoryManager, dimension });
+          }
           return {
             ok: false,
             errorCode: 'BUILD_AREA_HAZARD',
@@ -507,12 +695,61 @@ function createBuildingTools({ config, memoryManager, logger }) {
           };
         }
 
+        if (!materialCheck.hasAllMaterials && !args.allowPartial) {
+          anchorPendingBuildSite({
+            task,
+            memoryManager,
+            dimension,
+            site: {
+              tool: 'build_blueprint',
+              template: args.template || blueprint.name,
+              blueprintName: blueprint.name,
+              origin,
+              remainingBlocks: remainingSteps.length,
+            },
+          });
+          return {
+            ok: false,
+            errorCode: 'MISSING_BUILD_MATERIALS',
+            error: isCreative(bot)
+              ? `Creative item access is unavailable for: ${Object.keys(materialCheck.missing).join(', ')}. Check the item names and creative inventory API.`
+              : `Missing required materials to build "${blueprint.name}". Gather or craft missing items first, then resume at (${origin.x}, ${origin.y}, ${origin.z}).`,
+            origin: { x: origin.x, y: origin.y, z: origin.z },
+            missingMaterials: materialCheck.missing,
+            requiredMaterials: materialCheck.required,
+          };
+        }
+
+        const clearMode = args.clearArea === false ? 'none' : args.clearArea === true ? 'nuke' : 'terrain';
         const result = await BlueprintEngine.executeBlueprint(bot, origin, blueprint, {
           config,
           memoryManager,
           logger,
           abortSignal,
+          clearMode,
+          ownZonePrefix,
+          deadlineAt: Math.max(Date.now() + 5000, batchDeadlineAt),
         });
+
+        const complete = Boolean(result.complete || result.remainingBlocks === 0);
+        if (complete) {
+          recordBuildProgress({ task, memoryManager, dimension, complete: true });
+        } else if (result.placed > 0 || result.verifiedCount > 0 || activeSite?.committed) {
+          recordBuildProgress({
+            task,
+            memoryManager,
+            dimension,
+            site: {
+              tool: 'build_blueprint',
+              template: args.template || blueprint.name,
+              blueprintName: blueprint.name,
+              origin,
+              placed: result.placed,
+              verifiedCount: result.verifiedCount,
+              remainingBlocks: result.remainingBlocks,
+            },
+          });
+        }
 
         if (result.ok && memoryManager) {
           memoryManager.saveLocation({
@@ -527,6 +764,53 @@ function createBuildingTools({ config, memoryManager, logger }) {
         }
 
         return result;
+      },
+    },
+    {
+      name: 'clear_build_area',
+      category: 'building',
+      timeoutMs: 180000,
+      description: 'Pre-clear / nuke terrain, trees, grass, and non-protected obstacles inside the exact (width x height x length) build footprint before constructing.',
+      parameters: {
+        type: 'object',
+        properties: {
+          originX: { type: 'integer' },
+          originY: { type: 'integer' },
+          originZ: { type: 'integer' },
+          width: { type: 'integer', minimum: 1, maximum: 64 },
+          length: { type: 'integer', minimum: 1, maximum: 64 },
+          height: { type: 'integer', minimum: 1, maximum: 64, default: 8 },
+          mode: { type: 'string', enum: ['nuke', 'terrain'], default: 'nuke' },
+        },
+        required: ['originX', 'originY', 'originZ', 'width', 'length'],
+        additionalProperties: false,
+      },
+      async execute({ originX, originY, originZ, width, length, height = 8, mode = 'nuke' }, { bot, abortSignal }) {
+        const origin = new Vec3(Math.floor(originX), Math.floor(originY), Math.floor(originZ));
+        const maxBatchMs = Math.min(config?.safety?.buildBatchDurationMs ?? 125000, 125000);
+        const batchDeadlineAt = Date.now() + maxBatchMs;
+        await ensureNearBuildOrigin(bot, origin, { config, abortSignal });
+        const volume = {
+          name: 'clear_footprint',
+          dimensions: {
+            width: Math.floor(width),
+            height: Math.floor(height),
+            length: Math.floor(length),
+          },
+          blocks: [],
+        };
+        const res = await BlueprintEngine.clearBuildArea(bot, origin, volume, {
+          config,
+          memoryManager,
+          logger,
+          abortSignal,
+          clearMode: mode === 'terrain' ? 'terrain' : 'nuke',
+        });
+        return {
+          ...res,
+          origin: { x: origin.x, y: origin.y, z: origin.z },
+          dimensions: volume.dimensions,
+        };
       },
     },
     {
@@ -547,7 +831,8 @@ function createBuildingTools({ config, memoryManager, logger }) {
           centerX: { type: 'integer' },
           centerY: { type: 'integer' },
           centerZ: { type: 'integer' },
-          radius: { type: 'integer', minimum: 6, maximum: 48, default: 28 },
+          radius: { type: 'integer', minimum: 6, maximum: 96, default: 48 },
+          allowTerraforming: { type: 'boolean', default: false },
           saveAsBase: {
             type: 'boolean',
             default: true,
@@ -556,215 +841,71 @@ function createBuildingTools({ config, memoryManager, logger }) {
         },
         additionalProperties: false,
       },
-      async execute(args, { bot }) {
-        let width = args.width || 10;
-        let length = args.length || 10;
-        let height = args.height || 8;
-        if (args.filename) {
-          const loaded = await loadSchematic(args.filename, bot.version || '1.21.11');
-          width = loaded.dimensions.width;
-          length = loaded.dimensions.length;
-          height = loaded.dimensions.height;
-        }
-
-        const pos = bot.entity.position.floored();
-        const cx = Number.isFinite(args.centerX) ? Math.floor(args.centerX) : pos.x;
-        const cy = Number.isFinite(args.centerY) ? Math.floor(args.centerY) : pos.y;
-        const cz = Number.isFinite(args.centerZ) ? Math.floor(args.centerZ) : pos.z;
-        const r = Math.max(6, Math.min(48, Math.floor(args.radius || 28)));
-
-        const HAZARDS = new Set(['lava', 'flowing_lava', 'water', 'flowing_water', 'fire', 'soul_fire']);
-        const PASSABLE = new Set([
-          'air',
-          'cave_air',
-          'void_air',
-          'short_grass',
-          'tall_grass',
-          'short_dry_grass',
-          'tall_dry_grass',
-          'grass',
-          'fern',
-          'large_fern',
-          'dandelion',
-          'poppy',
-          'blue_orchid',
-          'allium',
-          'azure_bluet',
-          'oxeye_daisy',
-          'cornflower',
-          'lily_of_the_valley',
-          'pink_petals',
-          'wildflowers',
-          'sunflower',
-          'lilac',
-          'rose_bush',
-          'peony',
-          'bush',
-          'firefly_bush',
-          'dead_bush',
-          'moss_carpet',
-          'snow',
-          'vine',
-          'leaf_litter',
-        ]);
-        const isCanopy = (n) => n.endsWith('_leaves') || n === 'bee_nest' || n === 'beehive';
-
-        // Cache surface Y & flags in radius + plot extents so evaluating candidate windows is O(1) per cell
-        const minX = cx - r - Math.floor(width / 2);
-        const maxX = cx + r + width;
-        const minZ = cz - r - Math.floor(length / 2);
-        const maxZ = cz + r + length;
-        const colCache = new Map();
-
-        for (let x = minX; x <= maxX; x++) {
-          for (let z = minZ; z <= maxZ; z++) {
-            let surfaceY = null;
-            let topLeafY = null;
-            let hazard = false;
-            let arch = false;
-            for (let y = Math.min(319, cy + 8); y >= Math.max(-63, cy - 8); y--) {
-              const blk = bot.blockAt(new Vec3(x, y, z));
-              if (!blk) continue;
-              const name = normalizeMinecraftName(blk.name);
-              if (HAZARDS.has(name)) {
-                hazard = true;
-                break;
-              }
-              if (isCanopy(name)) {
-                if (topLeafY === null) topLeafY = y;
-                continue;
-              }
-              if (!PASSABLE.has(name) && blk.boundingBox !== 'empty') {
-                surfaceY = y;
-                if (isStrongArchitecturalBlock(name)) arch = true;
-                break;
-              }
-            }
-            colCache.set(`${x},${z}`, { surfaceY, topLeafY, hazard, arch });
-          }
-        }
-
-        const step = width >= 14 || length >= 14 ? 3 : 1;
-        const candidates = [];
-
-        for (let ox = cx - r; ox <= cx + r; ox += step) {
-          for (let oz = cz - r; oz <= cz + r; oz += step) {
-            let hazards = 0;
-            let archOverlap = 0;
-            let unloaded = 0;
-            let protectedOverlap = false;
-            const yFreq = new Map();
-
-            for (let dx = 0; dx < width; dx++) {
-              for (let dz = 0; dz < length; dz++) {
-                const col = colCache.get(`${ox + dx},${oz + dz}`);
-                if (!col || col.surfaceY === null) {
-                  unloaded += 1;
-                  continue;
-                }
-                if (col.hazard) hazards += 1;
-                if (col.arch) archOverlap += 1;
-                yFreq.set(col.surfaceY, (yFreq.get(col.surfaceY) || 0) + 1);
-                if (!protectedOverlap && memoryManager && (dx % 4 === 0 || dz % 4 === 0)) {
-                  if (memoryManager.isProtectedPosition(new Vec3(ox + dx, col.surfaceY + 1, oz + dz)).protected) {
-                    protectedOverlap = true;
-                  }
-                }
-              }
-            }
-
-            if (hazards > 0 || archOverlap > 0 || protectedOverlap || unloaded > width * length * 0.25) {
-              continue;
-            }
-
-            // Pick dominant surface Y -> candidate originY sits cleanly on surfaceY + 1
-            let dominantSurfaceY = cy - 1;
-            let bestCount = -1;
-            for (const [sy, cnt] of yFreq.entries()) {
-              if (cnt > bestCount) {
-                bestCount = cnt;
-                dominantSurfaceY = sy;
-              }
-            }
-            const originY = dominantSurfaceY + 1;
-
-            let airBelowCount = 0;
-            let bumpCount = 0;
-            let canopyCount = 0;
-            for (let dx = 0; dx < width; dx++) {
-              for (let dz = 0; dz < length; dz++) {
-                const col = colCache.get(`${ox + dx},${oz + dz}`);
-                if (!col || col.surfaceY === null) {
-                  airBelowCount += 1;
-                  continue;
-                }
-                if (col.surfaceY < dominantSurfaceY) airBelowCount += dominantSurfaceY - col.surfaceY;
-                else if (col.surfaceY > dominantSurfaceY) bumpCount += col.surfaceY - dominantSurfaceY;
-                if (col.topLeafY !== null && col.topLeafY >= originY && col.topLeafY < originY + height) {
-                  canopyCount += 1;
-                }
-              }
-            }
-
-            const dist = Math.round(Math.hypot(ox + width / 2 - cx, oz + length / 2 - cz) * 10) / 10;
-            const directBonus = airBelowCount === 0 && bumpCount === 0 && canopyCount === 0 ? -1000 : 0;
-            const score = directBonus + airBelowCount * 12 + bumpCount * 4 + canopyCount * 15 + dist * 0.5;
-            candidates.push({
-              originX: ox,
-              originY,
-              originZ: oz,
-              airBelowCount,
-              terrainBumpBlocks: bumpCount,
-              distanceFromCenter: dist,
-              flatEnoughDirect: airBelowCount === 0 && bumpCount === 0,
-              score,
-            });
-          }
-        }
-
-        candidates.sort((a, b) => a.score - b.score);
-        if (candidates.length === 0) {
+      async execute(args, { bot, task, abortSignal }) {
+        const dimension = bot.game?.dimension || 'overworld';
+        const activeSite = getActiveBuildSite({ task, memoryManager, dimension });
+        if (activeSite && (activeSite.remainingBlocks === undefined || activeSite.remainingBlocks > 0) && activeSite.origin) {
           return {
-            ok: false,
-            errorCode: 'NO_FLAT_SITE_FOUND',
-            error: `No ${width}x${length} hazard-free, non-overlapping site found within ${r} blocks of (${cx}, ${cy}, ${cz}).`,
+            ok: true,
+            resumedActiveBuild: true,
+            bestSite: {
+              originX: activeSite.origin.x,
+              originY: activeSite.origin.y,
+              originZ: activeSite.origin.z,
+              flatEnoughDirect: true,
+              note: `Unfinished "${activeSite.blueprintName}" (${activeSite.remainingBlocks ?? 'unknown'} blocks left) is already anchored here; resume at this exact origin instead of relocating.`,
+            },
+            ...(activeSite.planId ? { planId: activeSite.planId } : {}),
           };
         }
 
-        const top = candidates.slice(0, 3).map(({ score: _score, ...rest }) => rest);
-        const best = top[0];
-        let savedBaseLocation = null;
-        if (memoryManager && best) {
-          const dim = bot.game?.dimension || 'overworld';
-          const notes = `Chosen flat ${width}x${length} build/base site (airBelow=${best.airBelowCount}, bumps=${best.terrainBumpBlocks})`;
-          savedBaseLocation = memoryManager.saveLocation({
-            name: 'fit_base',
-            category: 'base',
-            dimension: dim,
-            x: best.originX,
-            y: best.originY,
-            z: best.originZ,
-            notes,
-          });
-          if (args.saveAsBase !== false) {
-            savedBaseLocation = memoryManager.saveLocation({
-              name: 'base',
-              category: 'base',
-              dimension: dim,
-              x: best.originX,
-              y: best.originY,
-              z: best.originZ,
-              notes,
-            });
-          }
+        let siteWidth = args.width || 10;
+        let siteLength = args.length || 10;
+        let siteHeight = args.height || 8;
+        if (args.filename) {
+          const loaded = await loadSchematic(args.filename, bot.version || '1.21.11');
+          siteWidth = loaded.dimensions.width;
+          siteLength = loaded.dimensions.length;
+          siteHeight = loaded.dimensions.height;
         }
-        return {
-          ok: true,
-          dimensions: { width, height, length },
-          bestSite: best,
-          savedBaseLocation,
-          alternatives: top.slice(1),
+        const playerPos = bot.entity.position.floored();
+        const report = await findBuildSites(bot, {
+          width: siteWidth, length: siteLength, height: siteHeight,
+          centerX: args.centerX ?? playerPos.x,
+          centerY: args.centerY ?? playerPos.y,
+          centerZ: args.centerZ ?? playerPos.z,
+          radius: args.radius || 48, memoryManager, abortSignal,
+        });
+        if (!report.ok) return report;
+        const eligible = args.allowTerraforming ? report.sites
+          : report.sites.filter(site => !site.requiresTerraforming);
+        if (!eligible.length) return {
+          ok: false, errorCode: 'NO_FLAT_SITE_FOUND',
+          error: 'No fully loaded, naturally level site found. Scout farther or explicitly allow terraforming.',
+          dimensions: { width: siteWidth, height: siteHeight, length: siteLength },
+          survey: report.survey, alternatives: report.sites.slice(0, 3),
         };
+        const top = eligible.slice(0, 3);
+        const best = top[0];
+        if (task) {
+          task.progress ||= {};
+          task.progress.selectedBuildSite = { ...best, width: siteWidth,
+            length: siteLength, height: siteHeight, dimension };
+          if (task.id && task.status) memoryManager?.saveTask?.(task);
+        }
+        let savedBaseLocation = null;
+        if (memoryManager && args.saveAsBase !== false) {
+          const notes = 'Chosen flat ' + siteWidth + 'x' + siteLength
+            + ' build/base site (airBelow=' + best.airBelowCount
+            + ', bumps=' + best.terrainBumpBlocks + ')';
+          memoryManager.saveLocation({ name: 'fit_base', category: 'base', dimension,
+            x: best.originX, y: best.originY, z: best.originZ, notes });
+          savedBaseLocation = memoryManager.saveLocation({ name: 'base', category: 'base', dimension,
+            x: best.originX, y: best.originY, z: best.originZ, notes });
+        }
+        return { ok: true, dimensions: { width: siteWidth, height: siteHeight, length: siteLength },
+          bestSite: best, survey: report.survey, savedBaseLocation, alternatives: top.slice(1) };
+
       },
     },
   ];

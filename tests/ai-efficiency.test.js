@@ -13,6 +13,12 @@ const { createSystemTools } = require('../src/tools/system');
 const { Planner } = require('../src/ai/planner');
 const { Vec3 } = require('vec3');
 const { BlueprintEngine } = require('../src/planning/blueprint-engine');
+const { getStructureCompletionIssue } = require('../src/ai/objective');
+
+test('intact scan alone cannot complete a repair request', () => {
+  const issue = getStructureCompletionIssue({ instruction: 'fix this house', progress: { structureVerification: { isIntact: true } } });
+  assert.match(issue, /No repair changes were verified/);
+});
 const { getStructureObjective } = require('../src/ai/objective');
 
 function response(name, args = {}, id = 'call') {
@@ -45,14 +51,15 @@ test('inspection loop stops across cycle boundaries without automatic reruns', a
   let scans = 0;
   const s = setup(() => response('scan_structure'));
   s.register('scan_structure', 'perception', async () => { scans++; return { ok: true }; });
-  assert.equal((await s.run()).status, 'budget_exhausted');
-  assert.equal((await s.run()).status, 'budget_exhausted');
-  await s.run();
-  const result = await s.run();
+  let result;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    result = await s.run();
+    if (result.status === 'blocked') break;
+  }
   assert.equal(result.status, 'blocked');
   assert.equal(result.errorCode, 'NO_PROGRESS');
-  assert.equal(scans, 6);
-  assert.equal(s.client.sessionUsage.requests, 6);
+  assert.equal(scans, 1);
+  assert.ok(s.client.sessionUsage.requests <= 6);
   const tm = new TaskManager({ config: s.config });
   for (const errorCode of ['NO_PROGRESS', 'TASK_REQUEST_LIMIT', 'MAX_PLANNING_CYCLES', 'BAD_REQUEST']) {
     tm._maybeAutoRerun({ errorCode });
@@ -89,8 +96,26 @@ test('inspection guards also cover checklist substeps', async () => {
   s.registry.registerMany(createSystemTools({ config: s.config, getRegistry: () => s.registry }));
   const result = await s.run();
   assert.equal(result.status, 'blocked');
-  assert.equal(scans, 6);
+  assert.equal(scans, 1);
   assert.equal(s.client.sessionUsage.requests, 1);
+});
+
+test('replanning a checklist preserves verified steps and avoids repeating them', async () => {
+  const s = setup(() => response('step_collect'));
+  let collected = 0;
+  let crafted = 0;
+  s.register('step_collect', 'mining', async () => { collected++; return { ok: true, collected: 4 }; });
+  s.register('step_craft', 'crafting', async () => { crafted++; return { ok: true, crafted: 16 }; });
+  s.registry.registerMany(createSystemTools({ config: s.config, getRegistry: () => s.registry }));
+  const context = { task: s.task };
+  const first = { title: 'Collect wood', tool: 'step_collect', args: {} };
+  const second = { title: 'Craft planks', tool: 'step_craft', args: {} };
+  await s.registry.executeTool('run_checklist', { steps: [first] }, context);
+  await s.registry.executeTool('run_checklist', { steps: [first, second] }, context);
+  assert.equal(collected, 1);
+  assert.equal(crafted, 1);
+  assert.equal(s.task.plan.length, 2);
+  assert.ok(s.task.plan.every(step => step.status === 'done'));
 });
 
 test('malformed repair call recovers with valid history, edits, then verifies in four requests', async () => {

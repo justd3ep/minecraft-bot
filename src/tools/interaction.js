@@ -4,6 +4,7 @@ const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { checkNavigationSafety } = require('../utils/safety');
+const { isCreativeMode, ensureCreativeItem } = require('../utils/creative');
 const { navigateWithRecovery } = require('./movement');
 
 const NON_BLOCKING_NAMES = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow', 'water', 'flowing_water']);
@@ -210,9 +211,12 @@ function createInteractionTools({ config, memoryManager }) {
 
         let placedNewBed = false;
         if (!bedPos && placeBedIfNeeded) {
-          const bedItem = (bot.inventory?.items?.() || []).find((i) =>
+          let bedItem = (bot.inventory?.items?.() || []).find((i) =>
             normalizeMinecraftName(i.name).endsWith('_bed')
           );
+          if (!bedItem && isCreativeMode(bot)) {
+            bedItem = await ensureCreativeItem(bot, 'red_bed', 1);
+          }
           if (bedItem && typeof bot.placeBlock === 'function' && typeof bot.equip === 'function') {
             const spot = findAdjacentSolidGroundForBed(bot);
             if (spot) {
@@ -399,9 +403,12 @@ function createInteractionTools({ config, memoryManager }) {
       },
       async execute({ itemName, targetType = 'block', targetName, x, y, z, maxDistance = 24, followUpItemName }, { bot, abortSignal }) {
         const cleanItem = normalizeMinecraftName(itemName);
-        const item = (bot.inventory?.items?.() || []).find(
+        let item = (bot.inventory?.items?.() || []).find(
           (i) => normalizeMinecraftName(i.name) === cleanItem
         );
+        if (!item && isCreativeMode(bot)) {
+          item = await ensureCreativeItem(bot, cleanItem, 16);
+        }
         if (!item) {
           return {
             ok: false,
@@ -514,9 +521,12 @@ function createInteractionTools({ config, memoryManager }) {
         let followUpUsed = null;
         if (followUpItemName) {
           const cleanFollow = normalizeMinecraftName(followUpItemName);
-          const followItem = (bot.inventory?.items?.() || []).find(
+          let followItem = (bot.inventory?.items?.() || []).find(
             (i) => normalizeMinecraftName(i.name) === cleanFollow
           );
+          if (!followItem && isCreativeMode(bot)) {
+            followItem = await ensureCreativeItem(bot, cleanFollow, 16);
+          }
           if (followItem) {
             await bot.equip(followItem, 'hand');
             await bot.activateBlock(bot.blockAt(targetPos) || block);

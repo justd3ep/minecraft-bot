@@ -2,12 +2,159 @@
 
 // Adapted concepts from oDilan AutoBuild 2.0.1 (user-provided JAR):
 // orderedBuildBlocks, tick budget, pauseMissing and matchesPlacedState.
-// See docs/autobuild-adaptation.md for the server-mod / Mineflayer boundary.
+// Mineflayer places through normal inventory and movement APIs.
 const { Vec3 } = require('vec3');
+const { goals } = require('mineflayer-pathfinder');
+
+const DIRT_SUBSTRATES = new Set([
+  'dirt', 'grass_block', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium', 'mud', 'moss_block', 'farmland',
+]);
+const SAND_SUBSTRATES = new Set(['sand', 'red_sand']);
+const SUGAR_CANE_SUBSTRATES = new Set([...DIRT_SUBSTRATES, ...SAND_SUBSTRATES, 'sugar_cane']);
+const CACTUS_SUBSTRATES = new Set([...SAND_SUBSTRATES, 'cactus']);
+const BAMBOO_SUBSTRATES = new Set([...DIRT_SUBSTRATES, ...SAND_SUBSTRATES, 'gravel', 'bamboo', 'bamboo_sapling']);
+
+const PLANT_BLOCKS = new Set([
+  'azalea', 'flowering_azalea', 'dead_bush', 'sweet_berry_bush', 'fern', 'large_fern',
+  'short_grass', 'tall_grass', 'short_dry_grass', 'tall_dry_grass',
+  'dandelion', 'poppy', 'blue_orchid', 'allium', 'azure_bluet', 'oxeye_daisy',
+  'cornflower', 'lily_of_the_valley', 'wither_rose', 'sunflower', 'lilac',
+  'rose_bush', 'peony', 'pink_petals', 'wildflowers', 'torchflower', 'pitcher_plant',
+  'brown_mushroom', 'red_mushroom', 'wheat', 'carrots', 'potatoes', 'beetroots',
+]);
+
+const FLOOR_ONLY_FIXTURES = new Set([
+  'rail', 'powered_rail', 'detector_rail', 'activator_rail',
+  'torch', 'soul_torch', 'redstone_torch', 'flower_pot', 'snow',
+]);
+
+const INTERACTIVE_BLOCKS = new Set([
+  'chest', 'trapped_chest', 'ender_chest', 'barrel', 'furnace', 'blast_furnace',
+  'smoker', 'crafting_table', 'lever', 'anvil', 'chipped_anvil', 'damaged_anvil',
+  'hopper', 'dispenser', 'dropper', 'repeater', 'comparator', 'daylight_detector',
+  'note_block', 'campfire', 'soul_campfire', 'bell', 'lectern', 'enchanting_table',
+  'stonecutter', 'cartography_table', 'fletching_table', 'grindstone', 'loom',
+  'smithing_table', 'beacon', 'jukebox', 'respawn_anchor', 'shulker_box',
+  'chiseled_bookshelf', 'crafter',
+]);
+
+function isInteractiveBlock(blockName) {
+  const clean = String(blockName || '').replace(/^minecraft:/, '').replace(/\[.*\]$/, '').toLowerCase();
+  if (!clean) return false;
+  if (INTERACTIVE_BLOCKS.has(clean)) return true;
+  return (
+    clean.endsWith('_door') ||
+    clean.endsWith('_trapdoor') ||
+    clean.endsWith('_fence_gate') ||
+    clean.endsWith('_button') ||
+    clean.endsWith('_bed') ||
+    clean.endsWith('_shulker_box')
+  );
+}
+
+async function placeBlockSafely(bot, reference, face, { options = null, usePlaceOptions = false } = {}) {
+  const needsSneak = isInteractiveBlock(reference?.name) && typeof bot?.setControlState === 'function';
+  if (needsSneak) {
+    try {
+      bot.setControlState('sneak', true);
+    } catch (_e) {
+      // Ignore if mock doesn't support control state
+    }
+  }
+  try {
+    if (usePlaceOptions && bot._placeBlockWithOptions) {
+      await bot._placeBlockWithOptions(reference, face, options || {});
+    } else {
+      await bot.placeBlock(reference, face);
+    }
+  } finally {
+    if (needsSneak) {
+      try {
+        bot.setControlState('sneak', false);
+      } catch (_e) {
+        // Ignore cleanup failure
+      }
+    }
+  }
+}
+
+function getSupportConstraint(blockName, properties = {}) {
+  const clean = String(blockName || '').replace(/^minecraft:/, '').replace(/\[.*\]$/, '').toLowerCase();
+  if (!clean) return { bottomOnly: false, validBaseBlocks: null, phase: 0 };
+  if (/(^|_)chain$/.test(clean) || (clean === 'lantern' && String(properties?.hanging) === 'true') ||
+      (clean === 'soul_lantern' && String(properties?.hanging) === 'true')) {
+    return { bottomOnly: false, validBaseBlocks: null, phase: 100 };
+  }
+  if (clean === 'sugar_cane') {
+    return { bottomOnly: true, validBaseBlocks: SUGAR_CANE_SUBSTRATES, phase: 92 };
+  }
+  if (clean === 'cactus') {
+    return { bottomOnly: true, validBaseBlocks: CACTUS_SUBSTRATES, phase: 92 };
+  }
+  if (clean === 'bamboo' || clean === 'bamboo_sapling') {
+    return { bottomOnly: true, validBaseBlocks: BAMBOO_SUBSTRATES, phase: 92 };
+  }
+  if (PLANT_BLOCKS.has(clean) || clean.endsWith('_sapling')) {
+    return { bottomOnly: true, validBaseBlocks: DIRT_SUBSTRATES, phase: 92 };
+  }
+  if (
+    FLOOR_ONLY_FIXTURES.has(clean) ||
+    clean.endsWith('_door') ||
+    clean.endsWith('_bed') ||
+    clean.endsWith('_carpet') ||
+    clean.endsWith('_pressure_plate') ||
+    ((clean === 'lantern' || clean === 'soul_lantern') && String(properties?.hanging) !== 'true')
+  ) {
+    return { bottomOnly: true, validBaseBlocks: null, phase: 90 };
+  }
+  return { bottomOnly: false, validBaseBlocks: null, phase: 0 };
+}
+
+// Offsets point from the destination to the support. Mineflayer clicks the
+// opposite face. Restrict supports before pathfinding so the goal and click agree.
+function placementGoal(bot, target, props, block) {
+  if (!bot.world?.getBlock || !bot.world.raycast) return null;
+  const half = props.half || props.type;
+  const support = getSupportConstraint(block, props);
+  const faces = [new Vec3(0,-1,0), new Vec3(0,1,0), new Vec3(1,0,0),
+    new Vec3(-1,0,0), new Vec3(0,0,1), new Vec3(0,0,-1)].filter(dir => {
+    if (support.bottomOnly || block.endsWith('_door') || block.endsWith('_bed')) return dir.y === -1;
+    if (props.axis && /_(log|wood|stem|hyphae|pillar)$/.test(block)) return !!dir[props.axis];
+    if (half === 'top' && dir.y < 0) return false;
+    if (half === 'bottom' && dir.y > 0) return false;
+    return true;
+  });
+  const goal = new goals.GoalPlaceBlock(target, bot.world, { faces, range: 4.5, LOS: true });
+  // The half describes the destination. Vertical clicks use the opposite
+  // surface of the supporting block, so only adjust horizontal clicks.
+  if (half === 'top' || half === 'bottom') {
+    for (const [dir, hit, ref] of goal.facesPos) {
+      if (!dir.y) hit.y = ref.y + (half === 'top' ? 0.75 : 0.25);
+    }
+  }
+  return goal;
+}
+
+function visibleReference(bot, goal, blockName = null, properties = {}) {
+  const eye = bot.entity.position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
+  const hit = goal.getFaceAndRef(eye);
+  if (!hit) return null;
+  const referenceBlock = bot.blockAt(hit.ref);
+  if (!referenceBlock) return null;
+  const support = getSupportConstraint(blockName, properties);
+  if (support.validBaseBlocks) {
+    if (hit.face.y !== -1) return null;
+    const baseName = String(referenceBlock.name || '').replace(/^minecraft:/, '').toLowerCase();
+    if (!support.validBaseBlocks.has(baseName)) return null;
+  } else if (referenceBlock.boundingBox === 'empty') {
+    return null;
+  }
+  return { referenceBlock, faceVector: hit.face.scaled(-1), delta: hit.to.minus(hit.ref) };
+}
 
 function orderBuildBlocks(blocks) {
   return [...blocks].sort((a, b) => {
-    const late = s => /(^|_)chain$/.test(s.block) ? 100 : (s.phase || 0);
+    const late = s => s.phase || getSupportConstraint(s.block, s.properties).phase || 0;
     return late(a) - late(b) || a.dy - b.dy || a.dz - b.dz ||
       ((a.dz & 1) ? b.dx - a.dx : a.dx - b.dx);
   });
@@ -22,21 +169,80 @@ function sleep(ms, signal) {
   });
 }
 
-async function placeWithState(bot, reference, face, step, properties) {
+async function placeWithState(bot, reference, face, step, properties = {}, deltaOrOptions = null, placementOptions = {}) {
+  const delta = deltaOrOptions && Number.isFinite(deltaOrOptions.x) && Number.isFinite(deltaOrOptions.y)
+    ? deltaOrOptions : null;
+  const abortSignal = delta ? placementOptions.abortSignal : deltaOrOptions?.abortSignal || placementOptions.abortSignal;
+  const props = properties && typeof properties === 'object' ? properties : parseBlockProps(step);
   const options = { swingArm: 'right' };
-  const facing = properties.facing;
-  if (facing && ['north', 'south', 'east', 'west'].includes(facing) && bot.look) {
-    // Vanilla stairs, doors and fence gates follow player facing. Most other
-    // horizontal blocks (furnaces, chests, floor trapdoors) face the player.
-    const same = /_(stairs|door|fence_gate)$/.test(step.block);
-    const yaw = { north: 0, south: Math.PI, east: -Math.PI / 2, west: Math.PI / 2 }[facing];
-    await bot.look(yaw + (same ? 0 : Math.PI), 0, true);
-    options.forceLook = 'ignore'; // placeBlock otherwise turns back toward the clicked face.
+  const half = props.half || props.type;
+  if (delta) {
+    options.delta = delta;
+  } else if ((half === 'top' || half === 'bottom') && face && face.y === 0) {
+    options.delta = new Vec3(0.5, half === 'top' ? 0.75 : 0.25, 0.5);
   }
-  const half = properties.half || properties.type;
+  const facing = props.facing;
+  const blockName = String(step?.block || '');
+  if (facing && bot.look) {
+    if (facing === 'up' || facing === 'down') {
+      const yaw = bot.entity?.yaw ?? 0;
+      const pitch = facing === 'up' ? -Math.PI / 2 : Math.PI / 2;
+      await bot.look(yaw, pitch, true);
+      options.forceLook = 'ignore';
+    } else if (['north', 'south', 'east', 'west'].includes(facing)) {
+      // Vanilla stairs, doors, fence gates, and beds align with look direction.
+      // Most functional/orientable blocks (furnaces, chests, dispensers, observers, trapdoors) face toward the player.
+      const same = /_(stairs|door|fence_gate|bed)$/.test(blockName) || ['repeater', 'comparator'].includes(blockName);
+      const yaw = { north: 0, south: Math.PI, east: -Math.PI / 2, west: Math.PI / 2 }[facing];
+      await bot.look(yaw + (same ? 0 : Math.PI), 0, true);
+      options.forceLook = 'ignore'; // placeBlock otherwise turns back toward the clicked face.
+    }
+    // Mineflayer updates local yaw before the server receives its rotation
+    // packet. Wait one tick before placing blocks whose state follows yaw.
+    if (bot.waitForTicks) {
+      let timer;
+      let onAbort;
+      try {
+        await Promise.race([
+          bot.waitForTicks(1),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(Object.assign(new Error('Rotation did not reach the server.'), { code: 'LOOK_NOT_SYNCHRONIZED' })), 1000);
+            onAbort = () => reject(Object.assign(new Error('Placement cancelled.'), { code: 'CANCELLED' }));
+            abortSignal?.addEventListener('abort', onAbort, { once: true });
+            if (abortSignal?.aborted) onAbort();
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+        abortSignal?.removeEventListener('abort', onAbort);
+      }
+    }
+  }
   if (half === 'top' || half === 'bottom') options.half = half;
-  if (bot._placeBlockWithOptions) await bot._placeBlockWithOptions(reference, face, options);
-  else await bot.placeBlock(reference, face);
+  if (abortSignal?.aborted) throw Object.assign(new Error('Placement cancelled.'), { code: 'CANCELLED' });
+  await placeBlockSafely(bot, reference, face, {
+    options,
+    usePlaceOptions: Boolean(bot._placeBlockWithOptions),
+  });
+
+  if (props.open === 'true' && typeof bot.activateBlock === 'function' && reference?.position && face) {
+    const targetPos = reference.position.plus(face);
+    const live = bot.blockAt?.(targetPos);
+    const liveProps = live?.getProperties?.() || {};
+    if (live && live.name === blockName && liveProps.open === false) {
+      try {
+        await bot.activateBlock(live);
+      } catch (_err) {
+        // Best-effort open state toggle
+      }
+    }
+  }
+}
+
+function parseBlockProps(step) {
+  const body = String(step?.rawBlockState || '').match(/\[([^\]]+)\]/)?.[1];
+  const parsed = body ? Object.fromEntries(body.split(',').map((pair) => pair.split('='))) : {};
+  return { ...parsed, ...(step?.properties || {}) };
 }
 
 function snapshotBlock(block) {
@@ -49,4 +255,4 @@ function clickWithinReach(bot, reference, face, reach = 4.5) {
   return eye.distanceTo(hit) <= reach;
 }
 
-module.exports = { orderBuildBlocks, sleep, placeWithState, snapshotBlock, clickWithinReach };
+module.exports = { placementGoal, visibleReference, orderBuildBlocks, sleep, placeWithState, placeBlockSafely, isInteractiveBlock, snapshotBlock, clickWithinReach, getSupportConstraint };

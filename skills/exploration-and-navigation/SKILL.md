@@ -13,3 +13,4 @@ priority: 2
 2. **Explore outward without circles (`BLOCK_NOT_FOUND`):** Call `explore_area(direction="north"|"east"|"south"|"west", distance=110, targetBlock="<blockType>")`. It hikes ~110 blocks in 35-block legs, scans along the way, and automatically avoids backtracking over already-searched ground (`suggestedNextDirections` shows fresh outward headings).
 3. **Return to chosen base site:** After gathering what you need, call `return_to_base()` to walk straight back to your saved base/build location in multi-leg hops even if 100-300+ blocks away.
 4. **Drops & safety:** Call `collect_items` after mining/combat; bring food and weapons before long treks.
+5. **Arrival:** Check the reported position after travel or following. If the destination was not reached, use the reported blocker and a new waypoint before retrying.

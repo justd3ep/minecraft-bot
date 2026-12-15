@@ -14,6 +14,7 @@ const { ChatHandler } = require('../src/chat/chat-handler');
 const { DashboardServer } = require('../src/server/dashboard-server');
 
 const EXPECTED_TOOLS = [
+  'creative_get_item',
   'get_player_status',
   'get_inventory',
   'look_around',
@@ -33,6 +34,7 @@ const EXPECTED_TOOLS = [
   'collect_blocks',
   'collect_items',
   'excavate_pattern',
+  'clear_area',
   'plan_crafting_dependencies',
   'craft_item',
   'smelt_item',
@@ -45,8 +47,10 @@ const EXPECTED_TOOLS = [
   'equip_weapon',
   'place_block',
   'edit_structure',
+  'rollback_structure_edits',
   'add_upper_floor',
   'build_blueprint',
+  'clear_build_area',
   'list_schematics',
   'inspect_schematic',
   'build_schematic',

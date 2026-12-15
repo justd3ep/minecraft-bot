@@ -2,6 +2,7 @@
 
 const { compileSchema, parseToolArguments, validateWithSchema } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
+const { isNonSurvivalMode } = require('../utils/creative');
 
 /**
  * Structured tool registry with JSON Schema validation, timeouts,
@@ -142,6 +143,7 @@ class ToolRegistry {
 
     if (
       this.brain?.enabled &&
+      !isNonSurvivalMode(context.bot) &&
       (this.brain.dead || context.bot?.health <= (this.config?.safety?.criticalHealthThreshold ?? 5)) &&
       ['mine_block', 'collect_blocks', 'excavate_pattern', 'place_block', 'edit_structure', 'build_blueprint', 'build_schematic', 'add_upper_floor'].includes(name)
     ) {
@@ -195,13 +197,39 @@ class ToolRegistry {
       ...context,
       abortSignal: toolAbortController.signal,
     };
+    if (toolAbortController.signal.aborted) {
+      if (parentSignal) parentSignal.removeEventListener('abort', onParentAbort);
+      return { ok: false, tool: name, errorCode: 'CANCELLED', error: 'Task was cancelled before tool execution.', elapsedMs: Date.now() - startTime };
+    }
+
+    const stopActiveControls = () => {
+      if (!context.bot) return;
+      stopPathfinder(context.bot);
+      context.bot.pvp?.forceStop?.();
+      context.bot.stopDigging?.();
+    };
+    let onAbort;
+    let timedOut = false;
+    const cancelled = new Promise((_, reject) => {
+      onAbort = () => {
+        if (timedOut) return;
+        try { stopActiveControls(); } catch (_err) { /* Best effort cleanup */ }
+        const err = new Error(`Tool "${name}" cancelled.`);
+        err.code = 'CANCELLED';
+        reject(err);
+      };
+      toolAbortController.signal.addEventListener('abort', onAbort, { once: true });
+      if (toolAbortController.signal.aborted) onAbort();
+    });
 
     let timer = null;
     try {
       const result = await Promise.race([
         Promise.resolve(tool.execute(validation.value, toolContext)),
+        cancelled,
         new Promise((_, reject) => {
           timer = setTimeout(() => {
+            timedOut = true;
             toolAbortController.abort();
             try {
               if (context.bot) {
@@ -259,6 +287,7 @@ class ToolRegistry {
       if (parentSignal) {
         parentSignal.removeEventListener('abort', onParentAbort);
       }
+      toolAbortController.signal.removeEventListener('abort', onAbort);
     }
   }
 }

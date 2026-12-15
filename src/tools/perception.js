@@ -3,8 +3,9 @@
 const { Vec3 } = require('vec3');
 const { evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
-const { detectStructureBounds, scanStructureRegion } = require('../planning/structure-inspector');
+const { detectStructureBounds, scanStructureRegion, computeSavedBlueprintRepairDiff } = require('../planning/structure-inspector');
 const { getEquippedSlots } = require('./inventory');
+const { capabilities } = require('../bot/creative');
 
 function createPerceptionTools({ config, memoryManager }) {
   return [
@@ -26,6 +27,7 @@ function createPerceptionTools({ config, memoryManager }) {
           version: bot.version,
           dimension: bot.game?.dimension || 'overworld',
           gameMode: bot.game?.gameMode || 'survival',
+          capabilities: capabilities(bot),
           position: {
             x: Math.round(pos.x * 100) / 100,
             y: Math.round(pos.y * 100) / 100,
@@ -274,8 +276,17 @@ function createPerceptionTools({ config, memoryManager }) {
           }
         }
         const result = scanStructureRegion(bot, bounds, { maxLayers: args.maxLayers ?? 8 });
+        const savedStructure = memoryManager?.findConstructedStructureNear?.({
+          dimension: bot.game?.dimension || 'overworld',
+          min: { x: bounds.minX, y: bounds.minY, z: bounds.minZ },
+          max: { x: bounds.maxX, y: bounds.maxY, z: bounds.maxZ },
+        }) || null;
+        const exactBlueprintDiff = savedStructure ? computeSavedBlueprintRepairDiff(bot, savedStructure) : null;
         return {
           ...result,
+          ...(exactBlueprintDiff
+            ? { repairMode: 'exact_repair', repairConfidence: exactBlueprintDiff.confidence, exactBlueprintDiff }
+            : {}),
           boundsSource: hasExplicitBounds ? 'explicit' : Object.keys(args).some((key) => /^(min|max)[XYZ]$/.test(key)) ? 'mixed' : 'detected',
           inferredBounds: Object.keys(bounds).filter((key) => args[key] === undefined),
           rescanArgs: { minX: bounds.minX, maxX: bounds.maxX, minY: bounds.minY, maxY: bounds.maxY, minZ: bounds.minZ, maxZ: bounds.maxZ },

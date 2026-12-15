@@ -121,6 +121,14 @@ function createCombatTools({ config, memoryManager }) {
         additionalProperties: false,
       },
       async execute({ foodName }, { bot }) {
+        if (String(bot?.game?.gameMode || '').toLowerCase() === 'creative') {
+          return {
+            ok: true,
+            ate: null,
+            skipped: true,
+            reason: 'Creative mode does not require eating.',
+          };
+        }
         if ((bot.food ?? 20) >= 20) {
           return {
             ok: false,

@@ -12,6 +12,7 @@ const {
   getHeadingVectors,
 } = require('../planning/veinminer-pattern');
 const { countItem, summarizeInventory } = require('./inventory');
+const { isCreative, prepareCreativeBreak, reachBuildTarget, flyTo } = require('../bot/creative');
 
 const UNREACHABLE_COOLDOWN_MS = 90000;
 const botUnreachableCache = new WeakMap();
@@ -187,11 +188,16 @@ function computeBlockDigMs(bot, block, item) {
  */
 async function equipBestToolForBlock(bot, block, { requireHarvest = true } = {}) {
   if (!bot || !block) return;
+  if (isCreative(bot)) {
+    await prepareCreativeBreak(bot);
+    return;
+  }
+  const effectiveRequireHarvest = requireHarvest;
 
   // Fallback for lightweight unit-test mock bots without prismarine-block methods
   if (typeof block.digTime !== 'function' || typeof block.canHarvest !== 'function') {
     if (bot.tool && typeof bot.tool.equipForBlock === 'function') {
-      await bot.tool.equipForBlock(block, { requireHarvest });
+      await bot.tool.equipForBlock(block, { requireHarvest: effectiveRequireHarvest });
     }
     return;
   }
@@ -206,12 +212,12 @@ async function equipBestToolForBlock(bot, block, { requireHarvest = true } = {})
 
   const preferredFamilies = getPreferredToolFamilies(block);
   const candidates = [...invItems];
-  const handAllowed = !requireHarvest || block.canHarvest(null);
+  const handAllowed = !effectiveRequireHarvest || block.canHarvest(null);
   if (handAllowed && (emptySlots >= 1 || currentHand == null)) {
     candidates.push(null);
   }
 
-  const harvestable = requireHarvest
+  const harvestable = effectiveRequireHarvest
     ? candidates.filter((item) => block.canHarvest(item ? item.type : null))
     : candidates;
 
@@ -589,6 +595,27 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5) {
 
 async function digBlockReliably(bot, block, config, memoryManager, abortSignal, { targetNames = null } = {}) {
   const pos = block.position.clone();
+  if (isCreative(bot)) {
+    await reachBuildTarget(bot, pos, { config, abortSignal });
+    if (!isCreative(bot)) {
+      throw Object.assign(new Error('Creative mode ended; retry using survival tool checks.'), { code: 'GAME_MODE_CHANGED' });
+    }
+    const current = bot.blockAt(pos);
+    if (!current || current.name !== block.name) {
+      return { broken: false, clearedBlockers: 0, extraTargetBreaks: 0, reason: 'Block changed before breaking.' };
+    }
+    await digSingleBlockWithAbort(bot, current, abortSignal);
+    // Creative normally produces no drops. Verify the actual block, not inventory gains.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      if (abortSignal?.aborted) throw Object.assign(new Error('Mining cancelled.'), { code: 'CANCELLED' });
+      const after = bot.blockAt(pos);
+      if (after && after.name !== current.name) {
+        return { broken: true, clearedBlockers: 0, extraTargetBreaks: 0 };
+      }
+      await sleep(50);
+    }
+    return { broken: false, clearedBlockers: 0, extraTargetBreaks: 0, reason: 'Server did not confirm creative block removal.' };
+  }
   const originalType = block.type;
   const MAX_OBSTRUCTION_CLEARS = 8;
   let clearedBlockers = 0;
@@ -726,7 +753,7 @@ function createMiningTools({ config, memoryManager, logger }) {
     {
       name: 'mine_block',
       category: 'mining',
-      description: 'Mine a single block at specific coordinates (x, y, z) or the nearest block of blockType.',
+      description: 'Break a single block at coordinates or nearest blockType. Creative needs no mining tool and flies into reach; it normally yields no item drops. Survival requires a harvest-capable tool.',
       parameters: {
         type: 'object',
         properties: {
@@ -786,8 +813,8 @@ function createMiningTools({ config, memoryManager, logger }) {
         } catch (toolErr) {
           return {
             ok: false,
-            errorCode: 'INSUFFICIENT_TOOL_TIER',
-            error: `Cannot harvest ${block.name}: ${toolErr.message}`,
+            errorCode: toolErr.code || 'INSUFFICIENT_TOOL_TIER',
+            error: `Cannot ${isCreative(bot) ? 'break' : 'harvest'} ${block.name}: ${toolErr.message}`,
           };
         }
 
@@ -809,6 +836,7 @@ function createMiningTools({ config, memoryManager, logger }) {
         return {
           ok: true,
           minedBlock: minedName,
+          ...(isCreative(bot) ? { dropsExpected: false, source: 'creative_destruction' } : {}),
           position: { x: pos.x, y: pos.y, z: pos.z },
         };
       },
@@ -816,7 +844,7 @@ function createMiningTools({ config, memoryManager, logger }) {
     {
       name: 'collect_blocks',
       category: 'mining',
-      description: 'Find, mine, and collect a requested count of resource blocks (e.g. oak_log, iron_ore, cobblestone).',
+      description: 'In survival, mine and collect resource blocks. Creative destruction yields no resources: use creative_get_item for items or excavate_pattern/edit_structure to clear blocks.',
       timeoutMs: config.safety.maxMiningDurationMs + 15000,
       parameters: {
         type: 'object',
@@ -842,6 +870,13 @@ function createMiningTools({ config, memoryManager, logger }) {
         additionalProperties: false,
       },
       async execute({ blockType, count = 8, maxDistance = 48 }, { bot, abortSignal }) {
+        if (isCreative(bot)) {
+          return {
+            ok: false,
+            errorCode: 'CREATIVE_NO_DROPS',
+            error: 'Creative breaking normally produces no item drops. Use creative_get_item to select resources, or excavate_pattern/edit_structure for intentional clearing.',
+          };
+        }
         const targetBlock = normalizeMinecraftName(blockType);
         const candidates = [targetBlock];
         if (targetBlock.endsWith('_ore') && !targetBlock.startsWith('deepslate_')) {
@@ -1377,6 +1412,19 @@ function createMiningTools({ config, memoryManager, logger }) {
             const minY = Math.min(...layer.map((p) => p.y));
             const centerX = Math.round(layer.reduce((s, p) => s + p.x, 0) / layer.length);
             const centerZ = Math.round(layer.reduce((s, p) => s + p.z, 0) / layer.length);
+            if (isCreative(bot)) {
+              try {
+                await flyTo(bot, new Vec3(centerX + 0.5, minY, centerZ + 0.5), {
+                  abortSignal,
+                  maxDistance: config.safety.maxNavigationDistance,
+                });
+                stepsAdvanced += 1;
+              } catch (err) {
+                stopReason = err.code || 'FLIGHT_BLOCKED';
+                break;
+              }
+              continue;
+            }
             const floorCheck = bot.blockAt(new Vec3(centerX, minY - 1, centerZ));
             if (floorCheck && floorCheck.boundingBox === 'block') {
               let stepTimer = null;

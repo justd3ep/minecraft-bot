@@ -1,6 +1,7 @@
 'use strict';
 
 const { normalizeMinecraftName } = require('./validation');
+const { isNonSurvivalMode } = require('./creative');
 
 const HOSTILE_MOB_TYPES = new Set([
   'zombie',
@@ -216,6 +217,22 @@ function evaluateSurvivalState(bot, config) {
 
   const health = Number.isFinite(bot.health) ? bot.health : 20;
   const food = Number.isFinite(bot.food) ? bot.food : 20;
+  const nonSurvival = isNonSurvivalMode(bot);
+
+  if (nonSurvival) {
+    return {
+      spawned: true,
+      creative: String(bot.game?.gameMode || '').toLowerCase() === 'creative',
+      health,
+      food,
+      saturation: Number.isFinite(bot.foodSaturation) ? bot.foodSaturation : 0,
+      isCriticalHealth: false,
+      isLowHealth: false,
+      isLowFood: false,
+      shouldRetreat: false,
+      nearbyHostiles: [],
+    };
+  }
 
   const nearbyHostiles = [];
   if (bot.entities && bot.entity.position) {

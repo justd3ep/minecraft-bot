@@ -1,8 +1,30 @@
 'use strict';
 
 const { buildSystemPrompt, buildContextPrompt, buildDecompositionPrompt } = require('./prompts');
-const { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue, isVerifiedBlueprint, isVerifiedSchematic } = require('./objective');
+const { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue, isVerifiedBlueprint, isVerifiedSchematic, isUndoBuildObjective } = require('./objective');
 const { recordAdditionTargets, verifyAdditions } = require('../planning/addition-verifier');
+const { getActiveBuildSite, formatActiveBuildHint } = require('../planning/build-site-anchor');
+const { LocalThoughtCache } = require('../brain/local-thought-cache');
+const { verifyTaskCompletion } = require('../planning/completion-verifier');
+const { buildCompactPromptState } = require('../bot/events');
+
+function compactSkillReminder(skills, maxChars = 1100) {
+  const lines = [];
+  const selected = (skills || []).slice(0, 2);
+  for (const skill of selected) {
+    const skillStart = lines.join('\n').length;
+    const skillLimit = Math.min(maxChars, skillStart + Math.floor(maxChars / selected.length));
+    const header = `- ${skill.name}:`;
+    if (lines.join('\n').length + header.length >= maxChars) break;
+    lines.push(header);
+    for (const line of String(skill.body || '').split(/\r?\n/)) {
+      if (!/^\d+\./.test(line.trim())) continue;
+      if (lines.join('\n').length + line.length + 1 > skillLimit) break;
+      lines.push(line.trim());
+    }
+  }
+  return lines.join('\n');
+}
 
 /**
  * High-level LLM planner: decomposes natural-language instructions into
@@ -19,6 +41,200 @@ class Planner {
     this.logger = logger;
     this._preloadedSystemPrompt = null;
     this._preloadedSignature = null;
+    this._fallbackThoughtCache = null;
+  }
+
+  getLocalThoughtCache() {
+    if (this.memoryManager?.experienceBrain?.localThoughts) {
+      return this.memoryManager.experienceBrain.localThoughts;
+    }
+    if (!this._fallbackThoughtCache && this.memoryManager?.db) {
+      this._fallbackThoughtCache = new LocalThoughtCache({
+        memoryManager: this.memoryManager,
+        config: this.config,
+        logger: this.logger,
+      });
+    }
+    return this._fallbackThoughtCache;
+  }
+
+  matchLocalThoughtProcess({ instruction, stateSnapshot = null, requestedBy = null } = {}) {
+    if (this.config?.ai?.localThoughtCache === false) return null;
+    const cache = this.getLocalThoughtCache();
+    if (!cache) return null;
+    return cache.findMatch(instruction, { stateSnapshot, requestedBy });
+  }
+
+  saveLocalThoughtProcess(task, { durationMs = 0 } = {}) {
+    if (this.config?.ai?.localThoughtCache === false || !task || task._localThoughtSaved) return null;
+    const cache = this.getLocalThoughtCache();
+    if (!cache || !cache.isEnabled()) return null;
+    const saved = cache.saveFromTask(task, { durationMs });
+    if (saved) task._localThoughtSaved = true;
+    return saved;
+  }
+
+  /**
+   * Execute a cached or deterministic local thought process with zero LLM API round-trips.
+   * Returns null if no reliable local thought process matches, or { status: 'fallback_to_llm', ... }
+   * when any step fails verification so the caller seamlessly continues with the LLM.
+   */
+  async runLocalThoughtProcess({
+    task,
+    bot,
+    stateSnapshot = null,
+    conversationHistory = [],
+    abortSignal = null,
+    onToolResult = null,
+    onThought = null,
+    onChecklistUpdate = null,
+  }) {
+    if (!task || task._localThoughtAttempted) return null;
+    const registry = this.toolCaller?.registry;
+    if (!registry || typeof registry.executeTool !== 'function') return null;
+
+    const match = this.matchLocalThoughtProcess({
+      instruction: task.instruction,
+      stateSnapshot,
+      requestedBy: task.requestedBy,
+    });
+    if (!match || !Array.isArray(match.steps) || match.steps.length === 0) return null;
+
+    task._localThoughtAttempted = true;
+    task.progress = task.progress || {};
+    const efficiency = (task.progress.efficiency ||= { requests: 0, observations: 0, failures: {}, setupSeen: {} });
+    efficiency.localBrainHits = (efficiency.localBrainHits || 0) + 1;
+    task.progress.localBrainUsed = true;
+    task.progress.localThoughtKey = match.thoughtKey;
+
+    if (typeof onThought === 'function') {
+      await onThought({
+        thought: `[LOCAL BRAIN] Reusing stored thought process (${match.source}, verified ${match.successCount || 1}x): ${match.thoughtSummary}`,
+        kind: 'local-brain',
+        round: 0,
+      });
+    }
+
+    const planSteps = match.steps.map((step, idx) => ({
+      id: `local_${idx + 1}`,
+      index: idx,
+      title: step.title || step.tool,
+      type: match.goalKind || 'general',
+      tool: step.tool,
+      args: step.args || {},
+      status: idx === 0 ? 'in_progress' : 'pending',
+      localThoughtKey: match.thoughtKey,
+    }));
+    task.plan = planSteps;
+    task.currentStep = 0;
+    if (typeof onChecklistUpdate === 'function') onChecklistUpdate(task);
+
+    const cache = this.getLocalThoughtCache();
+    const executedTools = [];
+    const messages = Array.isArray(conversationHistory) ? [...conversationHistory] : [];
+    const toolContext = {
+      bot,
+      config: this.config,
+      memoryManager: this.memoryManager,
+      logger: this.logger,
+      abortSignal,
+      task,
+      onChecklistUpdate,
+    };
+
+    const failToFallback = (reason, failedTool = null) => {
+      if (match.source === 'cached_thought_process' && cache?.isEnabled()) {
+        cache.recordOutcome(match.thoughtKey, { ok: false });
+      }
+      task.progress.localBrainUsed = false;
+      const doneList = executedTools.filter((t) => t.result?.ok).map((t) => `${t.name}(${JSON.stringify(t.args)})`).join(', ');
+      messages.push({
+        role: 'user',
+        content: `[LOCAL BRAIN FALLBACK] Local thought replay "${match.thoughtKey}" stopped (${reason}). ${doneList ? `Already completed locally: ${doneList}. ` : ''}${failedTool ? `Last step ${failedTool} needs LLM reasoning.` : 'Continue and complete remaining requirements cleanly.'}`,
+      });
+      return {
+        status: 'fallback_to_llm',
+        localThought: true,
+        thoughtKey: match.thoughtKey,
+        executedTools,
+        messages,
+        recoveryHint: reason,
+      };
+    };
+
+    for (let i = 0; i < planSteps.length; i++) {
+      if (abortSignal?.aborted) {
+        return {
+          status: 'cancelled',
+          localThought: true,
+          executedTools,
+          finalText: 'Local brain execution cancelled.',
+          messages,
+        };
+      }
+
+      const step = planSteps[i];
+      step.status = 'in_progress';
+      task.currentStep = i;
+      if (typeof onChecklistUpdate === 'function') onChecklistUpdate(task);
+
+      let result;
+      try {
+        result = await registry.executeTool(step.tool, step.args || {}, toolContext);
+      } catch (err) {
+        result = { ok: false, errorCode: err.code || 'TOOL_ERROR', error: err.message };
+      }
+
+      const event = {
+        toolCall: { name: step.tool, arguments: step.args || {} },
+        result,
+      };
+      executedTools.push({ name: step.tool, args: step.args || {}, result });
+      if (typeof onToolResult === 'function') {
+        await onToolResult(event);
+      }
+
+      if (result?.ok && !result?.partial) {
+        step.status = 'done';
+        if (i + 1 < planSteps.length) {
+          planSteps[i + 1].status = 'in_progress';
+        }
+        if (typeof onChecklistUpdate === 'function') onChecklistUpdate(task);
+      } else {
+        step.status = result?.partial ? 'partial' : 'pending';
+        if (typeof onChecklistUpdate === 'function') onChecklistUpdate(task);
+        return failToFallback(result?.error || result?.errorCode || 'Step did not complete', step.tool);
+      }
+    }
+
+    if (bot?.entity) {
+      const endSnap = buildCompactPromptState(bot, this.config);
+      if (endSnap) {
+        task._endSnapshot = {
+          position: endSnap.position ? { ...endSnap.position } : null,
+          health: endSnap.health,
+          food: endSnap.food,
+          inventoryCounts: { ...(endSnap.inventoryCounts || {}) },
+          equipped: { ...(endSnap.equipped || {}) },
+        };
+      }
+    }
+
+    const verification = verifyTaskCompletion(task, { strictQuantity: true });
+    if (!verification.verified) {
+      return failToFallback(verification.critique || verification.errorCode || 'Strict verification incomplete');
+    }
+
+    const summary = `Completed locally via stored brain thought process (${match.steps.map((s) => s.tool).join(' -> ')}): ${match.thoughtSummary}`;
+    messages.push({ role: 'assistant', content: summary });
+    return {
+      status: 'completed',
+      localThought: true,
+      thoughtKey: match.thoughtKey,
+      executedTools,
+      finalText: summary,
+      messages,
+    };
   }
 
   /**
@@ -83,7 +299,7 @@ class Planner {
       cats.add('storage');
       matchedDomain = true;
     }
-    if (/\b(build|house|home|cabin|shelter|cottage|tower|bridge|wall|roof|floor|door|window|stair|repair|fix|patch|restore|schem|tropica|blueprint|place|edit|extend|expand|upper|clear|remodel|finish)\b/i.test(text)) {
+    if (/\b(build|house|home|cabin|shelter|cottage|tower|bridge|wall|roof|floor|door|window|stair|repair|fix|patch|restore|schem|tropica|blueprint|place|edit|extend|expand|upper|clear|remodel|finish|undo|rollback|revert)\b|roll\s+back/i.test(text)) {
       cats.add('building');
       cats.add('mining');
       cats.add('crafting');
@@ -110,8 +326,22 @@ class Planner {
    * Decompose a natural-language instruction into an ordered task plan.
    * Uses fast local decomposition by default to save an LLM round-trip, or OpenRouter when AI_LLM_DECOMPOSE=true.
    */
-  async decomposeObjective({ instruction, stateSnapshot = null, memoryContext = null, abortSignal = null }) {
-    const fallbackPlan = this._heuristicDecompose(instruction);
+  async decomposeObjective({ instruction, stateSnapshot = null, memoryContext = null, requestedBy = null, abortSignal = null }) {
+    const localMatch = this.matchLocalThoughtProcess({ instruction, stateSnapshot, requestedBy });
+    if (localMatch && Array.isArray(localMatch.steps) && localMatch.steps.length > 0) {
+      return localMatch.steps.map((s, idx) => ({
+        id: `local_${idx + 1}`,
+        index: idx,
+        title: String(s.title || s.tool || `Step ${idx + 1}`).slice(0, 120),
+        type: String(localMatch.goalKind || 'general'),
+        tool: s.tool,
+        args: s.args || {},
+        localThoughtKey: localMatch.thoughtKey,
+        status: idx === 0 ? 'in_progress' : 'pending',
+      }));
+    }
+
+    const fallbackPlan = this._heuristicDecompose(instruction, stateSnapshot);
     if (!this.config?.ai?.llmDecompose || abortSignal?.aborted) {
       return fallbackPlan;
     }
@@ -182,16 +412,22 @@ class Planner {
           stateSnapshot,
         })
       : null;
+    const { buildWorldModel } = require('../brain/world-model');
+    const worldModel = buildWorldModel({ stateSnapshot, memoryContext, task });
 
     const fastMode = this.config?.ai?.fastMode !== false;
     const learnedLessons = this.autoLearner
       ? this.autoLearner.getRelevantLearnings(task.instruction, fastMode ? 4 : 5)
       : [];
 
+    const currentStepTitle = Array.isArray(task.plan) ? task.plan[task.currentStep]?.title : null;
+    const skillQuery = conversationHistory?.length && currentStepTitle
+      ? `${task.instruction} ${currentStepTitle}`
+      : task.instruction;
     const matchedSkills = this.skillLoader
-      ? this.skillLoader.getRelevantSkills(task.instruction, {
+      ? this.skillLoader.getRelevantSkills(skillQuery, {
           maxSkills: fastMode ? 2 : 3,
-          maxCharsPerSkill: fastMode ? 750 : 1150,
+          maxCharsPerSkill: fastMode ? 1700 : 2000,
         })
       : [];
 
@@ -218,6 +454,11 @@ class Planner {
           round: 0,
         });
       }
+      const activeBuild = getActiveBuildSite({
+        task,
+        memoryManager: this.memoryManager,
+        dimension: stateSnapshot?.dimension || bot?.game?.dimension || 'overworld',
+      });
       messages.push({
         role: 'user',
         content: buildContextPrompt({
@@ -225,9 +466,11 @@ class Planner {
           requestedBy: task.requestedBy,
           stateSnapshot,
           memoryContext,
+          worldModel,
           learnedLessons,
           matchedSkills,
           taskPlan: task.plan,
+          activeBuildSite: activeBuild,
         }),
       });
     } else {
@@ -235,10 +478,18 @@ class Planner {
         Array.isArray(task.plan) && task.plan.length > 0
           ? `Checklist status: ${task.plan.map((s, idx) => `${idx + 1}.[${s.status}] ${s.title}`).join(' | ')}`
           : '';
+      const activeBuild = getActiveBuildSite({
+        task,
+        memoryManager: this.memoryManager,
+        dimension: stateSnapshot?.dimension || bot?.game?.dimension || 'overworld',
+      });
       const updateLines = [
         `CYCLE UPDATE (step ${task.currentStep + 1}/${Math.max(1, task.plan.length)}):`,
         `CURRENT OBJECTIVE: "${task.instruction}"`,
+        activeBuild ? formatActiveBuildHint(activeBuild) : '',
         checklistSummary,
+        matchedSkills.length ? `CURRENT SKILL GUIDANCE:\n${compactSkillReminder(matchedSkills)}` : '',
+        `WORLD MODEL: ${JSON.stringify({ checklist: worldModel.checklist, activeBuild: worldModel.activeBuild, knownLocations: worldModel.knownLocations })}`,
         memoryContext?.experienceBrain ? `EXPERIENCE BRAIN (observed evidence; adapt to current state): ${JSON.stringify(memoryContext.experienceBrain)}` : '',
         stateSnapshot
           ? `Pos: ${JSON.stringify(stateSnapshot.position)}, HP: ${stateSnapshot.health}/20, Food: ${stateSnapshot.food}/20, Equipped: ${JSON.stringify(stateSnapshot.equipped || {})}, Inventory: ${JSON.stringify(stateSnapshot.inventoryCounts || {})}`
@@ -283,7 +534,7 @@ class Planner {
             task.progress.inferredConstruction = 'modify';
           }
         }
-        if (['edit_structure', 'add_upper_floor', 'build_blueprint', 'build_schematic', 'place_block', 'mine_block', 'excavate_pattern'].includes(event.toolCall.name)) {
+        if (['edit_structure', 'add_upper_floor', 'build_blueprint', 'build_schematic', 'place_block', 'mine_block', 'excavate_pattern', 'clear_area'].includes(event.toolCall.name)) {
           task.progress.structureVerification = null;
           task.progress.buildVerification = null;
           task.progress.additionVerification = null;
@@ -314,6 +565,9 @@ class Planner {
           (event.result.placed > 0 || event.result.placedCount > 0 || event.result.clearedCount > 0 || event.result.placedBlock)
         ) {
           task.progress.constructionChanged = true;
+          task.progress.structureEditCount = (task.progress.structureEditCount || 0) + 1;
+        }
+        if (event.toolCall.name === 'clear_area' && event.result.clearedCount > 0) {
           task.progress.structureEditCount = (task.progress.structureEditCount || 0) + 1;
         }
         if (event.toolCall.name === 'scan_structure') {
@@ -356,11 +610,15 @@ class Planner {
           cycleResult.finalText = completionIssue;
           cycleResult.messages.push({
             role: 'user',
-            content: getTaskStructureObjective(task) === 'modify'
+            content: Object.values(task.progress.clearAreaPlans || {}).some(plan => !plan.complete)
+              ? 'Area clearing is incomplete. Continue clear_area with the SAME returned planId and bounds. Resolve reported failed coordinates if blocked.'
+              : getTaskStructureObjective(task) === 'modify'
               ? 'The requested additions are not complete. Use the observed geometry and your chosen design to gather/craft missing materials and execute the next small blueprint or edit batch. Cover every requested component. Verify the new target blocks; a scan of the old structure is not evidence that additions exist. Adapt the design or report the exact blocker when necessary.'
               : getTaskStructureObjective(task) === 'repair'
                 ? 'The repair is not complete. Movement, scans, and checklist success do not repair blocks. Use the last scan bounds, matching palette, and defect coordinates to gather/craft needed materials and execute edit_structure, then scan the SAME full bounds to verify. Do not restart discovery. If safe repair is blocked, state the exact blocker.'
-                : 'The build objective is not complete. Inspection, material gathering, and narration do not complete a house. Execute build_schematic(planId) (via list_schematics -> find_flat_build_site -> inspect_schematic) or build_blueprint at the selected site and check totalPlanned, verifiedCount, remainingBlocks, and failedCount; alternatively verify actual structure edits with a full scan. If the site/design is ambiguous, report the exact missing detail.',
+                : task.progress?.activeBuildSite
+                  ? formatActiveBuildHint(task.progress.activeBuildSite)
+                  : 'The build objective is not complete. Inspection, material gathering, and narration do not complete a house. Execute build_schematic(planId) (via list_schematics -> find_flat_build_site -> inspect_schematic) or build_blueprint at the selected site and check totalPlanned, verifiedCount, remainingBlocks, and failedCount; alternatively verify actual structure edits with a full scan. If the site/design is ambiguous, report the exact missing detail.',
           });
         }
       }
@@ -391,9 +649,26 @@ class Planner {
     }
   }
 
-  _heuristicDecompose(instruction) {
+  _heuristicDecompose(instruction, stateSnapshot = null) {
     const lower = String(instruction || '').toLowerCase();
     const steps = [{ title: 'Inspect status, inventory, and surroundings', type: 'inspect' }];
+    const creative = stateSnapshot?.gameMode === 'creative' || stateSnapshot?.gameMode === 1;
+
+    if (isUndoBuildObjective(instruction)) {
+      return [
+        { title: 'Preview the most recent recorded edit batch and confirm it is the requested undo', type: 'inspect' },
+        { title: 'Roll back that exact batch only if all targets are safe', type: 'build' },
+        { title: 'Verify restored block names and states at the previewed coordinates', type: 'verify' },
+      ];
+    }
+
+    if (creative && getStructureObjective(instruction)) {
+      return [
+        { title: 'Inspect build site or existing structure and choose design coordinates', type: 'inspect' },
+        { title: 'Construct using creative materials and flight through blueprint/schematic/edit tools', type: 'build' },
+        { title: 'Verify all requested blocks and architectural components', type: 'verify' },
+      ];
+    }
 
     const isRepairTask =
       lower.includes('fix') ||

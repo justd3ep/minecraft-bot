@@ -3,6 +3,11 @@
 const fs = require('fs');
 const path = require('path');
 
+const DESCRIPTION_STOP_WORDS = new Set([
+  'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from',
+  'in', 'is', 'it', 'of', 'on', 'or', 'the', 'to', 'with',
+]);
+
 function tokenize(text) {
   if (!text || typeof text !== 'string') return [];
   return text
@@ -265,7 +270,7 @@ class SkillLoader {
    * Return only enabled skills matching the current objective (or marked always: true),
    * bounded tightly so LLM token cost stays low.
    */
-  getRelevantSkills(query = '', { maxSkills = 3, maxCharsPerSkill = 1200 } = {}) {
+  getRelevantSkills(query = '', { maxSkills = 3, maxCharsPerSkill = 1700 } = {}) {
     if (!this.enabled) return [];
     this.reloadIfChanged();
 
@@ -278,28 +283,42 @@ class SkillLoader {
       if (!skill.enabled || !skill.body) continue;
 
       let score = 0;
-      const matchedTrigs = new Set();
+      const matchedTrigs = new Map();
       for (const trig of skill.triggers) {
         if (!trig) continue;
-        if (normalizedQuery.includes(` ${tokenize(trig).join(' ')} `)) {
-          if (!matchedTrigs.has(trig)) {
-            score += 10;
-            matchedTrigs.add(trig);
-          }
+        const triggerTokens = tokenize(trig);
+        if (triggerTokens.length === 0) continue;
+        const triggerKey = triggerTokens.length === 1
+          ? stemToken(triggerTokens[0])
+          : triggerTokens.join(' ');
+        if (normalizedQuery.includes(` ${triggerTokens.join(' ')} `)) {
+          matchedTrigs.set(triggerKey, triggerTokens.length > 1 ? 15 : 10);
           continue;
         }
-        for (const t of tokenize(trig)) {
+        // A phrase trigger must match as a phrase. Matching only "with" from
+        // "stay with" would load the escort skill for unrelated requests.
+        if (triggerTokens.length > 1) continue;
+        for (const t of triggerTokens) {
           const stem = stemToken(t);
           if (queryStems.has(t) || (stem.length >= 3 && queryStems.has(stem))) {
-            score += 5;
+            matchedTrigs.set(triggerKey, Math.max(matchedTrigs.get(triggerKey) || 0, 5));
           }
         }
       }
+      score = [...matchedTrigs.values()].reduce((sum, points) => sum + points, 0);
 
+      // Descriptions help rank a matching skill, but an incidental word in a
+      // description must not activate a skill with unrelated declared triggers.
+      if (matchedTrigs.size === 0 && skill.triggers.length > 0 && !skill.always) continue;
+
+      const matchedDescriptionStems = new Set();
       for (const t of tokenize(`${skill.name} ${skill.description}`)) {
+        if (DESCRIPTION_STOP_WORDS.has(t)) continue;
         const stem = stemToken(t);
-        if (queryStems.has(t) || (stem.length >= 3 && queryStems.has(stem))) {
+        if (!matchedDescriptionStems.has(stem) &&
+            (queryStems.has(t) || (stem.length >= 3 && queryStems.has(stem)))) {
           score += 2;
+          matchedDescriptionStems.add(stem);
         }
       }
 

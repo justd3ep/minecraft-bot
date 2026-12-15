@@ -1,8 +1,10 @@
 'use strict';
 
 const { buildCompactPromptState } = require('../bot/events');
-const { getStructureCompletionIssue, getTaskStructureObjective } = require('../ai/objective');
+const { getTaskStructureObjective } = require('../ai/objective');
 const { verifyAdditions } = require('./addition-verifier');
+const { hydrateTaskBuildAnchor } = require('./build-site-anchor');
+const { verifyTaskCompletion } = require('./completion-verifier');
 
 function summarizeToolResult(result) {
   if (!result || typeof result !== 'object') return null;
@@ -25,6 +27,8 @@ function summarizeToolResult(result) {
     'totalPlanned',
     'verifiedCount',
     'failedCount',
+    'restoredCount',
+    'totalChanges',
     'remainingBlocks',
     'complete',
     'target',
@@ -136,6 +140,68 @@ class TaskExecutor {
     };
 
     try {
+      // Hydrate persistent unfinished build anchor so interrupted/rerun builds never relocate
+      const startBotForAnchor = getBot();
+      hydrateTaskBuildAnchor({
+        task,
+        memoryManager: this.memoryManager,
+        dimension: startBotForAnchor?.game?.dimension || 'overworld',
+      });
+
+      const wrappedOnThought = async (info) => {
+        if (info?.thought && !['skill', 'playbook', 'local-brain'].includes(info.kind)) {
+          task._thoughts = [...(task._thoughts || []), String(info.thought).slice(0, 220)].slice(-6);
+        }
+        if (typeof onThought === 'function') {
+          await onThought(info);
+        }
+      };
+
+      const handleToolResult = ({ toolCall, result }) => {
+        const unfinished = task.plan.find(step => step.status === 'partial' && step.tool === toolCall.name);
+        if (unfinished && result.ok && result.complete === true && !result.partial &&
+            (!unfinished.planId || unfinished.planId === result.planId)) {
+          unfinished.status = 'done';
+        }
+        if (!Array.isArray(task._toolHistory)) {
+          task._toolHistory = [];
+        }
+        task._toolHistory.push({
+          name: toolCall.name,
+          args: toolCall.arguments,
+          ok: result.ok,
+          errorCode: result.errorCode || null,
+          error: result.error ? String(result.error).slice(0, 140) : null,
+          summary: summarizeToolResult(result),
+        });
+        if (task._toolHistory.length > 25) {
+          task._toolHistory.shift();
+        }
+        if (this.planner?.autoLearner) {
+          this.planner.autoLearner.observeToolOutcome({
+            instruction: task.instruction,
+            toolName: toolCall.name,
+            args: toolCall.arguments,
+            result,
+          });
+        }
+        Object.assign(task.progress ||= {}, {
+          cycleCount,
+          lastTool: toolCall.name,
+          lastToolOk: result.ok,
+          evidence: [...(task.progress.evidence || []), {
+            tool: toolCall.name,
+            outcome: !result.ok ? 'failed' : result.partial || result.complete === false ? 'partial' : 'ok',
+            detail: [result.errorCode, result.pauseReason,
+              ...['placed', 'verifiedCount', 'remainingBlocks', 'failedCount', 'stateIssueCount', 'collected', 'crafted']
+                .filter(k => Number.isFinite(result[k])).map(k => k + ' ' + result[k])
+            ].filter(Boolean).join(' · ').slice(0, 180),
+          }].slice(-6),
+          lastToolAt: new Date().toISOString(),
+        });
+        emitState();
+      };
+
       // FSM State: PLANNING
       if (!Array.isArray(task.plan) || task.plan.length === 0) {
         task.status = 'planning';
@@ -157,6 +223,7 @@ class TaskExecutor {
           instruction: task.instruction,
           stateSnapshot: snapshot,
           memoryContext: memCtx,
+          requestedBy: task.requestedBy,
           abortSignal,
         });
         task.currentStep = 0;
@@ -178,6 +245,22 @@ class TaskExecutor {
       let recoveryHint = null;
       let cycleCount = task.progress?.cycleCount || 0;
       let criticRetries = 0;
+      let lastProgressSignature = null;
+      let noProgressCycles = task.progress?.noProgressCycles || 0;
+
+      const buildProgressSignature = (botInstance) => {
+        const inv = {};
+        for (const item of botInstance?.inventory?.items?.() || []) {
+          inv[item.name] = (inv[item.name] || 0) + (item.count || 0);
+        }
+        const invKey = Object.keys(inv).sort().map((k) => `${k}:${inv[k]}`).join(',');
+        const pos = botInstance?.entity?.position;
+        const posBucket = pos ? `${Math.round(pos.x / 3)},${Math.round(pos.y / 3)},${Math.round(pos.z / 3)}` : 'none';
+        const doneCount = (task.plan || []).filter((s) => s.status === 'done').length;
+        const editCount = task.progress?.structureEditCount || 0;
+        const buildRem = task.progress?.activeBuildSite?.remainingBlocks ?? '';
+        return `${invKey}|${posBucket}|${doneCount}|${editCount}|${buildRem}`;
+      };
 
       while (cycleCount < maxCycles) {
         if (abortSignal.aborted) {
@@ -198,49 +281,47 @@ class TaskExecutor {
         cycleCount += 1;
         const snapshot = buildCompactPromptState(bot, this.config);
 
-        let cycleResult;
+        let cycleResult = null;
         try {
-          cycleResult = await this.planner.runReasoningCycle({
-            task,
-            bot,
-            stateSnapshot: snapshot,
-            conversationHistory,
-            recoveryHint,
-            abortSignal,
-            onThought,
-            onChecklistUpdate: () => emitState(),
-            onToolResult: ({ toolCall, result }) => {
-              if (!Array.isArray(task._toolHistory)) {
-                task._toolHistory = [];
+          if (
+            cycleCount === 1 &&
+            !recoveryHint &&
+            !task._localThoughtAttempted &&
+            typeof this.planner?.runLocalThoughtProcess === 'function'
+          ) {
+            const localResult = await this.planner.runLocalThoughtProcess({
+              task,
+              bot,
+              stateSnapshot: snapshot,
+              conversationHistory,
+              abortSignal,
+              onThought: wrappedOnThought,
+              onChecklistUpdate: () => emitState(),
+              onToolResult: handleToolResult,
+            });
+            if (localResult) {
+              if (localResult.status === 'fallback_to_llm') {
+                conversationHistory.splice(0, conversationHistory.length, ...(localResult.messages || []));
+                recoveryHint = localResult.recoveryHint || null;
+              } else {
+                cycleResult = localResult;
               }
-              task._toolHistory.push({
-                name: toolCall.name,
-                args: toolCall.arguments,
-                ok: result.ok,
-                errorCode: result.errorCode || null,
-                error: result.error ? String(result.error).slice(0, 140) : null,
-                summary: summarizeToolResult(result),
-              });
-              if (task._toolHistory.length > 25) {
-                task._toolHistory.shift();
-              }
-              if (this.planner?.autoLearner) {
-                this.planner.autoLearner.observeToolOutcome({
-                  instruction: task.instruction,
-                  toolName: toolCall.name,
-                  args: toolCall.arguments,
-                  result,
-                });
-              }
-              Object.assign(task.progress ||= {}, {
-                cycleCount,
-                lastTool: toolCall.name,
-                lastToolOk: result.ok,
-                lastToolAt: new Date().toISOString(),
-              });
-              emitState();
-            },
-          });
+            }
+          }
+
+          if (!cycleResult) {
+            cycleResult = await this.planner.runReasoningCycle({
+              task,
+              bot,
+              stateSnapshot: snapshot,
+              conversationHistory,
+              recoveryHint,
+              abortSignal,
+              onThought: wrappedOnThought,
+              onChecklistUpdate: () => emitState(),
+              onToolResult: handleToolResult,
+            });
+          }
         } catch (err) {
           if (err.code === 'CANCELLED' || abortSignal.aborted) {
             task.status = task._pauseRequested ? 'paused' : 'cancelled';
@@ -254,6 +335,14 @@ class TaskExecutor {
           retryCounts[err.code || 'API_ERROR'] = (retryCounts[err.code || 'API_ERROR'] || 0) + 1;
 
           if (!analysis.recoverable) {
+            if (err.code === 'RATE_LIMITED' && (task.progress?.activeBuildSite || (task.plan || []).length > 0)) {
+              task.status = 'paused';
+              task.errorCode = 'PROVIDER_COOLDOWN_PAUSED';
+              task.resumeAfterMs = Math.max(5000, Number(err.details?.retryAfterMs) || 60000);
+              task.errorMessage = `Paused during AI provider cooldown (${Math.ceil(task.resumeAfterMs / 1000)}s); task progress preserved for auto-resume.`;
+              emitState();
+              return task;
+            }
             task.status = 'failed';
             task.errorCode = err.code || analysis.errorCode || 'TASK_ERROR';
             task.errorMessage = analysis.reason;
@@ -325,51 +414,82 @@ class TaskExecutor {
           recoveryHint = null;
         }
 
+        const partial = task.plan.find(step => step.status === 'partial' || (step.tool && step.status === 'pending'));
+        if (partial && !anyFailed) {
+          recoveryHint = 'Checklist unfinished. Resume "' + partial.title + '" using the latest result and the same planId, then run the pending steps. Do not repeat completed steps.';
+          if (cycleResult.status === 'completed' && !cycleResult.executedTools.length) {
+            task.status = 'failed';
+            task.errorCode = 'CHECKLIST_INCOMPLETE';
+            task.errorMessage = 'No further progress on ' + partial.title;
+            emitState();
+            return task;
+          }
+          cycleResult.status = 'budget_exhausted';
+        }
+
         // LLM completed reasoning with no more tool calls
         if (cycleResult.status === 'completed' && !anyFailed) {
           if (getTaskStructureObjective(task) === 'modify') {
             task.progress ||= {};
             verifyAdditions(task, getBot());
           }
-          const completionIssue = getStructureCompletionIssue(task);
-          if (completionIssue) {
-            task.status = 'failed';
-            task.errorCode = 'NO_PROGRESS';
-            task.errorMessage = completionIssue;
-            emitState();
-            return task;
-          }
           const endBot = getBot();
           if (endBot) {
             task._endSnapshot = captureReviewSnapshot(endBot, this.config);
           }
-          const voyagerCheck = this.memoryManager?.experienceBrain?.voyager?.checkMidExecutionCompletion?.(task);
-          if (voyagerCheck && !voyagerCheck.verified && voyagerCheck.retrySuggested && criticRetries < 1) {
+          const verification = verifyTaskCompletion(task, { strictQuantity: true });
+          if (!verification.verified && verification.retrySuggested && criticRetries < 1) {
             criticRetries += 1;
-            recoveryHint = `[VOYAGER CRITIC] ${voyagerCheck.critique}`;
+            recoveryHint = `[VOYAGER CRITIC] ${verification.critique}`;
             emitState();
             await sleep(decisionDelayMs, abortSignal);
             continue;
           }
-          task.plan = (task.plan || []).map((step) => ({ ...step, status: 'done' }));
+          if (!verification.verified) {
+            task.status = 'failed';
+            task.errorCode = verification.errorCode || 'VERIFICATION_FAILED';
+            task.errorMessage = verification.critique || 'Task completion could not be verified.';
+            emitState();
+            return task;
+          }
+          // Keep planned steps honest. A final model message does not prove
+          // that every individual step was executed.
           task.currentStep = Math.max(0, task.plan.length - 1);
           task.status = 'completed';
           task.resultSummary = cycleResult.finalText || 'Objective completed.';
           task.completedAt = new Date().toISOString();
+          if (typeof this.planner?.saveLocalThoughtProcess === 'function') {
+            const durationMs = task.createdAt ? Math.max(0, Date.now() - (Date.parse(task.createdAt) || Date.now())) : 0;
+            this.planner.saveLocalThoughtProcess(task, { durationMs });
+          }
           emitState();
           return task;
         }
 
-        // Advance visible checklist progress monotonically when cycles succeed (unless run_checklist manages plan live)
-        if (task.plan.length > 0 && !anyFailed && !task._checklistManaged) {
-          const nextStep = Math.min(task.plan.length - 1, task.currentStep + 1);
-          task.plan = task.plan.map((step, idx) => ({
-            ...step,
-            status: idx < nextStep ? 'done' : idx === nextStep ? 'in_progress' : 'pending',
-          }));
-          task.currentStep = nextStep;
+        // Track cycle-level world/inventory/checklist delta to stop unproductive loops cleanly
+        const currentSig = buildProgressSignature(getBot());
+        const hadDeltaAction = (cycleResult.executedTools || []).some((t) =>
+          t.result?.ok &&
+          ['place_block', 'edit_structure', 'build_blueprint', 'build_schematic', 'add_upper_floor', 'collect_blocks', 'mine_block', 'craft_item', 'smelt_item', 'store_items', 'retrieve_items'].includes(t.name) &&
+          ((t.result.placed || 0) > 0 || (t.result.placedCount || 0) > 0 || (t.result.clearedCount || 0) > 0 || (t.result.minedCount || 0) > 0 || (t.result.craftedCount || 0) > 0)
+        );
+        if (lastProgressSignature !== null && currentSig === lastProgressSignature && !hadDeltaAction) {
+          noProgressCycles += 1;
+        } else {
+          noProgressCycles = 0;
+        }
+        lastProgressSignature = currentSig;
+        task.progress.noProgressCycles = noProgressCycles;
+        if (noProgressCycles >= 3) {
+          task.status = 'failed';
+          task.errorCode = 'NO_PROGRESS_DETECTED';
+          task.errorMessage = `Stopped after ${noProgressCycles} consecutive cycles with zero inventory, movement, build, or checklist progress.`;
+          emitState();
+          return task;
         }
 
+        // A reasoning cycle may only read state. Only executed checklist steps
+        // carry individual completion evidence.
         emitState();
         await sleep(decisionDelayMs, abortSignal);
       }

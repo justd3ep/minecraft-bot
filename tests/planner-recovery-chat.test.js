@@ -531,6 +531,20 @@ test('run_checklist executes an entire checklist in one API round, handles skip/
   const optToolEntry = cycleRes.executedTools.find((t) => t.name === 'step_optional_check');
   assert.equal(optToolEntry.ignoredByChecklist, true);
 
+  const partialTask = { plan: [] };
+  const calls = [];
+  const partial = await subRegistry.executeTool('run_checklist', { steps: [
+    { title: 'Build', tool: 'build_schematic', args: { planId: 'fixed' } },
+    { title: 'Furnish', tool: 'place_block', args: {} },
+  ] }, { task: partialTask, bot: { entity: {} }, executeTool: async name => {
+    calls.push(name);
+    return { ok: true, complete: false, remainingBlocks: 7, planId: 'fixed' };
+  } });
+  assert.deepEqual(calls, ['build_schematic']);
+  assert.equal(partial.checklistCompleted, false);
+  assert.equal(partial.partialStep.remainingBlocks, 7);
+  assert.deepEqual(partialTask.plan.map(step => step.status), ['partial', 'pending']);
+
   // 2. Test onError: "stop" stops immediately and leaves trailing steps pending
   const stopTask = { id: 't_stop', instruction: 'fail mid checklist', plan: [], currentStep: 0 };
   const stopRes = await subRegistry.executeTool(

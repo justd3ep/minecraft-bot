@@ -38,7 +38,7 @@ const CONVERSATIONAL_QUESTION_ABOUT_BOT =
 function startsWithActionClause(clause) {
   const trimmed = String(clause || '')
     .trim()
-    .replace(/^(?:hi|hey|hello|yo|hiya|heya|sup|bro|mate|dude|and|then|so|now|also|okay|ok|alright|well)\b[\s,]+/i, '')
+    .replace(/^(?:hi|hey|hello|yo|hiya|heya|sup|bro|mate|dude|right|anyway|actually|btw|listen|look|and|then|so|now|also|okay|ok|alright|well|yeah|yep)\b[\s,]+/i, '')
     .trim();
   if (!trimmed) return false;
 
@@ -59,7 +59,10 @@ function startsWithActionClause(clause) {
   }
 
   if (
-    /^(?:start|begin|get\s+back\s+to)\s+(?:working|building|mining|repairing|fixing|collecting|crafting|smelting|farming)\b/i.test(
+    /^(?:start|begin|resume|continue|restart|get\s+back\s+to|back\s+to|work\s+on|focus\s+on|carry\s+on\s+with)\s+(?:(?:the|your|our)\s+(?:goal|task|mission|quest|work)\s+(?:of\s+)?|working(?:\s+on)?|building|mining|repairing|fixing|collecting|crafting|smelting|farming|killing|slaying|fighting|beating|getting|preparing|gathering|exploring|finding)\b/i.test(
+      trimmed
+    ) ||
+    /^(?:get\s+back\s+to|back\s+to|resume|continue)\s+(?:the\s+)?(?:goal|task|mission|dragon|end|work|house|base)\b/i.test(
       trimmed
     )
   ) {
@@ -110,9 +113,9 @@ function classifyMessageIntent(rawMessage, { mode = 'auto' } = {}) {
     return { intent: 'chat', reason: 'acknowledgement', isGreeting: false, isGoodbye: false };
   }
 
-  // Split multi-clause sentences to detect tasks like "hey bot, mine 10 oak logs" or "get gear and slay the dragon"
+  // Split multi-clause sentences to detect tasks like "hey bot, mine 10 oak logs" or "right get back to the goal of killing the dragon what's the progress?"
   const clauses = text
-    .split(/[,.;]+|\b(?:and\s+then|then|and)\b/i)
+    .split(/[,.;?!]+|\b(?:and\s+then|then|and)\b|(?=\s+(?:what(?:'s|\s+is|\s+are)|how(?:'s|\s+is|\s+are)|where(?:'s|\s+is))\b)/i)
     .map((c) => c.trim())
     .filter(Boolean);
 
@@ -263,7 +266,22 @@ function sanitizeChatReply(
   }
 
   text = redactSecrets(text, secretHints);
-  return boundChatSpeech(text, maxLength);
+  text = boundChatSpeech(text, maxLength);
+
+  // Repair dangling mid-sentence cutoffs (e.g. token limit ending in ", and I'm" without terminal punctuation)
+  if (
+    text &&
+    !/[.!?…)"'”’]$/.test(text) &&
+    /(?:[,;]\s+(?:and|but|or|so)\s+[A-Za-z'’]{1,20}|\b(?:I'm|you're|we're|it's|that's|I've|we've|they're|the|a|an|to|of|and|with|at|in|for|or|but|so))$/i.test(text)
+  ) {
+    const lastEnd = Math.max(text.lastIndexOf('. '), text.lastIndexOf('! '), text.lastIndexOf('? '));
+    if (lastEnd >= 20) {
+      text = text.slice(0, lastEnd + 1).trim();
+    } else {
+      text = text.replace(/[,;]\s+(?:and|but|or|so)\s+[A-Za-z'’\s]{1,30}$/i, '.').trim();
+    }
+  }
+  return text;
 }
 
 /**
@@ -440,11 +458,27 @@ class CompanionChatResponder {
       }
     }
 
+    if (this.experienceBrain?.voyager?.enabled) {
+      try {
+        const prog = this.experienceBrain.voyager.getCurriculumProgress();
+        const next = this.experienceBrain.voyager.proposeNextTask();
+        const vSkills = this.experienceBrain.voyager.listSkills(4);
+        lines.push(
+          `VOYAGER_PROGRESS: ${prog.completed.length}/${prog.totalMilestones} milestones completed` +
+            (next ? ` | Next milestone (tier ${next.tier}): ${next.task}` : '') +
+            (vSkills.length > 0 ? ` | Verified skills: ${vSkills.map((s) => `${s.name}@v${s.version}`).join(', ')}` : '')
+        );
+      } catch (_err) {
+        // Ignore Voyager lookup failure
+      }
+    }
+
     if (this.autoLearner?.getRelevantLearnings) {
       try {
         const learnings = this.autoLearner.getRelevantLearnings(query, 3);
-        if (learnings.length > 0) {
-          lines.push(`LEARNED_LESSONS: ${learnings.map((l) => l.text).join(' | ')}`);
+        const formatted = learnings.map((l) => (typeof l === 'string' ? l : l?.text || '')).filter(Boolean);
+        if (formatted.length > 0) {
+          lines.push(`LEARNED_LESSONS: ${formatted.join(' | ')}`);
         }
       } catch (_err) {
         // Ignore learnings lookup failure
@@ -480,14 +514,20 @@ class CompanionChatResponder {
       return `Our saved base is at (${Math.round(base.x)}, ${Math.round(base.y)}, ${Math.round(base.z)}) in ${base.dimension || 'overworld'}.`;
     }
 
-    if (/\b(where\s+are\s+you|your\s+location|position|what\s+are\s+you\s+doing|status|busy)\b/i.test(lower)) {
+    if (/\b(where\s+are\s+you|your\s+location|position|what\s+are\s+you\s+doing|status|busy|progress|goal|dragon|end\s+portal)\b/i.test(lower)) {
       const posText = bot?.entity?.position
-        ? `at (${Math.round(bot.entity.position.x)}, ${Math.round(bot.entity.position.y)}, ${Math.round(bot.entity.position.z)}) with ${Math.round(bot.health ?? 20)}/20 HP`
+        ? `at (${Math.round(bot.entity.position.x)}, ${Math.round(bot.entity.position.y)}, ${Math.round(bot.entity.position.z)}) with ${Math.round(bot.health ?? 20)}/20 HP and ${Math.round(bot.food ?? 20)}/20 food`
         : 'not spawned right now';
+      const voyager = this.experienceBrain?.voyager?.enabled ? this.experienceBrain.voyager : null;
+      const prog = voyager?.getCurriculumProgress?.();
+      const next = voyager?.proposeNextTask?.();
+      const progText = prog
+        ? ` Progress: ${prog.completed.length}/${prog.totalMilestones} milestones done${next ? `, next up: ${next.task}` : ''}.`
+        : '';
       if (active) {
-        return `I'm ${posText} and currently working on "${active.instruction}".`;
+        return `I'm ${posText} and currently working on "${active.instruction}".${progText}`;
       }
-      return `I'm ${posText}, just hanging out idle right now.`;
+      return `I'm ${posText}, idle right now.${progText}`;
     }
 
     if (/\b(inventory|items?|have\s+any|got\s+any|how\s+many)\b/i.test(lower) && bot?.inventory?.items) {
@@ -655,10 +695,13 @@ class CompanionChatResponder {
         worldContext,
       });
 
+      const configuredChatTokens = Number(this.config?.chat?.replyMaxTokens) || 500;
       const response = await this.openrouter.chatCompletion({
         messages,
         tools: [],
-        maxTokens: this.config?.chat?.replyMaxTokens || 240,
+        maxTokens: ['terminal', 'dashboard'].includes(channel)
+          ? Math.max(configuredChatTokens, 700)
+          : configuredChatTokens,
         temperature: this.config?.chat?.replyTemperature ?? 0.65,
         reasoningEffort: 'minimal',
       });

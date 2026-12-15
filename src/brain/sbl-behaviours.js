@@ -3,6 +3,7 @@
 const { Vec3 } = require('vec3');
 const { HOSTILE_MOB_TYPES, evaluateSurvivalState } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { isNonSurvivalMode } = require('../utils/creative');
 const {
   MEMORY_TYPES,
   MEMORY_STATUS,
@@ -242,6 +243,7 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
     name: 'FloatToSurfaceOfFluid',
     memoryRequirements: { [MEMORY_TYPES.IN_FLUID_OR_HAZARD]: MEMORY_STATUS.PRESENT },
     startCondition: ({ bot, brain }) => {
+      if (isNonSurvivalMode(bot)) return false;
       const hazard = brain.getMemory(MEMORY_TYPES.IN_FLUID_OR_HAZARD);
       if (!hazard) return false;
       return Boolean((hazard.inWater || hazard.inLava) && !bot.targetDigBlock);
@@ -311,6 +313,7 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
     cooldownMs: 2500,
     runForMs: 700,
     startCondition: ({ bot, brain }) => {
+      if (isNonSurvivalMode(bot)) return false;
       const hazard = brain.getMemory(MEMORY_TYPES.IN_FLUID_OR_HAZARD);
       if (hazard?.inLava || hazard?.inFire) return true;
       const threats = brain.getMemory(MEMORY_TYPES.IMMEDIATE_THREATS) || [];
@@ -355,6 +358,7 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
     cooldownMs: 8000,
     runForMs: 500,
     startCondition: ({ bot, config }) => {
+      if (isNonSurvivalMode(bot)) return false;
       const crit = config?.safety?.criticalHealthThreshold ?? 5;
       return (bot.health ?? 20) <= crit && Boolean(survivalManager);
     },
@@ -369,7 +373,7 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
     runForMs: 900,
     cooldownMs: 1400,
     startCondition: ({ bot, brain }) => {
-      if (bot.targetDigBlock || bot.pvp?.target) return false;
+      if (isNonSurvivalMode(bot) || bot.targetDigBlock || bot.pvp?.target) return false;
       const projectiles = brain.getMemory(MEMORY_TYPES.INCOMING_PROJECTILES) || [];
       const hurtBy = brain.getMemory(MEMORY_TYPES.HURT_BY_ENTITY);
       if (projectiles.length === 0 && !hurtBy) return false;
@@ -417,7 +421,7 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
     runForMs: 400,
     memoryRequirements: { [MEMORY_TYPES.HURT_BY_ENTITY]: MEMORY_STATUS.PRESENT },
     startCondition: ({ bot, brain, config }) => {
-      if (!survivalManager || !config?.safety?.autoDefendEnabled || !config?.safety?.allowHostileCombat) {
+      if (isNonSurvivalMode(bot) || !survivalManager || !config?.safety?.autoDefendEnabled || !config?.safety?.allowHostileCombat) {
         return false;
       }
       if (bot.pvp?.target) return false;

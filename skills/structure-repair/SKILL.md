@@ -1,15 +1,17 @@
 ---
 name: structure-repair
-description: Scan damaged houses in 3D, add upper floors or stairs cleanly, clear doorway/floor debris, and patch missing walls/roofs using scan_structure, edit_structure, and add_upper_floor.
-triggers: [fix, repair, damage, damaged, grief, hole, broken, incomplete, finish, patch, roof, wall, remodel, clean, debris, cluster, stairs, staircase, floor, upper, balcony, extend]
+description: Inspect damaged structures, protect their original design, preview exact edits, and verify repairs.
+triggers: [fix, repair, restore, damage, damaged, grief, hole, broken, incomplete, finish, patch, roof, wall, remodel, clean, debris, cluster, stairs, staircase, floor, upper, balcony, extend]
 always: false
 enabled: true
-priority: 3
+priority: 5
 ---
 
-# Structure Inspection, Additions & Repair
+# Structure Repair
 
-1. **Discovery first:** Call `scan_structure` before judging an existing building (confirm bounds cover the whole structure, inspect layer maps, roof/wall gaps, and debris). Do not guess from a few `inspect_block` samples.
-2. **Additions (stairs / upper floor):** Use `add_upper_floor` when adding stairs + an upper floor onto an existing flat roof, or batch `edit_structure` (`op="stairs"` with `block,x,y,z,steps,direction`, plus split `floor` rectangles preserving 2-block headroom and a stair opening).
-3. **Repairs (`edit_structure`):** Preserve intentional windows, doorways, pitched roofs, overhangs, and crafting/storage stations. Gather matching materials from `dominantPalette` and patch confirmed defects from `missingPerimeterCoordinates` / `missingRoofCoordinates`, clearing debris with `clear`. Never repeatedly re-scan unchanged blocks.
-4. **Verification:** Re-scan the SAME full `rescanArgs` bounds after editing (or verify added target blocks); check `failedCount`, `occupiedSkipped`, and `missingMaterials` honestly before claiming completion.
+1. Run `scan_structure` once with bounds that cover the entire building. Its rectangular damage report is a clue, not the original design. An air gap may be a window, door, stair opening, pitched roof, or overhang.
+2. Prefer the original schematic or saved blueprint. Keep its exact origin and `planId`. If the design is unknown, do not use broad `walls`, `roof`, `floor`, or `fill_air` edits to guess its shape.
+3. For confirmed individual defects, call `edit_structure(operations, previewOnly=true)` first. Inspect every `before` and `after` block. Preserve doors, windows, stations, storage, and existing structural blocks. Gather replacement materials before clearing anything.
+4. Apply only the confirmed point `place` or `clear` operations. If the tool returns `REPAIR_DESIGN_UNVERIFIED`, stop and report what design information is missing. Do not retry the same broad fill.
+5. Re-scan the same `rescanArgs` bounds and check actual edits, `occupiedSkipped`, `missingMaterials`, and remaining defects. An intact-looking scan alone does not prove a repair happened.
+6. For requested new stairs and an upper floor, use `add_upper_floor` with confirmed house bounds and verify both additions separately.

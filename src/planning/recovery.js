@@ -168,7 +168,26 @@ class RecoveryEngine {
           recoverable: true,
           action: 'replan',
           errorCode: code,
-          hint: `${lastFail.result.error}. Shift originX/originY/originZ to an open, flat, non-protected spot using inspect_build_area.`,
+          hint: `${lastFail.result.error}. Only pick a new site via inspect_build_area if NO blocks have been placed yet; never abandon an in-progress build.`,
+        };
+
+      case 'ACTIVE_BUILD_IN_PROGRESS':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: `${lastFail.result.error}. Resume building at the exact existing activeOrigin (do NOT start a new plot).`,
+        };
+
+      case 'BUILD_INCOMPLETE':
+      case 'POSITION_OCCUPIED':
+      case 'BUILD_UNREACHABLE':
+      case 'PLACEMENT_NOT_VERIFIED':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: `${lastFail.result.error}. Keep the EXACT same originX/originY/originZ and resume remaining blocks cleanly (clear specific failed coordinates via edit_structure or get closer if needed). Never relocate to a new site.`,
         };
 
       case 'FOOD_FULL':
@@ -184,7 +203,15 @@ class RecoveryEngine {
           recoverable: true,
           action: 'replan',
           errorCode: code,
-          hint: `${lastFail.result.error}. Missing: ${JSON.stringify(lastFail.result.missingMaterials)}. Gather or craft missing materials, then call build_blueprint again.`,
+          hint: `${lastFail.result.error}. Missing: ${JSON.stringify(lastFail.result.missingMaterials)}. Gather or craft missing materials, return to the exact build origin (via return_to_base or move_to), and resume build_blueprint/build_schematic there. NEVER call find_flat_build_site for a new site.`,
+        };
+
+      case 'SCHEMATIC_PREFLIGHT_FAILED':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: `${lastFail.result.error}. Fix any missing materials (and return to the same origin) or clear listed conflict coordinates via edit_structure, then resume the SAME planId/origin instead of starting somewhere else.`,
         };
 
       case 'BOT_STUCK':
@@ -217,12 +244,36 @@ class RecoveryEngine {
           hint: `Safety policy blocked action (${lastFail.result.error}). Choose a safe, permitted alternative.`,
         };
 
+      case 'DEPENDENCY_UNMET':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: `${lastFail.result.error}. Complete the prerequisite step IDs in dependsOn before retrying this step.`,
+        };
+
+      case 'REPAIR_DESIGN_UNVERIFIED':
+        return {
+          recoverable: true,
+          action: 'replan',
+          errorCode: code,
+          hint: `${lastFail.result.error}. Check scan_structure for exactBlueprintDiff (if saved) or inspect exact point coordinates first before applying point edits.`,
+        };
+
+      case 'NO_EDIT_HISTORY':
+        return {
+          recoverable: false,
+          action: 'abort',
+          errorCode: code,
+          reason: lastFail.result.error,
+        };
+
       default:
         return {
           recoverable: true,
           action: 'replan',
           errorCode: code,
-          hint: `Previous tool "${lastFail.name}" failed (${code}): ${lastFail.result.error}. Adjust approach and continue.`,
+          hint: `Previous tool "${lastFail.name}" failed (${code}): ${lastFail.result.error}. ${nextRetry >= 2 ? 'Previous approach repeated the same failure — switch strategy or coordinates instead of repeating identical calls.' : 'Adjust approach and continue.'}`,
         };
     }
   }

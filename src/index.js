@@ -166,6 +166,7 @@ async function createApplication(customConfig = null) {
     config,
     logger: logger.childModule('tasks'),
   });
+  survivalManager.taskManager = taskManager;
 
   chatHandler = new ChatHandler({
     config,
@@ -196,7 +197,7 @@ async function createApplication(customConfig = null) {
     chatHandler.attachToBot(bot);
     // Only auto-resume interrupted tasks on mid-session server reconnects (not fresh npm start)
     if (isReconnect && config.minecraft.resumeTasksOnReconnect) {
-      const resumed = taskManager.resumePersistedTasks();
+      const resumed = taskManager.resumePersistedTasks({ includeManual: false });
       if (resumed.length > 0) {
         logger.info(`Reconnected! Resuming ${resumed.length} unfinished task(s).`);
       }
@@ -205,7 +206,7 @@ async function createApplication(customConfig = null) {
 
   connectionManager.on('disconnected', () => {
     experienceBrain.detachBot();
-    taskManager.pauseCurrentTask('Server connection lost; waiting to reconnect.');
+    taskManager.pauseCurrentTask('Server connection lost; waiting to reconnect.', { resumeOnReconnect: true });
   });
 
   connectionManager.on('survival_emergency', async (survival) => {
@@ -266,6 +267,7 @@ async function createApplication(customConfig = null) {
       openrouter,
       memoryManager,
       chatHandler,
+      registry,
     });
   }
 

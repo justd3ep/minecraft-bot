@@ -38,6 +38,7 @@ class TerminalPrompt {
 
     this.rl = null;
     this.started = false;
+    this._handlingLine = false;
     this._boundListeners = [];
   }
 
@@ -63,10 +64,13 @@ class TerminalPrompt {
         return;
       }
 
+      this._handlingLine = true;
       try {
         await this.handleLine(line);
       } catch (err) {
         this.printLine(`[terminal] Error: ${err.message}`);
+      } finally {
+        this._handlingLine = false;
       }
 
       if (this.started && this.rl) {
@@ -107,7 +111,9 @@ class TerminalPrompt {
       readline.clearLine(this.output, 0);
       readline.cursorTo(this.output, 0);
       this.output.write(`${text}\n`);
-      this.rl.prompt(true);
+      if (!this._handlingLine) {
+        this.rl.prompt(true);
+      }
     } else {
       this.output.write(`${text}\n`);
     }
@@ -222,7 +228,7 @@ class TerminalPrompt {
       this.printLine(
         [
           'Terminal Commands:',
-          '  <any instruction>   Give the AI a gameplay task (or ask a question / chat naturally)',
+          '  <any instruction>   Give the AI an autonomous task (companion chat stays in Minecraft chat)',
           '  /chat <message>     Chat conversationally with the AI without stopping the active task',
           '  /status             Show connection, position, health, hunger, and active task',
           '  /inv                Show bot inventory & equipped items',
@@ -560,11 +566,11 @@ class TerminalPrompt {
       return { handled: false, command: 'unknown' };
     }
 
-    // Route through ChatHandler: conversational turns reply without stopping active tasks;
-    // actionable gameplay objectives preempt & run in TaskManager.
+    // Terminal bare lines always run as autonomous objectives (companion chat is restricted to Minecraft chat unless /chat is explicit).
     const res = await this.chatHandler.executeCommand({
       instruction: line,
       requestedBy: 'terminal',
+      mode: 'task',
     });
 
     if (res?.mode === 'chat_reply') {

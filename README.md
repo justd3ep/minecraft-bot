@@ -42,6 +42,18 @@
    ```
    (Or run `npm run cli` to force terminal-only mode with the web dashboard disabled.)
 
+## Creative building
+
+The bot reads its actual server game mode on each task. In creative mode, blueprints, schematic builds, repairs and single-block placements select required items from the creative catalog automatically, even with an empty inventory. `equip_item` can also select missing equipment; `creative_get_item` explicitly selects another item. Keep one empty inventory slot for building material selection. Existing inventory is preserved.
+
+Creative clearing (`mine_block`, `excavate_pattern`, `edit_structure`) needs no mining tools or harvest tiers and uses flight for access. The bot switches away from held weapons/debug sticks that prevent creative breaking. Destruction is verified from world blocks; it is not resource collection. `collect_blocks` directs creative tasks to item selection or intentional clearing instead of destroying resources while waiting for nonexistent drops. Block protection and configured break permissions still apply.
+
+`move_to` uses flight in creative, and builders automatically fly within reach of elevated targets. Flight checks loaded chunks and player collision space, detours around obstacles, and stops advancing when cancelled. The bot hovers after flight; switching to survival restores normal gravity and survival material requirements. Creative tasks skip resource gathering and hunger/health emergency routines.
+
+Schematic inspection defaults to `mode="auto"`, selecting creative or strict survival behavior from the current game mode. Creative construction still uses player placement: adjacent support, protection rules, size limits, and server block confirmation apply. Exact directional states are verified; unsupported NBT/entity data cannot be reproduced. Failed placements remain incomplete. This is not WorldEdit or a server-command bypass.
+
+These controls use the [Mineflayer creative inventory and flight APIs](https://github.com/PrismarineJS/mineflayer/blob/master/docs/api.md#botcreative), with bounded movement and cancellation checks. Restart the bot after updating the code; no extra creative `.env` toggle is required.
+
 ## Aternos Notes
 
 - In Aternos **Options**, turn on **Cracked** so offline authentication works without a Microsoft account.
@@ -86,6 +98,10 @@ Any new prompt you type immediately cancels and replaces whatever task is curren
 ## In-Game Chat Commands
 
 Players listed in `AUTHORIZED_PLAYERS` (or anyone if `ALLOW_ALL_PLAYERS=true`) can command the bot in-game using its prefix or `/msg`:
+
+Authorization controls **who** can give tasks. Public commands still need to address the bot: `@<MC_USERNAME> build a tower` or `<MC_USERNAME>, build a tower`. For example, with `MC_USERNAME=suzuu`, use `@suzuu build a tower` or `/msg suzuu build a tower`. The current bot name works even if `BOT_CHAT_PREFIX` is a custom or old alias. Plain public text such as `build a tower` is ignored outside explicitly addressed commands. Conversational follow-ups do not authorize new gameplay tasks.
+
+Restart after editing `.env`; the terminal prints the loaded authorized players and command syntax on connection. It also logs accepted in-game tasks, unauthorized requests and ignored unaddressed directives. `CHAT_ANNOUNCE_TASKS=false` suppresses public task announcements; terminal acceptance logs still appear. Modern player chat uses sender UUID metadata when available, with legacy chat/whisper support and duplicate-event suppression.
 
 - `@AI_Bot follow me` / `@AI_Bot come to me` / `@AI_Bot stop following`
 - `@AI_Bot collect 64 oak logs`
@@ -135,6 +151,14 @@ If you want a browser UI for live inventory, logs, model switching, and chat:
 
 ## Project Layout
 
+Keep external generator code in `src/builder/vendor/`, local plans in `schematics/`, and editable playbooks in `skills/`. The bot loads JavaScript directly. Java mod binaries and decompiler files are unnecessary at runtime. Learned skills and SQLite state live under `data/`.
+
+### Building workflow
+
+The tools in `src/tools/schematics.js` inspect the site and hold the plan. The blueprint engine executes supported placements using `src/builder/autobuild-policy.js`. Creative inventory and flight share `src/bot/creative.js`. The compatibility helpers in `src/utils/creative.js` retain requested stacks for other tools.
+
+AutoBuild-inspired pacing defaults to a 50 ms delay after placement and a 150-second batch budget. Adjust `BUILD_PLACEMENT_DELAY_MS` and `BUILD_BATCH_DURATION_MS` in your environment. Continue an advancing batch with the same plan ID. For a paused batch, check `pauseReason`, `stateIssues`, and missing materials first. A partial request may return `ok: true` for progress. Only `complete: true` confirms the full schematic.
+
 ```text
 src/
 ├── index.js                 # Main entry & lifecycle wiring
@@ -174,7 +198,7 @@ npm run test:objective
 | `unsupported protocol version: 26.4` | Mineflayer supports up to `26.1`. Run Paper `26.4` with ViaVersion + ViaBackwards on Aternos and set `MC_VERSION=26.1`. |
 | `Invalid credentials` / verify username failed | Enable **Cracked** in Aternos **Options** and restart the server. |
 | `ECONNREFUSED` / `ETIMEDOUT` | Make sure the Aternos server is **Online** and `MC_HOST` / `MC_PORT` match the **Connect** address. |
-| Bot ignores your in-game chat | Add your exact Minecraft username to `AUTHORIZED_PLAYERS` in `.env`. |
+| Bot ignores your in-game chat | Add your login username to `AUTHORIZED_PLAYERS`, restart, then use `@<MC_USERNAME> <goal>` or `/msg <MC_USERNAME> <goal>`. Check terminal logs for loaded authorization and ignored/accepted messages. |
 | OpenRouter `400 Provider returned error` | Some free/third-party providers fail occasionally or reject certain models; `/rerun` retries cleanly, or switch `OPENROUTER_MODEL` with `/model <id>`. |
 | `INSUFFICIENT_CREDITS` (402) | Add OpenRouter credits or switch to a `:free` tool-capable model in `.env` or via `/model`. |
 | `better-sqlite3` native error on another OS | Use Node 20/22 LTS and run `npm rebuild better-sqlite3`. |

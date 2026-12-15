@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const EventEmitter = require('events');
-const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObjective } = require('../ai/objective');
+const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObjective, isUndoBuildObjective } = require('../ai/objective');
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'please', 'now',
@@ -59,6 +59,7 @@ const GATHER_ALIASES = {
   cobblestone: ['cobblestone', 'cobbled_deepslate'],
   log: ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log'],
   logs: ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log'],
+  wood_log: ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log'],
   wood: ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log', 'oak_planks'],
   planks: ['oak_planks', 'birch_planks', 'spruce_planks', 'jungle_planks', 'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks'],
 };
@@ -228,7 +229,7 @@ function parseGoalSpec(instruction) {
 
   if (target.endsWith('s') && !GATHER_ALIASES[target] && !target.endsWith('boots') && !target.endsWith('leggings') && !target.endsWith('shears') && !target.endsWith('stairs') && !target.endsWith('planks') && target.length > 3) {
     const singular = target.slice(0, -1);
-    if (!GATHER_ALIASES[singular]) target = singular;
+    target = singular;
   }
 
   let aliases = target ? (GATHER_ALIASES[target] || [target]) : [];
@@ -271,7 +272,8 @@ class VoyagerCritic {
   evaluate(task, { strictQuantity = false } = {}) {
     const history = Array.isArray(task?._toolHistory) ? task._toolHistory : [];
     const goalSpec = parseGoalSpec(task?.instruction || '');
-    const actionTools = history.filter((t) => t.ok && !READ_ONLY_TOOLS.has(t.name));
+    const actionTools = history.filter((t) => t.ok && !READ_ONLY_TOOLS.has(t.name) &&
+      !(t.name === 'rollback_structure_edits' && t.args?.previewOnly === true));
 
     const startInv = task?._startSnapshot?.inventoryCounts || {};
     const endInv = task?._endSnapshot?.inventoryCounts || {};
@@ -300,6 +302,18 @@ class VoyagerCritic {
         deltas,
         verifiedSteps: [],
       };
+    }
+
+    if (isUndoBuildObjective(task?.instruction)) {
+      const rollback = [...history].reverse().find(t => t.name === 'rollback_structure_edits' && t.args?.previewOnly !== true);
+      if (!rollback?.ok || rollback.summary?.failedCount !== 0 ||
+          rollback.summary?.restoredCount !== rollback.summary?.totalChanges ||
+          !(rollback.summary?.totalChanges > 0)) {
+        return {
+          success: false, safe: !harmful, score: 0, partialDeficit: false,
+          critique: 'Undo has no fully verified rollback result.', goalSpec, deltas, verifiedSteps: [],
+        };
+      }
     }
 
     if (task?.status === 'failed' || task?.status === 'cancelled') {
@@ -336,11 +350,9 @@ class VoyagerCritic {
       }
     }
 
-    const achievedCount = Math.max(invGainForTarget, toolReportedForTarget);
-    const hasPartialFlag = actionTools.some((t) => t.summary?.partial === true);
-
+    const achievedCount = strictQuantity ? invGainForTarget : Math.max(invGainForTarget, toolReportedForTarget);
     if (goalSpec.count != null && goalSpec.count > 1 && ['gather', 'craft', 'smelt'].includes(goalSpec.kind)) {
-      if (achievedCount > 0 && achievedCount < goalSpec.count) {
+      if (achievedCount < goalSpec.count) {
         const remaining = goalSpec.count - achievedCount;
         return {
           success: false,
@@ -348,19 +360,7 @@ class VoyagerCritic {
           score: Number((achievedCount / goalSpec.count).toFixed(2)),
           partialDeficit: true,
           remainingCount: remaining,
-          critique: `Only obtained ${achievedCount}/${goalSpec.count} ${goalSpec.target} (${remaining} remaining). Continue collecting/crafting or explore nearby to finish the full target.`,
-          goalSpec,
-          deltas,
-          verifiedSteps: [],
-        };
-      }
-      if (strictQuantity && achievedCount === 0 && actionTools.length > 0 && Object.keys(deltas).length === 0) {
-        return {
-          success: false,
-          safe: !harmful,
-          score: 0,
-          partialDeficit: hasPartialFlag,
-          critique: `Expected ${goalSpec.count} ${goalSpec.target}, but observed zero gained items after running tools.`,
+          critique: `Inventory confirms ${achievedCount}/${goalSpec.count} ${goalSpec.target} (${remaining} remaining). Tool reports claimed ${toolReportedForTarget}; continue or explain where the items went.`,
           goalSpec,
           deltas,
           verifiedSteps: [],
@@ -370,7 +370,11 @@ class VoyagerCritic {
 
     // 3. Guard read-only completion on clear action gameplay tasks
     const isQuestion = /^(what|where|check|list|status|inv|how many|tell|show|who)\b/i.test(String(task?.instruction || '').trim());
-    if (!isQuestion && isGameplayObjective(task?.instruction || '') && actionTools.length === 0 && Object.keys(deltas).length === 0) {
+    const structureVerified = Boolean(getTaskStructureObjective(task) && !structureIssue &&
+      (task?.progress?.buildVerification || task?.progress?.additionVerification?.complete ||
+        (task?.progress?.constructionChanged && task?.progress?.structureVerification?.isIntact)));
+    if (!isQuestion && isGameplayObjective(task?.instruction || '') && !structureVerified &&
+        actionTools.length === 0 && Object.keys(deltas).length === 0) {
       return {
         success: false,
         safe: !harmful,
@@ -435,16 +439,17 @@ class VoyagerLearner extends EventEmitter {
     if (!this.enabled || !this.criticRetryEnabled || this.closed || !this.db?.open) {
       return { verified: true, retrySuggested: false };
     }
-    const evalResult = this.critic.evaluate(task, { strictQuantity: false });
-    if (!evalResult.success && evalResult.partialDeficit) {
+    const { verifyTaskCompletion } = require('../planning/completion-verifier');
+    const verdict = verifyTaskCompletion(task, { strictQuantity: true });
+    if (!verdict.verified) {
       return {
         verified: false,
-        retrySuggested: true,
-        critique: evalResult.critique,
-        remainingCount: evalResult.remainingCount,
+        retrySuggested: Boolean(verdict.retrySuggested),
+        critique: verdict.critique,
+        remainingCount: verdict.remainingCount ?? undefined,
       };
     }
-    return { verified: true, retrySuggested: false, critique: evalResult.critique || '' };
+    return { verified: true, retrySuggested: false, critique: verdict.critique || '' };
   }
 
   /**
@@ -464,8 +469,9 @@ class VoyagerLearner extends EventEmitter {
     let savedSkill = null;
     if (isVerifiedSuccess && strictVerdict.verifiedSteps.length > 0) {
       savedSkill = this._upsertSkill(task, strictVerdict, { reward, durationMs });
-    } else if (!strictVerdict.success && strictVerdict.goalSpec?.kind && strictVerdict.goalSpec?.target) {
-      // Increment fail_count if an existing skill ran and failed
+    } else if (!strictVerdict.success || task.status === 'failed') {
+      // Existing skills need failure evidence even when a goal parser cannot
+      // extract an item target, as with many building objectives.
       const candidateName = normalizeSkillName(task.instruction, strictVerdict.goalSpec);
       this.db
         .prepare('UPDATE voyager_skills SET fail_count = fail_count + 1 WHERE scope = ? AND skill_name = ?')
@@ -682,21 +688,25 @@ class VoyagerLearner extends EventEmitter {
       for (const tok of queryTokens) {
         if (text.includes(tok)) overlap += 1;
       }
-      const reliability = row.success_count / Math.max(1, row.success_count + row.fail_count);
+      // A single successful run is weak evidence. Smooth the estimate and
+      // stop recommending skills after repeated unsuccessful attempts.
+      const reliability = (row.success_count + 1) / (row.success_count + row.fail_count + 2);
       const score = overlap * 3 + reliability * 2 + row.critic_score + Math.min(2, row.version * 0.5);
-      return { row, score };
+      return { row, score, reliability };
     });
 
     return scored
+      .filter(({ row, reliability }) => row.fail_count < 3 || reliability >= 0.35)
       .sort((a, b) => b.score - a.score)
       .slice(0, limit)
-      .map(({ row }) => ({
+      .map(({ row, reliability }) => ({
         name: row.skill_name,
         version: row.version,
         description: row.description,
         criticScore: row.critic_score,
         successCount: row.success_count,
         failCount: row.fail_count,
+        reliability: Number(reliability.toFixed(3)),
         preconditions: JSON.parse(row.preconditions_json || '{}'),
         steps: JSON.parse(row.steps_json || '[]'),
       }));

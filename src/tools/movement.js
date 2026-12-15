@@ -5,6 +5,8 @@ const { goals } = require('mineflayer-pathfinder');
 const { checkNavigationSafety } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
+const { isCreative, flyTo } = require('../bot/creative');
+const { runWithMovementLock } = require('../planning/movement-arbiter');
 
 const botExploreMemory = new WeakMap();
 
@@ -47,8 +49,9 @@ async function tryOpenAdjacentClosedDoor(bot, activatedDoors) {
     const blk = bot.blockAt(pos);
     const name = String(blk?.name || '');
     if (!name || name.includes('iron')) continue;
-    if (name.includes('door') || name.includes('fence_gate') || name.includes('trapdoor')) {
-      if (blk._properties && blk._properties.open === true) continue;
+    if (name.endsWith('_door') || name.endsWith('_fence_gate')) {
+      const liveOpen = blk.getProperties?.()?.open ?? blk._properties?.open;
+      if (liveOpen === true) continue;
       activatedDoors.add(key);
       try {
         await bot.activateBlock(blk);
@@ -61,7 +64,11 @@ async function tryOpenAdjacentClosedDoor(bot, activatedDoors) {
   return false;
 }
 
-async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal } = {}) {
+async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal, owner = 'navigation', priority = 50 } = {}) {
+  return runWithMovementLock(bot, owner, priority, () => _navigateWithRecoveryInner(bot, goal, { timeoutMs, abortSignal }));
+}
+
+async function _navigateWithRecoveryInner(bot, goal, { timeoutMs = 35000, abortSignal } = {}) {
   let lastPos = bot.entity.position.clone();
   let stuckChecks = 0;
   const activatedDoors = new Set();
@@ -74,8 +81,8 @@ async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
       if (stuckTimer) clearInterval(stuckTimer);
-      bot.removeListener('goal_reached', onGoalReached);
-      bot.removeListener('path_update', onPathUpdate);
+      bot.removeListener?.('goal_reached', onGoalReached);
+      bot.removeListener?.('path_update', onPathUpdate);
       if (typeof bot.setControlState === 'function') {
         try {
           bot.setControlState('jump', false);
@@ -124,7 +131,7 @@ async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal 
       if (finished || !bot.entity) return;
       const moved = bot.entity.position.distanceTo(lastPos);
       lastPos = bot.entity.position.clone();
-      if (moved < 0.35 && bot.pathfinder.isMoving()) {
+      if (moved < 0.35 && bot.pathfinder?.isMoving?.()) {
         stuckChecks += 1;
         if (stuckChecks === 1) {
           void tryOpenAdjacentClosedDoor(bot, activatedDoors);
@@ -141,6 +148,21 @@ async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal 
       }
     }, 3000);
 
+    if (typeof bot.on !== 'function' || typeof bot.removeListener !== 'function') {
+      if (abortSignal) {
+        if (abortSignal.aborted) {
+          onAbort();
+          return;
+        }
+        abortSignal.addEventListener('abort', onAbort, { once: true });
+      }
+      Promise.resolve(bot.pathfinder.goto(goal)).then(
+        () => succeed(),
+        (err) => fail(err?.code || 'NO_PATH', err?.message || 'Navigation failed.')
+      );
+      return;
+    }
+
     bot.on('goal_reached', onGoalReached);
     bot.on('path_update', onPathUpdate);
     if (abortSignal) {
@@ -155,12 +177,142 @@ async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal 
   });
 }
 
+async function moveCreativeSafely(bot, target, { range = 1.5, timeoutMs = 25000, abortSignal = null, maxDistance = 250 } = {}) {
+  const base = target.offset ? target : new Vec3(target.x, target.y, target.z);
+  const tryPoints = [
+    base,
+    base.offset(0.5, 0, 0.5),
+    base.offset(0.5, 1, 0.5),
+    base.offset(0.5, 2, 0.5),
+  ];
+  const r = Math.min(2, Math.max(0, Math.floor(range)));
+  if (r >= 1) {
+    tryPoints.push(
+      base.offset(1.5, 0, 0.5),
+      base.offset(-0.5, 0, 0.5),
+      base.offset(0.5, 0, 1.5),
+      base.offset(0.5, 0, -0.5)
+    );
+  }
+  let lastErr = null;
+  for (const pt of tryPoints) {
+    if (abortSignal?.aborted) break;
+    try {
+      await flyTo(bot, pt, { abortSignal, timeoutMs, maxDistance });
+      return;
+    } catch (err) {
+      if (err.code !== 'FLIGHT_BLOCKED' && err.code !== 'FLIGHT_NOT_VERIFIED') throw err;
+      lastErr = err;
+    }
+  }
+  if (typeof bot.pathfinder?.goto === 'function') {
+    try {
+      await navigateWithRecovery(bot, new goals.GoalNear(base.x, base.y, base.z, Math.max(1, range)), {
+        timeoutMs: Math.min(10000, timeoutMs),
+        abortSignal,
+      });
+      return;
+    } catch (_navErr) {
+      // Throw original flight blocker below
+    }
+  }
+  throw lastErr;
+}
+
+async function travelToPosition(bot, target, { arriveRange = 3, config = {}, abortSignal = null, label = 'destination' } = {}) {
+  const startPos = bot.entity.position.clone();
+  const totalDist = startPos.distanceTo(target);
+  const maxTotalDist = Math.max(250, (config?.safety?.maxNavigationDistance || 250) * 4);
+  if (totalDist > maxTotalDist) {
+    return {
+      ok: false,
+      errorCode: 'NAVIGATION_BLOCKED',
+      error: `Target "${label}" is ${totalDist.toFixed(1)} blocks away, exceeding max travel range (${maxTotalDist}).`,
+    };
+  }
+
+  if (isCreative(bot)) {
+    await moveCreativeSafely(bot, target.offset ? target.offset(0.5, 1, 0.5) : new Vec3(target.x + 0.5, target.y + 1, target.z + 0.5), {
+      range: arriveRange,
+      abortSignal,
+      timeoutMs: config?.safety?.toolExecutionTimeoutMs || 25000,
+      maxDistance: maxTotalDist,
+    });
+    return { ok: true, legsCompleted: 1 };
+  }
+
+  // Travel in safe ~40-block legs so long exploration trips never timeout or hit single-hop limits
+  const legSize = 40;
+  const perLegTimeout = Math.min(config?.safety?.toolExecutionTimeoutMs || 35000, 22000);
+  let legsCompleted = 0;
+
+  for (let leg = 0; leg < 20; leg++) {
+    if (abortSignal?.aborted) {
+      throw Object.assign(new Error('Navigation cancelled.'), { code: 'CANCELLED' });
+    }
+    const cur = bot.entity.position.clone();
+    const remDist = cur.distanceTo(target);
+    if (remDist <= arriveRange) break;
+
+    if (remDist <= legSize) {
+      const safety = checkNavigationSafety(bot, target, config);
+      if (!safety.allowed) {
+        return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
+      }
+      await navigateWithRecovery(bot, new goals.GoalNear(target.x, target.y, target.z, Math.min(arriveRange, 3)), {
+        timeoutMs: perLegTimeout,
+        abortSignal,
+      });
+      legsCompleted += 1;
+      break;
+    }
+
+    const dirX = (target.x - cur.x) / remDist;
+    const dirZ = (target.z - cur.z) / remDist;
+    const baseAng = Math.atan2(dirZ, dirX);
+    const tryAngles = [baseAng, baseAng + Math.PI / 4, baseAng - Math.PI / 4];
+
+    let moved = false;
+    let lastErr = null;
+    for (const ang of tryAngles) {
+      const wx = Math.round(cur.x + Math.cos(ang) * legSize);
+      const wz = Math.round(cur.z + Math.sin(ang) * legSize);
+      const wy = Number.isFinite(cur.y) ? cur.y : target.y;
+      const wp = new Vec3(wx, wy, wz);
+      const safety = checkNavigationSafety(bot, wp, config);
+      if (!safety.allowed) continue;
+      try {
+        await navigateWithRecovery(bot, new goals.GoalNearXZ(wx, wz, 4), {
+          timeoutMs: perLegTimeout,
+          abortSignal,
+        });
+        moved = true;
+        legsCompleted += 1;
+        break;
+      } catch (err) {
+        lastErr = err;
+        if (err.code === 'CANCELLED') throw err;
+      }
+    }
+    if (!moved) {
+      if (lastErr) throw lastErr;
+      return {
+        ok: false,
+        errorCode: 'NAVIGATION_BLOCKED',
+        error: `Could not navigate back toward "${label}" from (${Math.round(cur.x)}, ${Math.round(cur.y)}, ${Math.round(cur.z)}).`,
+      };
+    }
+  }
+
+  return { ok: true, legsCompleted };
+}
+
 function createMovementTools({ config, memoryManager }) {
   return [
     {
       name: 'move_to',
       category: 'movement',
-      description: 'Walk/navigate safely to coordinates (x, y, z) within range using mineflayer-pathfinder.',
+      description: 'Navigate to coordinates (x, y, z). Uses collision-checked flight in creative mode, ground pathfinding in survival.',
       parameters: {
         type: 'object',
         properties: {
@@ -189,10 +341,19 @@ function createMovementTools({ config, memoryManager }) {
           ? new goals.GoalBlock(Math.floor(x), Math.floor(y), Math.floor(z))
           : new goals.GoalNear(x, y, z, range);
 
-        await navigateWithRecovery(bot, goal, {
-          timeoutMs: config.safety.toolExecutionTimeoutMs,
-          abortSignal,
-        });
+        if (isCreative(bot)) {
+          await moveCreativeSafely(bot, target, {
+            range,
+            timeoutMs: config.safety.toolExecutionTimeoutMs,
+            abortSignal,
+            maxDistance: config.safety.maxNavigationDistance,
+          });
+        } else {
+          await navigateWithRecovery(bot, goal, {
+            timeoutMs: config.safety.toolExecutionTimeoutMs,
+            abortSignal,
+          });
+        }
 
         const pos = bot.entity.position;
         return {
@@ -598,7 +759,11 @@ function createMovementTools({ config, memoryManager }) {
       async execute({ locationName = 'base' }, { bot, abortSignal }) {
         let loc = memoryManager ? memoryManager.getLocation(locationName) : null;
         if (!loc && memoryManager && String(locationName).toLowerCase() === 'base') {
-          loc = memoryManager.getLocation('fit_base') || memoryManager.getLocation('base_candidate');
+          const active = memoryManager.getActiveBuildSite?.(bot.game?.dimension || 'overworld');
+          loc =
+            (active?.origin ? { name: active.blueprintName || 'active_build', ...active.origin } : null) ||
+            memoryManager.getLocation('fit_base') ||
+            memoryManager.getLocation('base_candidate');
         }
         if (!loc) {
           return {
@@ -609,84 +774,19 @@ function createMovementTools({ config, memoryManager }) {
         }
 
         const target = new Vec3(loc.x, loc.y, loc.z);
-        const startPos = bot.entity.position.clone();
-        const totalDist = startPos.distanceTo(target);
-        const maxTotalDist = Math.max(250, (config.safety.maxNavigationDistance || 250) * 4);
-        if (totalDist > maxTotalDist) {
-          return {
-            ok: false,
-            errorCode: 'NAVIGATION_BLOCKED',
-            error: `Saved base "${loc.name}" is ${totalDist.toFixed(1)} blocks away, exceeding max return range (${maxTotalDist}).`,
-          };
-        }
-
-        // Travel back in safe ~40-block legs so long exploration trips never timeout or hit single-hop limit
-        const legSize = 40;
-        const perLegTimeout = Math.min(config.safety.toolExecutionTimeoutMs || 35000, 22000);
-        let legsCompleted = 0;
-
-        for (let leg = 0; leg < 20; leg++) {
-          if (abortSignal?.aborted) {
-            throw Object.assign(new Error('Navigation cancelled.'), { code: 'CANCELLED' });
-          }
-          const cur = bot.entity.position.clone();
-          const remDist = cur.distanceTo(target);
-          if (remDist <= 3) break;
-
-          if (remDist <= legSize) {
-            const safety = checkNavigationSafety(bot, target, config);
-            if (!safety.allowed) {
-              return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
-            }
-            await navigateWithRecovery(bot, new goals.GoalNear(loc.x, loc.y, loc.z, 2), {
-              timeoutMs: perLegTimeout,
-              abortSignal,
-            });
-            legsCompleted += 1;
-            break;
-          }
-
-          const dirX = (target.x - cur.x) / remDist;
-          const dirZ = (target.z - cur.z) / remDist;
-          const baseAng = Math.atan2(dirZ, dirX);
-          const tryAngles = [baseAng, baseAng + Math.PI / 4, baseAng - Math.PI / 4];
-
-          let moved = false;
-          let lastErr = null;
-          for (const ang of tryAngles) {
-            const wx = Math.round(cur.x + Math.cos(ang) * legSize);
-            const wz = Math.round(cur.z + Math.sin(ang) * legSize);
-            const wp = new Vec3(wx, cur.y, wz);
-            const safety = checkNavigationSafety(bot, wp, config);
-            if (!safety.allowed) continue;
-            try {
-              await navigateWithRecovery(bot, new goals.GoalNearXZ(wx, wz, 4), {
-                timeoutMs: perLegTimeout,
-                abortSignal,
-              });
-              moved = true;
-              legsCompleted += 1;
-              break;
-            } catch (err) {
-              lastErr = err;
-              if (err.code === 'CANCELLED') throw err;
-            }
-          }
-          if (!moved) {
-            if (lastErr) throw lastErr;
-            return {
-              ok: false,
-              errorCode: 'NAVIGATION_BLOCKED',
-              error: `Could not navigate back toward "${loc.name}" from (${Math.round(cur.x)}, ${Math.round(cur.y)}, ${Math.round(cur.z)}).`,
-            };
-          }
-        }
+        const travel = await travelToPosition(bot, target, {
+          arriveRange: 3,
+          config,
+          abortSignal,
+          label: loc.name || locationName,
+        });
+        if (!travel.ok) return travel;
 
         const pos = bot.entity.position;
         return {
           ok: true,
           locationName: loc.name,
-          legsCompleted,
+          legsCompleted: travel.legsCompleted,
           arrivedAt: {
             x: Math.round(pos.x * 100) / 100,
             y: Math.round(pos.y * 100) / 100,
@@ -778,4 +878,5 @@ function createMovementTools({ config, memoryManager }) {
 module.exports = {
   createMovementTools,
   navigateWithRecovery,
+  travelToPosition,
 };

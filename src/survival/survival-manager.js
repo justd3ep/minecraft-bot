@@ -1,8 +1,10 @@
 'use strict';
 
 const { evaluateSurvivalState } = require('../utils/safety');
+const { isNonSurvivalMode } = require('../utils/creative');
 const { findBestFoodInInventory } = require('../bot/events');
 const { equipBestWeaponAndShield } = require('../tools/combat');
+const { acquireMovement, releaseMovement } = require('../planning/movement-arbiter');
 
 /**
  * Dedicated critical-health & survival manager:
@@ -31,6 +33,7 @@ class SurvivalManager {
    */
   async handleCriticalHealth(bot, survivalSnapshot = null) {
     if (!bot || !bot.entity) return { ok: false, reason: 'not_spawned' };
+    if (isNonSurvivalMode(bot)) return { ok: true, skipped: true, reason: 'creative_mode' };
 
     const now = Date.now();
     if (this._emergencyRunning || now - this._lastEmergencyAt < 8000) {
@@ -39,6 +42,8 @@ class SurvivalManager {
 
     this._emergencyRunning = true;
     this._lastEmergencyAt = now;
+    acquireMovement(bot, 'survival', 100);
+    const interruptedTask = await this.taskManager?.beginEmergency?.();
 
     try {
       const survival = survivalSnapshot || evaluateSurvivalState(bot, this.config);
@@ -120,6 +125,9 @@ class SurvivalManager {
 
       return { ok: true, action: hasImmediateHostiles ? 'fled_only' : 'no_food_found' };
     } finally {
+      releaseMovement(bot, 'survival');
+      const safe = Boolean(bot?.entity) && !evaluateSurvivalState(bot, this.config).isCriticalHealth;
+      this.taskManager?.endEmergency?.(interruptedTask, { safe });
       this._emergencyRunning = false;
     }
   }
@@ -129,6 +137,7 @@ class SurvivalManager {
    */
   async handleAttacked(bot, { attacker } = {}) {
     if (!bot || !bot.entity || !this.config.safety.autoDefendEnabled) return;
+    if (isNonSurvivalMode(bot)) return { ok: true, skipped: true, reason: 'creative_mode' };
     if (this._emergencyRunning || bot.pvp?.target) return;
 
     const survival = evaluateSurvivalState(bot, this.config);

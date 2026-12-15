@@ -4,6 +4,9 @@ const { pathfinder, Movements } = require('mineflayer-pathfinder');
 const { plugin: collectBlock } = require('mineflayer-collectblock');
 const { plugin: pvp } = require('mineflayer-pvp');
 const { plugin: toolPlugin } = require('mineflayer-tool');
+const { isCreative } = require('./creative');
+
+const modeMovementListeners = new WeakMap();
 
 /**
  * Load required Mineflayer plugins onto the bot instance.
@@ -82,6 +85,27 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
       return check.protected ? 1000 : 0;
     });
   }
+
+  const survivalScaffolding = [...movements.scafoldingBlocks];
+  const applyMode = () => {
+    const creative = isCreative(bot);
+    movements.canDig = !creative && Boolean(config?.safety?.allowBlockBreaking ?? true);
+    movements.allow1by1towers = !creative;
+    movements.scafoldingBlocks = creative ? [] : [...survivalScaffolding];
+    if (creative) {
+      const active = bot.pathfinder.movements;
+      if (active) {
+        active.canDig = false;
+        active.allow1by1towers = false;
+        active.scafoldingBlocks = [];
+      }
+    }
+  };
+  applyMode();
+  const previousModeListener = modeMovementListeners.get(bot);
+  if (previousModeListener) bot.removeListener?.('game', previousModeListener);
+  bot.on?.('game', applyMode);
+  modeMovementListeners.set(bot, applyMode);
 
   bot.pathfinder.setMovements(movements);
   bot.pathfinder.thinkTimeout = 2000;

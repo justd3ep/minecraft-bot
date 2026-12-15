@@ -2,6 +2,7 @@
 
 const { normalizeMinecraftName } = require('../utils/validation');
 const { checkDropPermission } = require('../utils/safety');
+const { isCreative, ensureBuildItem, capabilities } = require('../bot/creative');
 
 const EQUIPMENT_SLOT_INDEX = {
   head: 5,
@@ -148,6 +149,24 @@ function resolveGroupDestinations(alias) {
 function createInventoryTools({ config }) {
   return [
     {
+      name: 'creative_get_item',
+      category: 'crafting',
+      description: 'In server-confirmed creative mode, select a stack of any valid item without gathering, crafting, commands or operator permissions. Building tools do this automatically.',
+      parameters: {
+        type: 'object',
+        properties: { itemName: { type: 'string' } },
+        required: ['itemName'],
+        additionalProperties: false,
+      },
+      async execute({ itemName }, { bot, abortSignal }) {
+        if (!isCreative(bot)) {
+          return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'This tool requires creative mode.' };
+        }
+        const item = await ensureBuildItem(bot, itemName, { abortSignal });
+        return { ok: true, item: item.name, count: item.count, source: 'creative_inventory' };
+      },
+    },
+    {
       name: 'get_inventory',
       category: 'perception',
       description: 'Read the bot inventory: item counts, free slots, full status, and equipped gear (hand, off-hand, head, torso, legs, feet).',
@@ -165,6 +184,7 @@ function createInventoryTools({ config }) {
           ...summary,
           equipped,
           equippedCounts,
+          capabilities: capabilities(bot),
         };
       },
     },
@@ -189,7 +209,7 @@ function createInventoryTools({ config }) {
         required: ['itemName'],
         additionalProperties: false,
       },
-      async execute({ itemName, destination = 'hand' }, { bot }) {
+      async execute({ itemName, destination = 'hand' }, { bot, abortSignal }) {
         const target = normalizeMinecraftName(itemName);
         const currentSlots = getEquippedSlots(bot);
         const destKey = destination === 'off-hand' ? 'offHand' : destination;
@@ -215,6 +235,10 @@ function createInventoryTools({ config }) {
               (i) => normalizeMinecraftName(i.name) === target
             );
           }
+        }
+
+        if (!item && isCreative(bot)) {
+          item = await ensureBuildItem(bot, target, { abortSignal });
         }
 
         if (!item) {

@@ -11,7 +11,7 @@ priority: 2
 
 1. **Where worn gear appears:** Worn armor (`head`, `torso`, `legs`, `feet`) and `offHand` items appear under `equipped` in LIVE PLAYER STATE, NOT inside `inventoryCounts`. Do not claim an item is missing before checking `equipped`.
 2. **Equipping:**
-   - Armor slots: `equip_item(itemName="iron_chestplate", destination="head"|"torso"|"legs"|"feet")`.
+   - Match the item to its slot. `iron_helmet` uses `head`, `iron_chestplate` uses `torso`, `iron_leggings` uses `legs`, and `iron_boots` uses `feet`.
    - Off-hand: `equip_item(itemName="shield"|"totem_of_undying"|"torch", destination="off-hand")`.
    - Prefer higher tiers: `netherite > diamond > iron > chainmail > gold > leather` (`totem_of_undying` over `shield` at critical HP).
 3. **Unequipping & chest storage:**
