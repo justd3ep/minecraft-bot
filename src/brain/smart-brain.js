@@ -1,5 +1,6 @@
 'use strict';
-const { isCreative } = require('../bot/creative');
+
+const { isNonSurvivalMode } = require('../utils/creative');
 
 /**
  * SmartBrainLib-inspired brain runtime for autonomous Mineflayer agents.
@@ -62,7 +63,7 @@ class SmartBrainSchedule {
       name: 'health_threshold',
       priority: 100,
       evaluate: ({ bot }) => {
-        if (isCreative(bot) || bot?.game?.gameMode === 'spectator') return null;
+        if (isNonSurvivalMode(bot)) return null;
         const hp = Number(bot?.health ?? 20);
         for (const item of sorted) {
           if (hp <= item.maxHealth) return item.activity;
@@ -574,9 +575,8 @@ class SmartBrain {
 
   updateCurrentActivity(ctx, now = this.now()) {
     const candidates = new Set([ACTIVITIES.IDLE]);
-    const survivalMode = !isCreative(ctx.bot) && ctx.bot?.game?.gameMode !== 'spectator';
     const scheduled = this.schedule.getScheduledActivity(ctx);
-    if (scheduled && this.activities.has(scheduled) && (survivalMode || ![ACTIVITIES.SURVIVAL, ACTIVITIES.DEFEND].includes(scheduled))) {
+    if (scheduled && this.activities.has(scheduled)) {
       candidates.add(scheduled);
     }
     if (ctx.task) {
@@ -589,18 +589,20 @@ class SmartBrain {
     const hurtBy = this.getMemory(MEMORY_TYPES.HURT_BY_ENTITY);
     const criticalHp = this.config?.safety?.criticalHealthThreshold ?? 5;
 
-    const hasCreeperThreat = immediateThreats.some(
-      (t) => String(t.name || '').toLowerCase() === 'creeper' && t.distance <= 4.5
-    );
-    if (survivalMode && ((this.bot?.health ?? 20) <= criticalHp || hazard?.inLava || hazard?.inFire || hasCreeperThreat)) {
-      if (this.activities.has(ACTIVITIES.SURVIVAL)) {
-        candidates.add(ACTIVITIES.SURVIVAL);
+    if (!isNonSurvivalMode(this.bot)) {
+      const hasCreeperThreat = immediateThreats.some(
+        (t) => String(t.name || '').toLowerCase() === 'creeper' && t.distance <= 4.5
+      );
+      if ((this.bot?.health ?? 20) <= criticalHp || hazard?.inLava || hazard?.inFire || hasCreeperThreat) {
+        if (this.activities.has(ACTIVITIES.SURVIVAL)) {
+          candidates.add(ACTIVITIES.SURVIVAL);
+        }
       }
-    }
 
-    if (survivalMode && (projectiles.length > 0 || hurtBy)) {
-      if (this.activities.has(ACTIVITIES.DEFEND)) {
-        candidates.add(ACTIVITIES.DEFEND);
+      if (projectiles.length > 0 || hurtBy) {
+        if (this.activities.has(ACTIVITIES.DEFEND)) {
+          candidates.add(ACTIVITIES.DEFEND);
+        }
       }
     }
 

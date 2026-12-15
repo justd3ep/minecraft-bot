@@ -7,8 +7,10 @@ enabled: true
 priority: 3
 ---
 
-# Schematic & Procedural Building Guide
+# Building and Resume
 
-1. **Simple houses (default):** Unless schematics are requested, prefer `find_flat_build_site` -> `inspect_build_area` -> `build_blueprint` (`wooden_house`, `shelter`, `cottage`, or `house`, matching wood/stone you already have or can gather nearby).
-2. **Schematics:** Run `find_flat_build_site` + `list_schematics` -> `inspect_schematic(filename, originX, originY, originZ, mode)` -> gather `materials.missing` -> `build_schematic(planId)`. Use `mode="strict"` for `starter-cabin.schem` and `mode="survival_best_effort"` for `tropica-3.schem`; keep the same `planId` to resume.
-3. **Terrain & verify:** Clear minor blocking ground with `edit_structure(op="clear")` only if reported; check `remainingBlocks`, `verifiedCount`, and `failedCount`.
+1. For a new house, choose a site with `find_flat_build_site`, inspect hazards and support with `inspect_build_area`, then use `build_blueprint` or an inspected schematic. Do not overlap an existing structure.
+2. For a schematic, call `list_schematics` -> `inspect_schematic(filename, originX, originY, originZ, mode)` -> gather `materials.missing` -> `build_schematic(planId)`. Keep the same origin and plan ID through pauses or restarts.
+3. Use `strict` mode for simple survival schematics. `survival_best_effort` may leave incorrect orientations or other state issues. Report `stateIssues`, conflicts, missing materials, and unsupported placements instead of declaring success.
+4. If `NO_REFERENCE_BLOCK`, `BUILD_UNREACHABLE`, or `SCHEMATIC_CHANGED` occurs, inspect the reported blocker. Do not clear or move the build to make a retry appear successful. The builder does not guarantee scaffolding or state correction.
+5. Finish only when `complete=true`, `remainingBlocks=0`, `failedCount=0`, and the world verification agrees.

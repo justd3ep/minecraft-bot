@@ -1,7 +1,7 @@
 'use strict';
 
 const { Vec3 } = require('vec3');
-const { BlueprintEngine, isReplaceableGroundCover } = require('./blueprint-engine');
+const { BlueprintEngine, isReplaceableGroundCover, isNaturalSiteObstacle } = require('./blueprint-engine');
 const { matchesBlock } = require('../builder/schematic-library');
 const { executeStructureEdits } = require('./structure-inspector');
 const { clearCreativeTargets } = require('./creative-clear');
@@ -22,7 +22,7 @@ function priorProjectBlocks(project) {
   return blocks;
 }
 
-async function runBlueprint(bot, data, { config, memoryManager, logger, abortSignal, allowedProtectionNames = [], project = null } = {}) {
+async function runBlueprint(bot, data, { config, memoryManager, logger, abortSignal, allowedProtectionNames = [], clearMode = 'none', deadlineAt = null, maxPlacements = null, project = null } = {}) {
   const origin = new Vec3(data.origin.x, data.origin.y, data.origin.z), blueprint = data.blueprint;
   const ignoreProperties = data.mode === 'survival_best_effort';
   const maxBlocks = config?.safety?.maxBuildBlocks || 400;
@@ -44,8 +44,8 @@ async function runBlueprint(bot, data, { config, memoryManager, logger, abortSig
     if (!actual) return { ok: false, complete: false, errorCode: 'CHUNK_NOT_LOADED', error: 'Load the original project site before resuming.', remainingBlocks: missing.length };
     if (actual.boundingBox !== 'empty' && !['air', 'cave_air', 'void_air', 'water'].includes(actual.name) && !isReplaceableGroundCover(actual)) {
       const priorOwnBlock = priorBlocks.get(`${pos.x},${pos.y},${pos.z}`)?.has(actual.name) && !/(?:chest|barrel|furnace|smoker|crafting_table|anvil|_bed|_sign)$/.test(actual.name);
-      const canAutoClear = (isCreative(bot) || data.clearNaturalTerrain === true) &&
-        (isNaturalTerrainBlock(actual.name) || priorOwnBlock) &&
+      const canAutoClear = (clearMode === 'nuke' || ((isCreative(bot) || data.clearNaturalTerrain === true || clearMode === 'terrain') &&
+        (isNaturalTerrainBlock(actual.name) || priorOwnBlock))) &&
         checkBlockBreakPermission(bot, actual, config, memoryManager, { allowedProtectionNames: [ownZone(data), ...allowedProtectionNames] }).allowed;
       if (!canAutoClear) {
         return { ok: false, complete: false, errorCode: 'PROJECT_BLOCK_CONFLICT', error: `Saved design is obstructed by ${actual.name} at ${actual.position}.`, remainingBlocks: missing.length };
@@ -81,7 +81,7 @@ async function runBlueprint(bot, data, { config, memoryManager, logger, abortSig
     }
   }
   return BlueprintEngine.executeBlueprint(bot, origin, blueprint, { config, memoryManager, logger, abortSignal,
-    survivalBestEffort: ignoreProperties, maxPlacements: config?.safety?.projectBatchPlacements || 512 });
+    clearMode, deadlineAt, survivalBestEffort: ignoreProperties, maxPlacements: maxPlacements ?? (config?.safety?.projectBatchPlacements || 512) });
 }
 
 async function runComponent(bot, component, context) {

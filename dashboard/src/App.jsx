@@ -12,6 +12,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Send,
   ShieldAlert,
   Square,
@@ -237,6 +238,13 @@ export default function App() {
               <Square className="h-3.5 w-3.5" /> Stop All
             </button>
             <button
+              onClick={() => postAction('/api/control/undo', null, 'undo')}
+              disabled={busyAction === 'undo'}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" /> Undo Edit
+            </button>
+            <button
               onClick={() => postAction('/api/control/reconnect', null, 'reconnect')}
               disabled={busyAction === 'reconnect'}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 px-3 py-1.5 text-xs font-medium transition disabled:opacity-50"
@@ -416,24 +424,68 @@ export default function App() {
                     </span>
                   </div>
                   <p className="text-sm font-medium mt-1">{activeTask.instruction}</p>
+                  <div className="mt-2 h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-500 transition-all"
+                      style={{ width: `${Math.min(100, state?.worldModel?.checklistPercent ?? 0)}%` }}
+                    />
+                  </div>
+                  <div className="mt-2 grid grid-cols-3 gap-2 text-[11px] text-slate-300" aria-label="Task progress and API usage">
+                    <span>Steps {state?.worldModel?.checklist?.done ?? 0}/{state?.worldModel?.checklist?.total ?? 0} ({state?.worldModel?.checklistPercent ?? 0}%)</span>
+                    <span>AI requests {activeTask.progress?.efficiency?.requests ?? 0}{activeTask.progress?.localBrainUsed ? ' · Local Brain' : ''}</span>
+                    <span>Actions {activeTask.progress?.efficiency?.actionCalls ?? 0}</span>
+                  </div>
+                  {usage?.cooldowns && (usage.cooldowns.openrouter?.active || usage.cooldowns.nous?.active) && (
+                    <p className="mt-1 text-xs text-rose-300">
+                      API Cooldown: {usage.cooldowns.nous?.active ? `Nous ${Math.ceil(usage.cooldowns.nous.remainingMs / 1000)}s` : ''} {usage.cooldowns.openrouter?.active ? `OpenRouter ${Math.ceil(usage.cooldowns.openrouter.remainingMs / 1000)}s` : ''}
+                    </p>
+                  )}
+                  {state?.worldModel?.checklist?.next && <p className="mt-1 text-xs text-sky-300">Next: {state.worldModel.checklist.next}</p>}
+                  {state?.worldModel?.decision && <p className="mt-1 text-xs text-slate-400">Brain: {state.worldModel.decision.action.replaceAll('_', ' ')} · {state.worldModel.decision.reason}</p>}
+                  {state?.worldModel?.activeBuild && <p className="mt-1 text-xs text-amber-300">Saved build site: {state.worldModel.activeBuild.origin?.x}, {state.worldModel.activeBuild.origin?.y}, {state.worldModel.activeBuild.origin?.z}</p>}
                 </div>
 
+                {!!activeTask.progress?.evidence?.length && (
+                  <section className="rounded-xl bg-slate-950/60 p-3 space-y-2" aria-label="Recent tool results">
+                    <h3 className="text-xs font-semibold text-slate-300">Recent tool results</h3>
+                    {activeTask.progress.evidence.slice(-4).reverse().map((event, i) => (
+                      <div key={i} className="text-xs break-words">
+                        <div className="flex justify-between gap-2">
+                          <span className="font-mono">{event.tool}</span>
+                          <span className={event.outcome === 'ok' ? 'text-emerald-300' : event.outcome === 'partial' ? 'text-amber-300' : 'text-rose-300'}>{event.outcome}</span>
+                        </div>
+                        {event.detail && <div className="text-slate-400">{event.detail}</div>}
+                      </div>
+                    ))}
+                  </section>
+                )}
                 <div className="space-y-1.5 max-h-52 overflow-y-auto pr-1">
                   {(activeTask.plan || []).map((step, i) => (
                     <div
-                      key={i}
-                      className={`flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs border ${
+                      key={step.id || i}
+                      className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs border ${
+                        step.parentId ? 'ml-4 ' : ''
+                      }${
                         step.status === 'done'
                           ? 'border-emerald-500/20 bg-emerald-500/5 text-emerald-200'
+                          : step.status === 'failed' ? 'border-rose-500/30 text-rose-300'
+                          : step.status === 'partial' ? 'border-amber-500/30 text-amber-300'
                           : step.status === 'in_progress'
                           ? 'border-sky-500/30 bg-sky-500/10 text-sky-200'
                           : 'border-slate-800 bg-slate-950/40 text-slate-400'
                       }`}
                     >
-                      <span className="font-mono text-[10px] uppercase w-16 shrink-0">
-                        {step.status}
-                      </span>
-                      <span>{step.title}</span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono text-[10px] uppercase w-20 shrink-0">
+                          {step.status}
+                        </span>
+                        <span className="truncate">{step.title}</span>
+                      </div>
+                      {Number.isFinite(step.targetCount) && (
+                        <span className="font-mono text-[10px] shrink-0 text-slate-400">
+                          {step.currentCount ?? 0}/{step.targetCount}
+                        </span>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -452,7 +504,9 @@ export default function App() {
                     key={t.id}
                     className="flex items-center justify-between gap-2 text-xs rounded-lg bg-slate-950/60 px-2.5 py-1.5"
                   >
-                    <span className="truncate">{t.instruction}</span>
+                    <div className="min-w-0"><p className="truncate">{t.instruction}</p>
+                      {t.errorMessage && t.status !== 'completed' && <p className="mt-1 break-words text-amber-300">{t.errorMessage}</p>}
+                    </div>
                     <span
                       className={`shrink-0 font-mono text-[10px] uppercase ${
                         t.status === 'completed'
@@ -551,6 +605,85 @@ export default function App() {
                 <Send className="h-3.5 w-3.5" /> Send
               </button>
             </form>
+          </div>
+        </div>
+
+        {/* Spatial Memory, Saved Structures & Procedural Skills Explorer */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold flex items-center gap-2">
+                <Compass className="h-4 w-4 text-emerald-400" /> Spatial Memory & Structures
+              </h2>
+              <span className="text-xs text-slate-400">
+                {(state?.memory?.typed?.spatial?.structures || []).length} built · {(state?.memory?.chests || []).length} chests
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto text-xs">
+              {(state?.memory?.locations || []).slice(0, 6).map((loc) => (
+                <div key={loc.name} className="rounded-xl border border-slate-800 bg-slate-950/70 p-2.5">
+                  <div className="flex justify-between font-medium text-slate-200">
+                    <span className="truncate">{loc.name}</span>
+                    <span className="text-[10px] text-slate-400 uppercase">{loc.category}</span>
+                  </div>
+                  <div className="font-mono text-[11px] text-sky-300 mt-1">
+                    ({Math.round(loc.x)}, {Math.round(loc.y)}, {Math.round(loc.z)})
+                  </div>
+                </div>
+              ))}
+              {(state?.memory?.typed?.spatial?.structures || []).slice(0, 4).map((st) => (
+                <div key={st.name} className="rounded-xl border border-amber-500/20 bg-amber-500/5 p-2.5">
+                  <div className="font-medium text-amber-200 truncate">{st.blueprint_name}</div>
+                  <div className="font-mono text-[11px] text-slate-300 mt-1">
+                    ({st.origin_x}, {st.origin_y}, {st.origin_z}) · {st.width}x{st.height}x{st.length}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
+          <div className="rounded-2xl border border-slate-800 bg-slate-900/60 p-4 space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold flex items-center gap-2">
+                <Cpu className="h-4 w-4 text-sky-400" /> Learned Procedural Skills
+              </h2>
+              <span className="text-xs text-slate-400">
+                {(state?.memory?.typed?.procedural || []).length} skills · {(state?.memory?.typed?.thoughtProcesses || []).length} cached thoughts
+              </span>
+            </div>
+            {(state?.memory?.typed?.thoughtProcesses || []).length > 0 && (
+              <div className="space-y-1 text-xs">
+                <div className="text-[11px] font-medium text-emerald-300">Local Brain Thought Cache</div>
+                {state.memory.typed.thoughtProcesses.slice(0, 4).map((tp) => (
+                  <div key={tp.thoughtKey} className="flex items-center justify-between rounded-lg border border-emerald-500/20 bg-emerald-500/5 px-3 py-1.5">
+                    <span className="text-slate-200 truncate">{tp.instruction}</span>
+                    <span className="font-mono text-[11px] text-emerald-300 shrink-0">
+                      {tp.stepCount} steps · {tp.successCount}✓
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+            <div className="space-y-1.5 max-h-48 overflow-y-auto text-xs">
+              {(state?.memory?.typed?.procedural || []).length > 0 ? (
+                state.memory.typed.procedural.slice(0, 8).map((skill) => {
+                  const total = (skill.successCount || 0) + (skill.failCount || 0);
+                  const rate = total > 0 ? Math.round(((skill.successCount || 0) / total) * 100) : 100;
+                  return (
+                    <div key={skill.name} className="flex items-center justify-between rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-1.5">
+                      <span className="font-mono text-slate-200 truncate">{skill.name} (v{skill.version})</span>
+                      <span className={`font-mono text-[11px] shrink-0 ${rate >= 70 ? 'text-emerald-300' : 'text-amber-300'}`}>
+                        {skill.successCount}✓/{skill.failCount}✗ ({rate}%)
+                      </span>
+                    </div>
+                  );
+                })
+              ) : (
+                <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-slate-400">
+                  No verified procedural skills recorded yet.
+                </div>
+              )}
+            </div>
           </div>
         </div>
 

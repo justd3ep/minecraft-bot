@@ -88,7 +88,9 @@ class MemoryManager {
     this.logger = logger;
     this._protectedZonesCache = null;
     this._chestCoordCache = null;
-    this.worldScope = null; this.worldPrefix = ''; this.worldContext = new AsyncLocalStorage();
+    this.worldScope = null;
+    this.worldPrefix = '';
+    this.worldContext = new AsyncLocalStorage();
   }
 
   _prefix() { return this.worldContext.getStore()?.prefix ?? this.worldPrefix; }
@@ -102,19 +104,24 @@ class MemoryManager {
     }
     return decoded;
   }
-  withWorldScope(scope, run) { return this.worldContext.run({ prefix: scope ? `@world:${Buffer.from(scope).toString('base64url')}:` : '' }, run); }
+  withWorldScope(scope, run) {
+    return this.worldContext.run({ prefix: scope ? `@world:${Buffer.from(scope).toString('base64url')}:` : '' }, run);
+  }
   setWorldScope(scope) {
     if (this.worldScope === scope) return;
     const prefix = scope ? `@world:${Buffer.from(scope).toString('base64url')}:` : '';
-    // Only a freshly created database can adopt records written before its first
-    // scope was configured. Existing unscoped history stays quarantined.
-    if (this._newDatabase && !this.worldScope && prefix) this.db.transaction(() => {
-      for (const [table, field] of [['locations', 'name'], ['protected_zones', 'name'], ['players', 'username'], ['facts', 'fact_key'], ['chests', 'dimension'], ['resource_deposits', 'dimension']]) {
-        this.db.prepare(`UPDATE ${table} SET ${field}=? || ${field} WHERE substr(${field},1,7)!='@world:'`).run(prefix);
-      }
-    })();
-    this.worldScope = scope; this.worldPrefix = prefix; this._newDatabase = false;
-    this._protectedZonesCache = null; this._chestCoordCache = null;
+    if (this._newDatabase && !this.worldScope && prefix) {
+      this.db.transaction(() => {
+        for (const [table, field] of [['locations', 'name'], ['protected_zones', 'name'], ['players', 'username'], ['facts', 'fact_key'], ['chests', 'dimension'], ['resource_deposits', 'dimension']]) {
+          this.db.prepare(`UPDATE ${table} SET ${field}=? || ${field} WHERE substr(${field},1,7)!='@world:'`).run(prefix);
+        }
+      })();
+    }
+    this.worldScope = scope;
+    this.worldPrefix = prefix;
+    this._newDatabase = false;
+    this._protectedZonesCache = null;
+    this._chestCoordCache = null;
   }
 
   close() {
@@ -167,10 +174,253 @@ class MemoryManager {
     return this.getLocation('base');
   }
 
+  setActiveBuildSite(site) {
+    if (!site || !site.origin) {
+      this.clearActiveBuildSite();
+      return null;
+    }
+    const payload = {
+      tool: site.tool || 'build_blueprint',
+      template: site.template || null,
+      filename: site.filename || null,
+      blueprintName: site.blueprintName || site.template || site.filename || 'structure',
+      planId: site.planId || null,
+      mode: site.mode || null,
+      version: site.version || null,
+      schematicHash: site.schematicHash || null,
+      dimension: String(site.dimension || 'overworld'),
+      origin: {
+        x: Math.floor(Number(site.origin.x)),
+        y: Math.floor(Number(site.origin.y)),
+        z: Math.floor(Number(site.origin.z)),
+      },
+      remainingBlocks: Number.isFinite(site.remainingBlocks) ? site.remainingBlocks : null,
+      committed: Boolean(site.committed),
+      updatedAt: site.updatedAt || nowIso(),
+    };
+    this.rememberFact({
+      key: 'active_build_project',
+      topic: 'building',
+      content: JSON.stringify(payload),
+      importance: 10,
+    });
+    return payload;
+  }
+
+  getActiveBuildSite(dimension = 'overworld') {
+    const content = this.getFact('active_build_project');
+    if (!content) return null;
+    try {
+      const parsed = JSON.parse(content);
+      if (!parsed || !parsed.origin) return null;
+      if (dimension && parsed.dimension && parsed.dimension !== String(dimension)) return null;
+      if (Number.isFinite(parsed.remainingBlocks) && parsed.remainingBlocks <= 0) return null;
+      return parsed;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  clearActiveBuildSite() {
+    this.db.prepare('DELETE FROM facts WHERE fact_key = ?').run(this._key('active_build_project'));
+  }
+
+  saveSchematicPlan({
+    planId,
+    filename,
+    schematicHash,
+    origin,
+    dimension = 'overworld',
+    version = '1.21.11',
+    mode = 'strict',
+    rotation = 0,
+  }) {
+    if (!planId || !filename || !origin) return null;
+    this.db
+      .prepare(`
+        INSERT INTO schematic_plans (
+          plan_id, filename, schematic_hash, origin_x, origin_y, origin_z,
+          dimension, version, mode, rotation, updated_at
+        ) VALUES (
+          @plan_id, @filename, @schematic_hash, @origin_x, @origin_y, @origin_z,
+          @dimension, @version, @mode, @rotation, @updated_at
+        )
+        ON CONFLICT(plan_id) DO UPDATE SET
+          filename = excluded.filename,
+          schematic_hash = excluded.schematic_hash,
+          origin_x = excluded.origin_x,
+          origin_y = excluded.origin_y,
+          origin_z = excluded.origin_z,
+          dimension = excluded.dimension,
+          version = excluded.version,
+          mode = excluded.mode,
+          rotation = excluded.rotation,
+          updated_at = excluded.updated_at
+      `)
+      .run({
+        plan_id: this._key(planId),
+        filename: String(filename),
+        schematic_hash: String(schematicHash || ''),
+        origin_x: Math.floor(Number(origin.x)),
+        origin_y: Math.floor(Number(origin.y)),
+        origin_z: Math.floor(Number(origin.z)),
+        dimension: this._key(dimension),
+        version: String(version),
+        mode: String(mode),
+        rotation: Number(rotation) || 0,
+        updated_at: nowIso(),
+      });
+    return this.getSchematicPlan(planId);
+  }
+
+  getSchematicPlan(planId) {
+    if (!planId) return null;
+    const row = this.db.prepare('SELECT * FROM schematic_plans WHERE plan_id = ?').get(this._key(planId));
+    if (!row) return null;
+    return {
+      planId: String(planId),
+      filename: row.filename,
+      schematicHash: row.schematic_hash,
+      origin: { x: row.origin_x, y: row.origin_y, z: row.origin_z },
+      dimension: this._row(row).dimension,
+      version: row.version,
+      mode: row.mode,
+      rotation: row.rotation,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  deleteSchematicPlan(planId) {
+    if (!planId) return;
+    this.db.prepare('DELETE FROM schematic_plans WHERE plan_id = ?').run(this._key(planId));
+  }
+
+  recordBuildEditHistory({ dimension = 'overworld', taskId = null, description = '', changes = [] }) {
+    if (!Array.isArray(changes) || changes.length === 0) return null;
+    const info = this.db
+      .prepare(`
+        INSERT INTO build_edit_history (dimension, task_id, description, changes_json, created_at)
+        VALUES (?, ?, ?, ?, ?)
+      `)
+      .run(this._key(dimension), taskId ? String(taskId) : null, String(description || ''), JSON.stringify(changes), nowIso());
+    // Keep last 20 batches so history stays bounded
+    this.db
+      .prepare('DELETE FROM build_edit_history WHERE dimension = ? AND id NOT IN (SELECT id FROM build_edit_history WHERE dimension = ? ORDER BY id DESC LIMIT 20)')
+      .run(this._key(dimension), this._key(dimension));
+    return Number(info.lastInsertRowid);
+  }
+
+  getLastBuildEditHistory(dimension = 'overworld') {
+    const row = this.db
+      .prepare('SELECT * FROM build_edit_history WHERE dimension = ? ORDER BY id DESC LIMIT 1')
+      .get(this._key(dimension));
+    if (!row) return null;
+    return {
+      id: row.id,
+      dimension: this._row(row).dimension,
+      taskId: row.task_id,
+      description: row.description,
+      changes: JSON.parse(row.changes_json || '[]'),
+      createdAt: row.created_at,
+    };
+  }
+
+  deleteBuildEditHistory(id, dimension = 'overworld') {
+    if (!Number.isInteger(Number(id))) return false;
+    return this.db.prepare('DELETE FROM build_edit_history WHERE id = ? AND dimension = ?')
+      .run(Number(id), this._key(dimension)).changes > 0;
+  }
+
+  popLastBuildEditHistory(dimension = 'overworld') {
+    const batch = this.getLastBuildEditHistory(dimension);
+    if (batch) this.deleteBuildEditHistory(batch.id, dimension);
+    return batch;
+  }
+
+  saveConstructedStructure({
+    name,
+    blueprintName,
+    template = null,
+    dimension = 'overworld',
+    origin,
+    dimensions = { width: 1, height: 1, length: 1 },
+    blocks = [],
+  }) {
+    if (!name || !origin || !Array.isArray(blocks) || blocks.length === 0) return null;
+    const cleanName = String(name).trim().toLowerCase();
+    this.db
+      .prepare(`
+        INSERT INTO constructed_structures (
+          name, blueprint_name, template, dimension, origin_x, origin_y, origin_z,
+          width, height, length, blocks_json, updated_at
+        ) VALUES (
+          @name, @blueprint_name, @template, @dimension, @origin_x, @origin_y, @origin_z,
+          @width, @height, @length, @blocks_json, @updated_at
+        )
+        ON CONFLICT(name) DO UPDATE SET
+          blueprint_name = excluded.blueprint_name,
+          template = excluded.template,
+          dimension = excluded.dimension,
+          origin_x = excluded.origin_x,
+          origin_y = excluded.origin_y,
+          origin_z = excluded.origin_z,
+          width = excluded.width,
+          height = excluded.height,
+          length = excluded.length,
+          blocks_json = excluded.blocks_json,
+          updated_at = excluded.updated_at
+      `)
+      .run({
+        name: this._key(cleanName),
+        blueprint_name: String(blueprintName || cleanName),
+        template: template ? String(template) : null,
+        dimension: this._key(dimension),
+        origin_x: Math.floor(origin.x),
+        origin_y: Math.floor(origin.y),
+        origin_z: Math.floor(origin.z),
+        width: Math.max(1, Number(dimensions.width) || 1),
+        height: Math.max(1, Number(dimensions.height) || 1),
+        length: Math.max(1, Number(dimensions.length) || 1),
+        blocks_json: JSON.stringify(blocks),
+        updated_at: nowIso(),
+      });
+    return cleanName;
+  }
+
+  findConstructedStructureNear({ dimension = 'overworld', min, max }) {
+    if (!min || !max) return null;
+    const rows = this.db
+      .prepare('SELECT * FROM constructed_structures WHERE dimension = ? ORDER BY updated_at DESC LIMIT 30')
+      .all(this._key(dimension));
+    for (const r of rows) {
+      const sMaxX = r.origin_x + r.width - 1;
+      const sMaxY = r.origin_y + r.height - 1;
+      const sMaxZ = r.origin_z + r.length - 1;
+      const overlaps =
+        r.origin_x <= max.x && sMaxX >= min.x &&
+        r.origin_y <= max.y && sMaxY >= min.y &&
+        r.origin_z <= max.z && sMaxZ >= min.z;
+      if (overlaps) {
+        return {
+          name: this._row(r).name,
+          blueprintName: r.blueprint_name,
+          template: r.template,
+          dimension: this._row(r).dimension,
+          origin: { x: r.origin_x, y: r.origin_y, z: r.origin_z },
+          dimensions: { width: r.width, height: r.height, length: r.length },
+          blocks: JSON.parse(r.blocks_json || '[]'),
+          updatedAt: r.updated_at,
+        };
+      }
+    }
+    return null;
+  }
+
   listLocations(limit = 50) {
     return this.db
       .prepare('SELECT * FROM locations WHERE substr(name,1,?)=? ORDER BY updated_at DESC LIMIT ?')
-      .all(this._prefix().length, this._prefix(), limit).map(row => this._row(row));
+      .all(this._prefix().length, this._prefix(), limit)
+      .map((row) => this._row(row));
   }
 
   // ---------------------------------------------------------------------------
@@ -258,11 +508,13 @@ class MemoryManager {
     if (resourceType) {
       return this.db
         .prepare('SELECT * FROM resource_deposits WHERE resource_type = ? AND depleted = 0 AND substr(dimension,1,?)=? ORDER BY discovered_at DESC LIMIT ?')
-        .all(String(resourceType).toLowerCase(), this._prefix().length, this._prefix(), limit).map(row => this._row(row));
+        .all(String(resourceType).toLowerCase(), this._prefix().length, this._prefix(), limit)
+        .map((row) => this._row(row));
     }
     return this.db
       .prepare('SELECT * FROM resource_deposits WHERE depleted = 0 AND substr(dimension,1,?)=? ORDER BY discovered_at DESC LIMIT ?')
-      .all(this._prefix().length, this._prefix(), limit).map(row => this._row(row));
+      .all(this._prefix().length, this._prefix(), limit)
+      .map((row) => this._row(row));
   }
 
   // ---------------------------------------------------------------------------
@@ -317,6 +569,14 @@ class MemoryManager {
     return this._row(this.db.prepare('SELECT * FROM facts WHERE fact_key = ?').get(this._key(cleanKey)));
   }
 
+  getFact(key) {
+    if (!key) return null;
+    const row = this.db
+      .prepare('SELECT content FROM facts WHERE fact_key = ?')
+      .get(this._key(String(key).trim().toLowerCase()));
+    return row ? row.content : null;
+  }
+
   // ---------------------------------------------------------------------------
   // Protected Zones (Player-Built Structures)
   // ---------------------------------------------------------------------------
@@ -359,14 +619,22 @@ class MemoryManager {
   }
 
   _ensureProtectionCache() {
-    if (this._protectionPrefix !== this._prefix()) { this._protectedZonesCache = null; this._chestCoordCache = null; this._protectionPrefix = this._prefix(); }
+    if (this._protectionPrefix !== this._prefix()) {
+      this._protectedZonesCache = null;
+      this._chestCoordCache = null;
+      this._protectionPrefix = this._prefix();
+    }
     if (!this._protectedZonesCache) {
       this._protectedZonesCache = this.db
         .prepare('SELECT name, dimension, min_x, min_y, min_z, max_x, max_y, max_z, reason FROM protected_zones WHERE substr(name,1,?)=?')
-        .all(this._prefix().length, this._prefix()).map(row => this._row(row));
+        .all(this._prefix().length, this._prefix())
+        .map((row) => this._row(row));
     }
     if (!this._chestCoordCache) {
-      const rows = this.db.prepare('SELECT label, dimension, x, y, z FROM chests WHERE substr(dimension,1,?)=?').all(this._prefix().length, this._prefix()).map(row => this._row(row));
+      const rows = this.db
+        .prepare('SELECT label, dimension, x, y, z FROM chests WHERE substr(dimension,1,?)=?')
+        .all(this._prefix().length, this._prefix())
+        .map((row) => this._row(row));
       const map = new Map();
       for (const r of rows) {
         map.set(`${r.dimension}:${r.x},${r.y},${r.z}`, r.label || '');
@@ -443,7 +711,11 @@ class MemoryManager {
       status: task.status,
       priority: task.priority ?? 5,
       plan_json: JSON.stringify(task.plan || []),
-      progress_json: JSON.stringify({ ...(task.progress || {}), _errorCode: task.errorCode || null }),
+      progress_json: JSON.stringify({
+        ...(task.progress || {}),
+        _errorCode: task.errorCode || null,
+        ...(!task.progress?.scope && !task.progress?.executionContext?.scope && this.worldScope ? { _savedScope: this.worldScope } : {}),
+      }),
       current_step: task.currentStep || 0,
       error_message: task.errorMessage || null,
       result_summary: task.resultSummary || null,
@@ -451,12 +723,16 @@ class MemoryManager {
       updated_at: nowIso(),
       completed_at: task.completedAt || null,
     });
-    if (task.progress?.projectId) this.db.prepare('UPDATE build_projects SET status=?,updated_at=? WHERE id=? AND task_id=?')
-      .run(task.status === 'completed' ? 'completed' : 'unfinished', nowIso(), task.progress.projectId, task.id);
+    if (task.progress?.projectId) {
+      this.db
+        .prepare('UPDATE build_projects SET status=?,updated_at=? WHERE id=? AND task_id=?')
+        .run(task.status === 'completed' ? 'completed' : 'unfinished', nowIso(), task.progress.projectId, task.id);
+    }
   }
 
   _hydrateTask(row) {
     if (!row) return null;
+    const parsedProgress = JSON.parse(row.progress_json || '{}');
     return {
       id: row.id,
       instruction: row.instruction,
@@ -464,8 +740,8 @@ class MemoryManager {
       status: row.status,
       priority: row.priority,
       plan: JSON.parse(row.plan_json || '[]'),
-      progress: JSON.parse(row.progress_json || '{}'),
-      errorCode: JSON.parse(row.progress_json || '{}')._errorCode || null,
+      progress: parsedProgress,
+      errorCode: parsedProgress._errorCode || null,
       currentStep: row.current_step,
       errorMessage: row.error_message,
       resultSummary: row.result_summary,
@@ -473,6 +749,12 @@ class MemoryManager {
       updatedAt: row.updated_at,
       completedAt: row.completed_at,
     };
+  }
+
+  _taskInScope(task) {
+    if (!task) return false;
+    const scope = task.progress?.executionContext?.scope || task.progress?.scope || task.progress?._savedScope || '';
+    return !this._prefix() || this._prefix() === `@world:${Buffer.from(scope).toString('base64url')}:`;
   }
 
   getActiveOrResumableTasks() {
@@ -483,26 +765,30 @@ class MemoryManager {
         ORDER BY priority DESC, created_at ASC
       `)
       .all();
-    return rows.map((r) => this._hydrateTask(r)).filter(task => this._taskInScope(task));
+    return rows.map((r) => this._hydrateTask(r)).filter((task) => this._taskInScope(task));
   }
 
   getRecentTasks(limit = 10) {
-    const rows = this.db.prepare('SELECT id,instruction FROM tasks ORDER BY created_at DESC, rowid DESC LIMIT ?').all(Math.max(100, Math.min(2000, limit * 30)));
-    return rows.filter(row => !isTranscriptLine(row.instruction)).map(row => this.getTask(row.id)).filter(task => this._taskInScope(task)).slice(0, limit);
+    const rows = this.db
+      .prepare('SELECT id, instruction FROM tasks ORDER BY created_at DESC, rowid DESC LIMIT ?')
+      .all(Math.max(100, Math.min(2000, limit * 30)));
+    return rows
+      .filter((r) => !isTranscriptLine(r.instruction))
+      .map((r) => this.getTask(r.id))
+      .filter((task) => this._taskInScope(task))
+      .slice(0, limit);
   }
 
-  _taskInScope(task) { return !this._prefix() || this._prefix() === `@world:${Buffer.from(task.progress?.executionContext?.scope || task.progress?.scope || '').toString('base64url')}:`; }
-
-  getTask(id) { return this._hydrateTask(this.db.prepare('SELECT * FROM tasks WHERE id=?').get(id)); }
+  getTask(id) {
+    return this._hydrateTask(this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
+  }
 
   getLegacyBuildTasks(limit = 20) {
-    return this.db.prepare(`SELECT * FROM tasks WHERE json_array_length(json_extract(progress_json,'$.latestBlueprintTargets')) > 0
-      ORDER BY created_at DESC, rowid DESC LIMIT ?`).all(limit).map(row => this._hydrateTask(row));
+    return this.db
+      .prepare(`SELECT * FROM tasks WHERE json_array_length(json_extract(progress_json,'$.latestBlueprintTargets')) > 0 ORDER BY created_at DESC, rowid DESC LIMIT ?`)
+      .all(limit)
+      .map((row) => this._hydrateTask(row));
   }
-
-  // ---------------------------------------------------------------------------
-  // Prompt-to-Plan Cache (Fast local reuse with zero/minimal LLM calls)
-  // ---------------------------------------------------------------------------
 
   _cacheScope() {
     return this._prefix() || 'global';
@@ -607,6 +893,54 @@ class MemoryManager {
   // Selective Context Retrieval (Prevents sending entire DB to LLM)
   // ---------------------------------------------------------------------------
 
+  getTypedMemorySnapshot(dimension = 'overworld') {
+    const dim = String(dimension);
+    const activeBuild = this.getActiveBuildSite(dim);
+    const locations = this.listLocations(20);
+    const chests = this.listChests(15);
+    const structures = this.db
+      .prepare('SELECT name, blueprint_name, template, origin_x, origin_y, origin_z, width, height, length, updated_at FROM constructed_structures WHERE dimension = ? ORDER BY updated_at DESC LIMIT 10')
+      .all(this._key(dim)).map(row => this._row(row));
+    const episodic = this.getRecentTasks(8).map((t) => ({
+      id: t.id,
+      instruction: t.instruction,
+      status: t.status,
+      errorMessage: t.errorMessage,
+      updatedAt: t.updatedAt,
+    }));
+    const skills = this.experienceBrain?.voyager?.listSkills?.(20) || [];
+    const thoughtProcesses = this.experienceBrain?.listLocalThoughtProcesses?.(15) || [];
+    const facts = this.db
+      .prepare('SELECT topic, fact_key, content, importance, updated_at FROM facts WHERE substr(fact_key,1,?)=? ORDER BY importance DESC, updated_at DESC LIMIT 30')
+      .all(this._prefix().length, this._prefix())
+      .map((row) => this._row(row))
+      .filter((row) => !['active_build_project', 'provider_cooldowns'].includes(row.fact_key))
+      .slice(0, 20);
+    return {
+      working: { activeBuild },
+      spatial: { locations, chests, structures },
+      episodic,
+      procedural: skills.map((s) => ({
+        name: s.skill_name,
+        version: s.version,
+        successCount: s.success_count,
+        failCount: s.fail_count,
+        criticScore: s.critic_score,
+      })),
+      thoughtProcesses: thoughtProcesses.map((t) => ({
+        thoughtKey: t.thoughtKey,
+        instruction: t.instruction,
+        goalKind: t.goalKind,
+        thoughtSummary: t.thoughtSummary,
+        stepCount: t.steps?.length || 0,
+        successCount: t.successCount,
+        failCount: t.failCount,
+      })),
+      preferences: facts.filter((f) => f.topic === 'preference'),
+      facts: facts.filter((f) => f.topic !== 'preference'),
+    };
+  }
+
   getRelevantContext({ query = '', position = null, dimension = 'overworld', stateSnapshot = null } = {}) {
     const tokens = tokenizeQuery(query);
 
@@ -622,11 +956,13 @@ class MemoryManager {
 
     const savedBase = this.getBaseLocation();
     const base = savedBase?.dimension === dimension ? savedBase : null;
+    const activeBuildSite = this.getActiveBuildSite(dimension);
 
     // Top 5 relevant locations
     const allLocations = this.db
       .prepare('SELECT * FROM locations WHERE dimension = ? AND substr(name,1,?)=? LIMIT 100')
-      .all(dimension, this._prefix().length, this._prefix()).map(row => this._row(row));
+      .all(dimension, this._prefix().length, this._prefix())
+      .map((row) => this._row(row));
     const locations = allLocations
       .map((loc) => {
         const dist = position ? distance3D(position, loc) : 100;
@@ -666,7 +1002,8 @@ class MemoryManager {
     // Top 5 relevant resource deposits
     const allDeposits = this.db
       .prepare('SELECT * FROM resource_deposits WHERE dimension = ? AND depleted = 0 LIMIT 80')
-      .all(this._key(dimension)).map(row => this._row(row));
+      .all(this._key(dimension))
+      .map((row) => this._row(row));
     const deposits = allDeposits
       .map((d) => {
         const dist = position ? distance3D(position, d) : 80;
@@ -678,7 +1015,11 @@ class MemoryManager {
       .map(({ _score, ...rest }) => rest);
 
     // Top 6 relevant facts/preferences
-    const allFacts = this.db.prepare('SELECT * FROM facts WHERE substr(fact_key,1,?)=? ORDER BY importance DESC, updated_at DESC LIMIT 80').all(this._prefix().length, this._prefix()).map(row => this._row(row));
+    const allFacts = this.db
+      .prepare('SELECT * FROM facts WHERE substr(fact_key,1,?)=? ORDER BY importance DESC, updated_at DESC LIMIT 80')
+      .all(this._prefix().length, this._prefix())
+      .map((row) => this._row(row))
+      .filter((row) => !['active_build_project', 'provider_cooldowns'].includes(row.fact_key));
     const facts = allFacts
       .map((f) => ({
         topic: f.topic,
@@ -694,31 +1035,36 @@ class MemoryManager {
     // Known recent players
     const players = this.db
       .prepare('SELECT username, role, last_seen_at, last_x, last_y, last_z FROM players WHERE substr(username,1,?)=? ORDER BY last_seen_at DESC LIMIT 6')
-      .all(this._prefix().length, this._prefix()).map(row => this._row(row));
+      .all(this._prefix().length, this._prefix())
+      .map((row) => this._row(row));
 
-    // Twenty compact command outcomes, not raw conversations or full blueprints.
-    const mode = typeof stateSnapshot?.gameMode === 'number' ? ['survival', 'creative', 'adventure', 'spectator'][stateSnapshot.gameMode] : stateSnapshot?.gameMode;
-    const recentTasks = this.getRecentTasks(20).filter(t => !stateSnapshot || (t.progress?.executionContext?.dimension === dimension && t.progress.executionContext.gameMode === mode)).map((t) => ({
-      id: t.id,
-      instruction: t.instruction.slice(0, 180),
-      command: (t.progress?.command || t.progress?.resumeRequest || t.instruction).slice(0, 180),
-      status: t.status,
-      resultSummary: t.resultSummary?.slice(0, 160),
-      errorMessage: t.errorMessage?.slice(0, 160),
-      lastTool: t.progress?.lastTool,
-      projectId: t.progress?.projectId,
-      site: t.progress?.selectedBuildSite ? Object.fromEntries(['originX', 'originY', 'originZ', 'width', 'length', 'height'].map(key => [key, t.progress.selectedBuildSite[key]])) : null,
-    }));
+    const mode = typeof stateSnapshot?.gameMode === 'number'
+      ? ['survival', 'creative', 'adventure', 'spectator'][stateSnapshot.gameMode]
+      : stateSnapshot?.gameMode;
+    const recentTasks = this.getRecentTasks(20)
+      .filter((t) => !stateSnapshot || !t.progress?.executionContext || (t.progress.executionContext.dimension === dimension && t.progress.executionContext.gameMode === mode))
+      .map((t) => ({
+        id: t.id,
+        instruction: String(t.instruction || '').slice(0, 180),
+        command: String(t.progress?.command || t.progress?.resumeRequest || t.instruction || '').slice(0, 180),
+        status: t.status,
+        resultSummary: t.resultSummary?.slice?.(0, 160) || t.resultSummary || null,
+        errorMessage: t.errorMessage?.slice?.(0, 160) || t.errorMessage || null,
+        lastTool: t.progress?.lastTool || null,
+        projectId: t.progress?.projectId || null,
+        site: t.progress?.selectedBuildSite ? Object.fromEntries(['originX', 'originY', 'originZ', 'width', 'length', 'height'].map((k) => [k, t.progress.selectedBuildSite[k]])) : null,
+      }));
 
     return {
       baseLocation: base ? { x: base.x, y: base.y, z: base.z, dimension: base.dimension } : null,
+      ...(activeBuildSite ? { activeBuildSite } : {}),
       locations,
       chests,
       deposits,
       facts,
       players,
       recentTasks,
-      projects: this.projects ? this.projects.recent(20).filter(project => project.dimension === dimension).slice(0, 5).map(project => this.projects.summary(project)) : [],
+      projects: this.projects ? this.projects.recent(20).filter((project) => project.dimension === dimension).slice(0, 5).map((project) => this.projects.summary(project)) : [],
       ...(this.experienceBrain?.enabled ? { experienceBrain: this.experienceBrain.getRelevantContext({ query, position, dimension, stateSnapshot }) } : {}),
     };
   }

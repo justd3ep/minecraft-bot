@@ -305,6 +305,14 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
             items: {
               type: 'object',
               properties: {
+                id: { type: 'string', description: 'Optional permanent step identifier preserved across replans.' },
+                parentId: { type: 'string', description: 'Optional parent group/subtask identifier.' },
+                dependsOn: {
+                  type: 'array',
+                  items: { type: 'string' },
+                  description: 'Step IDs that must already be done before running this step.',
+                },
+                targetCount: { type: 'integer', minimum: 1, description: 'Optional target block/item count for progress tracking.' },
                 title: { type: 'string', description: 'Short step description.' },
                 tool: { type: 'string', description: 'Tool name to execute (must not be run_checklist).' },
                 args: { type: 'object', additionalProperties: true, description: 'Arguments passed to the tool.' },
@@ -351,26 +359,48 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
         }
 
         const task = context?.task || null;
-        const planItems = steps.map((s, idx) => ({
-          index: idx,
-          title: String(s.title || `Step ${idx + 1}`).slice(0, 120),
-          tool: String(s.tool || '').trim(),
-          status: idx === 0 ? 'in_progress' : 'pending',
-        }));
+        const previousPlan = Array.isArray(task?.plan) ? task.plan : [];
+        const stepId = (s) => (s.id && String(s.id).trim()) ||
+          require('crypto').createHash('sha256')
+            .update(JSON.stringify([String(s.title || ''), String(s.tool || ''), s.args || {}]))
+            .digest('hex').slice(0, 16);
+        const oldDone = new Map(previousPlan.filter(p => p.status === 'done' && p.id).map(p => [p.id, p]));
+        const planItems = steps.map((s, idx) => {
+          const id = stepId(s);
+          const prev = oldDone.get(id);
+          return {
+            id,
+            parentId: s.parentId ? String(s.parentId) : null,
+            dependsOn: Array.isArray(s.dependsOn) ? s.dependsOn.map(String) : [],
+            targetCount: Number.isFinite(s.targetCount) ? s.targetCount : null,
+            currentCount: prev?.currentCount ?? 0,
+            index: idx,
+            title: String(s.title || `Step ${idx + 1}`).slice(0, 120),
+            tool: String(s.tool || '').trim(),
+            status: prev ? 'done' : idx === 0 ? 'in_progress' : 'pending',
+          };
+        });
+        const currentIds = new Set(planItems.map(p => p.id));
+        const retainedSteps = previousPlan
+          .filter(p => p.id && !currentIds.has(p.id))
+          .map(p => p.status === 'in_progress' ? { ...p, status: 'pending' } : p);
+        const publishPlan = () => {
+          if (!task) return;
+          task.plan = [...retainedSteps, ...planItems.map(p => ({ ...p }))];
+          if (typeof context?.onChecklistUpdate === 'function') context.onChecklistUpdate(task);
+        };
 
         if (task) {
           task._checklistManaged = true;
-          task.plan = planItems;
-          task.currentStep = 0;
-          if (typeof context?.onChecklistUpdate === 'function') {
-            context.onChecklistUpdate(task);
-          }
+          publishPlan();
+          task.currentStep = retainedSteps.length;
         }
 
         const stepResults = [];
         let completedCount = 0;
         let failedStep = null;
         let pausedStep = null;
+        let partialStep = null;
 
         for (let i = 0; i < steps.length; i++) {
           if (context?.abortSignal?.aborted) {
@@ -390,13 +420,56 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
           const toolArgs = step.args && typeof step.args === 'object' ? step.args : {};
           const onError = step.onError === 'skip' ? 'skip' : 'stop';
 
+          if (oldDone.has(planItems[i].id)) {
+            completedCount += 1;
+            stepResults.push({ step: i + 1, title: planItems[i].title, tool: toolName, ok: true, reused: true });
+            publishPlan();
+            continue;
+          }
+
+          const unmetDep = (planItems[i].dependsOn || []).find((depId) => {
+            const match = [...retainedSteps, ...planItems].find((p) => p.id === depId);
+            return !match || match.status !== 'done';
+          });
+          if (unmetDep) {
+            const depErr = {
+              ok: false,
+              errorCode: 'DEPENDENCY_UNMET',
+              error: `Step "${planItems[i].title}" requires "${unmetDep}" to be done first.`,
+            };
+            planItems[i].status = 'failed';
+            stepResults.push({ step: i + 1, title: planItems[i].title, tool: toolName, ...depErr });
+            if (onError === 'stop') {
+              failedStep = stepResults[stepResults.length - 1];
+              break;
+            }
+            continue;
+          }
+
           planItems[i].status = 'in_progress';
           if (task) {
-            task.plan = planItems.map((p) => ({ ...p }));
-            task.currentStep = i;
-            if (typeof context?.onChecklistUpdate === 'function') {
-              context.onChecklistUpdate(task);
+            task.currentStep = retainedSteps.length + i;
+            publishPlan();
+          }
+
+          if (toolName === 'stop_current_task') {
+            if (context?.bot) {
+              stopPathfinder(context.bot);
+              context.bot.clearControlStates?.();
+              if (context.bot.pvp) context.bot.pvp.forceStop();
             }
+            planItems[i].status = 'done';
+            completedCount += 1;
+            stepResults.push({
+              step: i + 1,
+              title: planItems[i].title,
+              tool: toolName,
+              ok: true,
+              resetControlsOnly: true,
+              note: 'Reset movement/combat controls without cancelling active checklist task.',
+            });
+            publishPlan();
+            continue;
           }
 
           if (toolName === 'run_checklist') {
@@ -434,6 +507,28 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
             ...compact,
           });
 
+          const observedCount =
+            subResult?.verifiedCount ??
+            subResult?.placedCount ??
+            subResult?.minedCount ??
+            subResult?.craftedCount ??
+            subResult?.smeltedCount ??
+            subResult?.totalCollected ??
+            null;
+          if (Number.isFinite(observedCount)) {
+            planItems[i].currentCount = observedCount;
+          }
+
+          if (subResult?.ok && (subResult.partial || subResult.complete === false ||
+            (['build_schematic', 'build_blueprint'].includes(toolName) && subResult.remainingBlocks > 0))) {
+            planItems[i].status = 'partial';
+            planItems[i].planId = subResult.planId;
+            partialStep = { tool: toolName, step: i + 1, remainingBlocks: subResult.remainingBlocks, planId: subResult.planId, pauseReason: subResult.pauseReason };
+            if (subResult.status === 'in_progress' || subResult.pauseReason === 'BATCH_LIMIT') {
+              pausedStep = { ...partialStep, projectId: subResult.projectId, pauseReason: subResult.pauseReason || 'BATCH_LIMIT' };
+            }
+            break;
+          }
           if (subResult && subResult.ok === false) {
             planItems[i].status = onError === 'skip' ? 'skipped' : 'failed';
             if (onError === 'stop') {
@@ -462,19 +557,13 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
           }
 
           if (task) {
-            task.plan = planItems.map((p) => ({ ...p }));
-            task.currentStep = Math.min(steps.length - 1, i + 1);
-            if (typeof context?.onChecklistUpdate === 'function') {
-              context.onChecklistUpdate(task);
-            }
+            task.currentStep = retainedSteps.length + Math.min(steps.length - 1, i + 1);
+            publishPlan();
           }
         }
 
         if (task) {
-          task.plan = planItems.map((p) => ({ ...p }));
-          if (typeof context?.onChecklistUpdate === 'function') {
-            context.onChecklistUpdate(task);
-          }
+          publishPlan();
         }
 
         if (pausedStep) {
@@ -500,7 +589,8 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
           ok: allDone,
           ...(failedStep ? { errorCode: failedStep.errorCode || 'CHECKLIST_STEP_FAILED', error: `Checklist stopped at step ${failedStep.step} ("${failedStep.title}"): ${failedStep.error || failedStep.errorCode || 'failed'}` } : {}),
           goal: goal || null,
-          checklistCompleted: allDone,
+          checklistCompleted: allDone && !partialStep && completedCount === steps.length,
+          ...(partialStep ? { partial: true, partialStep } : {}),
           completedCount,
           totalSteps: steps.length,
           checklist: planItems.map((p) => `${p.index + 1}. [${p.status}] ${p.title}`),

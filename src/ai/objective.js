@@ -1,7 +1,22 @@
 'use strict';
 
+function isUndoExplanation(text) {
+  return /\b(?:how to|how do i|how can i|explain how to|tell me how to)\b.*\b(?:undo|rollback|revert|roll\s+back)\b/i.test(text);
+}
+
+function isUndoBuildObjective(instruction) {
+  const text = String(instruction || '').trim();
+  if (/^(what|where|why|how|list|show|tell|explain)\b/i.test(text)) return false;
+  if (isUndoExplanation(text)) return false;
+  if (!/\b(undo|rollback|revert|roll\s+back)\b/i.test(text)) return false;
+  return /\b(build|construction|house|home|structure|schematic|blueprint|wall|roof|floor|edit|changes?|work|last|previous|that|this|it)\b/i.test(text) ||
+    /^(?:please\s+)?(?:undo|rollback|revert|roll\s+back)[.!?]?$/i.test(text);
+}
+
 function getStructureObjective(instruction) {
   const text = String(instruction || '').trim();
+  if (isUndoExplanation(text)) return null;
+  if (isUndoBuildObjective(text)) return null;
   // A leading inspection/question clause does not cancel a later action:
   // "check the house and start fixing this" is a repair request.
   const actionClause = text.split(/\b(?:and|then)\b|[.;]/i).slice(1)
@@ -33,9 +48,11 @@ function getTaskStructureObjective(task) {
 
 function isGameplayObjective(instruction) {
   const text = String(instruction || '').trim();
+  if (isUndoExplanation(text)) return false;
+  if (isUndoBuildObjective(text)) return true;
   if (getStructureObjective(text)) return true;
   if (/^(what|where|why|how|list|show|tell|describe|explain)\b/i.test(text)) return false;
-  return /\b(fix(?:ing)?|repair(?:ing)?|patch|restore|finish|build(?:ing)?|construct|collect|gather|mine|mining|craft|smelt|add|make|create|install|extend|expand|upgrade|put|place|decorate|assemble|remove|clear|flatten|excavate|schematics?)\b/i.test(text);
+  return /\b(fix(?:ing)?|repair(?:ing)?|patch|restore|finish|build(?:ing)?|construct|collect|gather|mine|mining|craft|smelt|add|make|create|install|extend|expand|upgrade|put|place|decorate|assemble|remove|schematics?|kill(?:ing)?|slay(?:ing)?|beat(?:ing)?|defeat(?:ing)?|hunt(?:ing)?|equip(?:ping)?|sleep(?:ing)?|trad(?:e|ing)|explor(?:e|ing)|get\s+back\s+to)\b/i.test(text);
 }
 
 function getStructureCompletionIssue(task) {
@@ -44,6 +61,10 @@ function getStructureCompletionIssue(task) {
   if (Object.values(task?.progress?.clearAreaPlans || {}).some(plan => !plan.complete)) return 'Requested clearing is incomplete. Resume the same clear_area planId until every requested cell is verified clear, or report its exact blocker.';
   const objective = getTaskStructureObjective(task);
   if (objective === 'repair' && !task.progress?.structureVerification?.isIntact) return 'Repair has not been verified by an intact structure scan after the latest edits.';
+  if (objective === 'repair' && !task.progress?.constructionChanged &&
+      task.progress?.structureVerification?.method !== 'exact_schematic') {
+    return 'No repair changes were verified. An intact scan alone does not prove the requested repair was performed.';
+  }
   if (objective === 'build' && !task.progress?.buildVerification) return 'Build has not been verified.';
   if (objective === 'modify') {
     const required = getRequestedAdditions(task.instruction);
@@ -76,6 +97,7 @@ function isVerifiedSchematic(result) {
 }
 
 module.exports = {
+  isUndoBuildObjective,
   getStructureObjective,
   getTaskStructureObjective,
   getStructureCompletionIssue,

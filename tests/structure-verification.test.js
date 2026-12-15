@@ -134,11 +134,13 @@ test('repair completion requires a successful scan after the last edit across cy
   events = [['scan_structure', { ok: true, damageReport: { isIntact: false } }]];
   assert.equal((await run()).status, 'budget_exhausted');
   events = [['scan_structure', { ok: true, damageReport: { isIntact: true } }]];
-  assert.equal((await run()).status, 'completed');
-  events = [['edit_structure', { ok: true }]];
+  assert.equal((await run()).status, 'blocked');
+  events = [['edit_structure', { ok: true, placedCount: 1 }]];
   assert.equal((await run()).status, 'budget_exhausted');
   events = [];
   assert.equal((await run()).status, 'blocked');
+  events = [['scan_structure', { ok: true, damageReport: { isIntact: true } }]];
+  assert.equal((await run()).status, 'completed');
 });
 
 test('expandEditOperations preserves headroom over existing stairs across separate calls and scan_structure rejects unlinked floors or floating upper doors', () => {

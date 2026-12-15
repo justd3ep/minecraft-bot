@@ -62,7 +62,7 @@ function createProjectTools({ config, memoryManager, logger }) {
           task.progress.buildVerification = null;
         }
         if (result.ok && result.complete && task._checklistManaged && Array.isArray(task.plan)) {
-          const activePlanStep = task.plan.find(p => p.status === 'in_progress');
+          const activePlanStep = task.plan.find(p => ['in_progress', 'partial'].includes(p.status));
           if (activePlanStep) activePlanStep.status = 'done';
         }
         if (task.id && task.status) memoryManager.saveTask(task);

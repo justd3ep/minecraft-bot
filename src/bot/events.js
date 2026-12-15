@@ -1,8 +1,8 @@
 'use strict';
-const { capabilities } = require('./creative');
 
 const { evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { capabilities } = require('./creative');
 
 /**
  * Attach event-driven Mineflayer observers without sending raw tick spam to the LLM.

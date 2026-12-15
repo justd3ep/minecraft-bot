@@ -509,7 +509,7 @@ test('equipBestToolForBlock never breaks wood or leaves with a sword and selects
   );
 });
 
-test('craft_item clamps craftable iterations cleanly, eat_food guards full hunger, and SkillLoader loads all 13 skills with stem matching', async () => {
+test('craft_item clamps craftable iterations cleanly, eat_food guards full hunger, and SkillLoader loads all 19 skills with stem matching', async () => {
   const cfg = buildConfig();
   const registry = new ToolRegistry({ config: cfg });
   registry.registerMany([
@@ -554,18 +554,18 @@ test('craft_item clamps craftable iterations cleanly, eat_food guards full hunge
   assert.equal(eatRes.ok, false);
   assert.equal(eatRes.errorCode, 'FOOD_FULL');
 
-  // SkillLoader loads all 13 skills under 1150 chars and matches inflected words
+  // The planner's 1700-character allowance fits each skill and preserves matching.
   const loader = new SkillLoader(path.resolve(__dirname, '../skills'));
   const skills = loader.listSkills();
-  assert.equal(skills.length, 13);
+  assert.equal(skills.length, 19);
   for (const s of skills) {
-    assert.ok(s.bodyLength <= 1150, `Skill ${s.id} bodyLength (${s.bodyLength}) exceeds 1150`);
+    assert.ok(s.bodyLength <= 1700, `Skill ${s.id} bodyLength (${s.bodyLength}) exceeds 1700`);
   }
-  const minedMatches = loader.getRelevantSkills('mining for diamonds', { maxSkills: 3, maxCharsPerSkill: 1150 });
+  const minedMatches = loader.getRelevantSkills('mining for diamonds', { maxSkills: 3, maxCharsPerSkill: 1700 });
   assert.ok(minedMatches.some((s) => s.id === 'mining-and-ores'));
-  const storeMatches = loader.getRelevantSkills('storing armor inside chest', { maxSkills: 3, maxCharsPerSkill: 1150 });
+  const storeMatches = loader.getRelevantSkills('storing armor inside chest', { maxSkills: 3, maxCharsPerSkill: 1700 });
   assert.ok(storeMatches.some((s) => s.id === 'storage-and-base-logistics'));
-  const repairMatches = loader.getRelevantSkills('fix damaged house roof hole', { maxSkills: 3, maxCharsPerSkill: 1150 });
+  const repairMatches = loader.getRelevantSkills('fix damaged house roof hole', { maxSkills: 3, maxCharsPerSkill: 1700 });
   assert.ok(repairMatches.some((s) => s.id === 'structure-repair'));
 });
 
@@ -1250,6 +1250,25 @@ test('ToolRegistry cancels abortSignal and stops digging on timeout; collect_blo
   assert.equal(mineRes.ok, true);
   assert.equal(mineRes.minedCount, 1);
   assert.equal(digCalls, 2);
+});
+
+test('ToolRegistry returns promptly when a parent task is paused', async () => {
+  const registry = new ToolRegistry({ config: buildConfig() });
+  let stopped = false;
+  registry.register({
+    name: 'waiting_tool', category: 'movement', requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    execute: () => new Promise(() => {}),
+  });
+  const controller = new AbortController();
+  const pending = registry.executeTool('waiting_tool', {}, {
+    abortSignal: controller.signal,
+    bot: { pathfinder: { setGoal() {} }, clearControlStates() {}, stopDigging() { stopped = true; } },
+  });
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.errorCode, 'CANCELLED');
+  assert.equal(stopped, true);
 });
 
 test('collect_blocks quarantines whole unreachable cluster on path timeout and avoids looping all blocks', async () => {

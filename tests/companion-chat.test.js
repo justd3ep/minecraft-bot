@@ -300,7 +300,7 @@ test('CompanionChatResponder throttles spam and falls back cleanly on LLM failur
   assert.equal(throttled.reason, 'cooldown');
 });
 
-test('TerminalPrompt supports /chat and conversational bare lines without sending to MC public chat', async () => {
+test('TerminalPrompt routes bare lines to autonomous tasks (companion chat stays in Minecraft chat)', async () => {
   const cfg = buildConfig({
     MC_USERNAME: 'DimpyKhurana',
     OPENROUTER_API_KEY: 'test-key',
@@ -364,11 +364,12 @@ test('TerminalPrompt supports /chat and conversational bare lines without sendin
   assert.equal(sentToMinecraft.length, 0, 'Terminal chat must not leak to Minecraft public chat');
 
   await cli.handleLine('what are you doing?');
-  assert.equal(enqueued.length, 0);
+  assert.equal(enqueued.length, 1);
+  assert.equal(enqueued[0].instruction, 'what are you doing?');
 
   await cli.handleLine('collect 16 oak logs');
-  assert.equal(enqueued.length, 1);
-  assert.equal(enqueued[0].instruction, 'collect 16 oak logs');
+  assert.equal(enqueued.length, 2);
+  assert.equal(enqueued[1].instruction, 'collect 16 oak logs');
 
   cli.stop();
 });
@@ -511,57 +512,82 @@ test('ChatHandler auto-accepts TPA from authorized players only and handles tpac
   assert.equal(sentChats.includes('/tpaccept'), true);
 });
 
-test('CompanionChatResponder includes recent task outcome summaries and nearby stair/access coordinates', async () => {
-  const cfg = buildConfig({ MC_USERNAME: 'suzuu', CHAT_REPLY_COOLDOWN_MS: '0' });
-  const mem = new MemoryManager(':memory:');
-  mem.saveTask({
-    id: 'task_done_stairs',
-    instruction: 'check the castle, and fix the broken paths stairs',
-    status: 'completed',
-    resultSummary: 'Rebuilt central keep stairs Y75 -> Y80 at (103,75,215)->south with open top landing.',
-  });
-  let capturedPrompt = '';
-  const responder = new CompanionChatResponder({
+test('Terminal goal-resume commands with trailing questions route as tasks and chat avoids dangling cutoffs', async () => {
+  assert.equal(
+    classifyMessageIntent("right get back to the goal of killing the dragon what's the progress?").intent,
+    'task'
+  );
+  assert.equal(classifyMessageIntent('back to killing the dragon').intent, 'task');
+  assert.equal(classifyMessageIntent('resume slaying the ender dragon').intent, 'task');
+  assert.equal(classifyMessageIntent("what's the status?").intent, 'chat');
+  assert.equal(classifyMessageIntent("what's the progress?").intent, 'chat');
+  assert.equal(classifyMessageIntent('did you get back to base?').intent, 'chat');
+
+  const clipped = sanitizeChatReply(
+    "I'm hanging out at (-34, 67, 33) in the overworld. Health's down to ~13, hunger's okay at 15, and I'm",
+    { botName: 'DimpyKhurana', maxLength: 500 }
+  );
+  assert.equal(clipped.endsWith("I'm"), false);
+  assert.equal(clipped.endsWith('.'), true);
+
+  const cfg = buildConfig({ MC_USERNAME: 'DimpyKhurana', CHAT_REPLY_COOLDOWN_MS: '0' });
+  const capturedCalls = [];
+  const fakeBot = {
+    username: 'DimpyKhurana',
+    health: 13,
+    food: 15,
+    game: { dimension: 'overworld' },
+    entity: { position: new Vec3(-34, 67, 33) },
+    entities: {},
+    inventory: { slots: [], items: () => [] },
+    time: { timeOfDay: 14000 },
+  };
+  const enqueued = [];
+  const handler = new ChatHandler({
     config: cfg,
-    memoryManager: mem,
-    taskManager: { getStatusSnapshot: () => ({ activeTask: null, queuedCount: 0, recentTasks: [] }) },
-    connectionManager: {
-      getBot: () => ({
-        entity: { position: new Vec3(103, 81, 217) },
-        health: 20,
-        food: 20,
-        game: { dimension: 'overworld' },
-        time: { isDay: true },
-        inventory: { items: () => [] },
-        players: {},
-        blockAt(p) {
-          const at = p.floored();
-          if (at.equals(new Vec3(103, 79, 219))) {
-            return { name: 'stone_brick_stairs', position: at, boundingBox: 'block', getProperties: () => ({ facing: 'south' }) };
-          }
-          if (at.equals(new Vec3(103, 80, 219))) {
-            return { name: 'stone_bricks', position: at, boundingBox: 'block', getProperties: () => ({}) };
-          }
-          return { name: 'air', position: at, boundingBox: 'empty', getProperties: () => ({}) };
-        },
-      }),
-      getStatus: () => ({ status: 'connected' }),
+    logger: { warn: () => {}, info: () => {} },
+    taskManager: {
+      enqueueTask: (t) => {
+        enqueued.push(t.instruction);
+        return { id: 't_dragon' };
+      },
+      getStatusSnapshot: () => ({ activeTask: null, queuedCount: 0 }),
+      getRecentThoughts: () => [],
     },
+    connectionManager: { getBot: () => fakeBot, isConnected: () => true },
     openrouter: {
-      async chatCompletion(req) {
-        capturedPrompt = req.messages[0].content;
-        return { content: 'The central stairs at (103,79,219) are blocked above by stone_bricks at Y=80.' };
+      chatCompletion: async (req) => {
+        capturedCalls.push(req);
+        return { content: "All good at (-34, 67, 33), just keeping watch." };
       },
     },
   });
 
-  const res = await responder.generateReply({
-    speaker: 'terminal',
-    channel: 'terminal',
-    message: 'are you sure? how will i go to top floor?',
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const prompt = new TerminalPrompt({
+    config: cfg,
+    chatHandler: handler,
+    connectionManager: { getBot: () => fakeBot, isConnected: () => true },
+    input,
+    output,
   });
-  assert.equal(res.ok, true);
-  assert.match(capturedPrompt, /Rebuilt central keep stairs Y75 -> Y80/);
-  assert.match(capturedPrompt, /NEARBY_ACCESS_AND_FIXTURES:.*stone_brick_stairs\[facing=south\]@\(103,79,219\) \[blocked_above:stone_bricks@80\]/);
-  mem.close();
+
+  const statusChat = await handler.companionChat.generateReply({
+    speaker: 'Samn_7',
+    channel: 'terminal',
+    message: "what's the status?",
+    bypassCooldown: true,
+  });
+  assert.equal(statusChat.ok, true);
+  assert.ok(capturedCalls[0].maxTokens >= 700);
+
+  const terminalLine = await prompt.handleLine("what's the status?");
+  assert.equal(terminalLine.command, 'objective');
+  assert.equal(enqueued.length, 1);
+
+  const taskRes = await prompt.handleLine("right get back to the goal of killing the dragon what's the progress?");
+  assert.equal(taskRes.command, 'objective');
+  assert.equal(enqueued.length, 2);
+  assert.match(enqueued[1], /killing the dragon/);
 });

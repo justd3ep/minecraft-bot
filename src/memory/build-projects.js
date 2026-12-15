@@ -72,6 +72,7 @@ class BuildProjects {
     }
     if (component && kind === 'schematic' && data.mode) component.data.mode = data.mode;
     const isUnbuildableDesign = c => isUnbuildableComponent(c, this.maxBuildBlocks);
+    if (component && typeof data.allowPartial === 'boolean') component.data.allowPartial = data.allowPartial;
     if (!component && task?.progress?.resumeExistingProject) {
       if (['blueprint', 'schematic'].includes(kind) && pendingComponents(project).some(c => c.kind === kind && !isUnbuildableDesign(c))) {
         throw Object.assign(new Error('The saved design is unfinished. Use continue_project instead of generating a different design.'), { code: 'PROJECT_DESIGN_LOCKED' });

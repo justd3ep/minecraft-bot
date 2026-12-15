@@ -139,8 +139,11 @@ function buildConfig(overrides = {}) {
       maxLocalProjectBatches: parseNumber(env.AI_MAX_LOCAL_PROJECT_BATCHES, 64, { min: 1, max: 256 }),
       fastMode: parseBool(env.AI_FAST_MODE, true),
       preloadWarmup: parseBool(env.AI_PRELOAD_WARMUP, true),
-      scopeToolsByIntent: parseBool(env.AI_SCOPE_TOOLS_BY_INTENT, true),
+      localThoughtCache: parseBool(env.AI_LOCAL_THOUGHT_CACHE, true),
+      localFastThoughts: parseBool(env.AI_LOCAL_FAST_THOUGHTS, true),
+      promptCacheEnabled: parseBool(env.AI_PROMPT_CACHE, true),
       enablePromptCache: parseBool(env.AI_PROMPT_CACHE, true),
+      scopeToolsByIntent: parseBool(env.AI_SCOPE_TOOLS_BY_INTENT, true),
       autoLearnEnabled: parseBool(env.AUTO_LEARN_ENABLED, true),
       autoLearnLlmReflect: parseBool(env.AUTO_LEARN_LLM_REFLECT, true),
       skillsEnabled: parseBool(env.SKILLS_ENABLED, true),
@@ -163,7 +166,7 @@ function buildConfig(overrides = {}) {
       mentionAnywhere: parseBool(env.CHAT_MENTION_ANYWHERE, true),
       followUpWindowMs: parseNumber(env.CHAT_FOLLOWUP_WINDOW_MS, 45000, { min: 0, max: 300000 }),
       replyCooldownMs: parseNumber(env.CHAT_REPLY_COOLDOWN_MS, 2500, { min: 0, max: 60000 }),
-      replyMaxTokens: parseNumber(env.CHAT_REPLY_MAX_TOKENS, 240, { min: 64, max: 1024 }),
+      replyMaxTokens: parseNumber(env.CHAT_REPLY_MAX_TOKENS, 500, { min: 64, max: 2048 }),
       replyTemperature: parseNumber(env.CHAT_REPLY_TEMPERATURE, 0.65, { min: 0, max: 1.5 }),
       conversationHistoryTurns: parseNumber(env.CHAT_CONVERSATION_TURNS, 10, { min: 2, max: 30 }),
     },
@@ -176,6 +179,8 @@ function buildConfig(overrides = {}) {
       creativeClearBatchDurationMs: parseNumber(env.CREATIVE_CLEAR_BATCH_DURATION_MS, 120000, { min: 1000, max: 150000 }),
       editBatchDurationMs: parseNumber(env.EDIT_BATCH_DURATION_MS, 120000, { min: 1000, max: 150000 }),
       creativeActionDelayMs: parseNumber(env.CREATIVE_ACTION_DELAY_MS, 25, { min: 0, max: 500 }),
+      buildPlacementDelayMs: parseNumber(env.BUILD_PLACEMENT_DELAY_MS, 50, { min: 0, max: 2000 }),
+      buildBatchDurationMs: parseNumber(env.BUILD_BATCH_DURATION_MS, 150000, { min: 1000, max: 150000 }),
       toolExecutionTimeoutMs: parseNumber(env.TOOL_EXECUTION_TIMEOUT_MS, 45000, { min: 2000, max: 300000 }),
       allowBlockBreaking: parseBool(env.ALLOW_BLOCK_BREAKING, true),
       allowPlayerStructureBreaking: parseBool(env.ALLOW_PLAYER_STRUCTURE_BREAKING, false),
@@ -231,6 +236,7 @@ function buildConfig(overrides = {}) {
       enabled: parseBool(env.DASHBOARD_ENABLED, true),
       port: parseNumber(env.DASHBOARD_PORT, 3001, { min: 1, max: 65535 }),
       host: String(env.DASHBOARD_HOST || '127.0.0.1').trim(),
+      authToken: String(env.DASHBOARD_AUTH_TOKEN || '').trim(),
     },
     cli: {
       terminalPrompt: parseBool(env.TERMINAL_PROMPT, true),
@@ -275,7 +281,12 @@ function getPublicConfig(config) {
     learning: { ...config.learning },
     chat: { ...config.chat },
     safety: { ...config.safety },
-    dashboard: { ...config.dashboard },
+    dashboard: {
+      enabled: Boolean(config.dashboard?.enabled),
+      port: config.dashboard?.port,
+      host: config.dashboard?.host,
+      hasAuthToken: Boolean(config.dashboard?.authToken),
+    },
   };
 }
 

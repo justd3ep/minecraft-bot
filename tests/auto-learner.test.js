@@ -54,6 +54,7 @@ test('mixed repair request cannot teach a verified shortcut from moving and scan
     assert.ok(!reloaded.getRelevantLearnings(instruction, 20).some(t => t.includes('fastest path')));
 
     task.progress.structureVerification = { isIntact: true };
+    task.progress.constructionChanged = true;
     task._toolHistory.push({ name: 'edit_structure', ok: true, args: { operations: [] } });
     const repairedReview = reloaded.observeTaskCompletion(task);
     assert.equal(repairedReview.verified, 'verified');

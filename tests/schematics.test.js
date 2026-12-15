@@ -6,6 +6,7 @@ const { loadSchematic, matchesBlock } = require('../src/builder/schematic-librar
 const { createSchematicTools } = require('../src/tools/schematics');
 const { BlueprintEngine } = require('../src/planning/blueprint-engine');
 const { TaskManager } = require('../src/planning/task-manager');
+const { MemoryManager } = require('../src/memory/memory-manager');
 const fs = require('fs/promises');
 const path = require('path');
 const zlib = require('zlib');
@@ -55,6 +56,39 @@ test('schematic preview blocks occupied interiors without clearing, then builds 
   const repeated = await build.execute({ planId: preview.planId }, { bot });
   assert.equal(repeated.ok, true);
   assert.equal(mutations(), 164);
+});
+
+test('saved schematic plan resumes after tool registry restart', async () => {
+  const memoryManager = new MemoryManager(':memory:');
+  try {
+    const { bot } = makeBot();
+    const config = { safety: { maxBuildBlocks: 400 } };
+    const inspect = createSchematicTools({ config, memoryManager }).find(t => t.name === 'inspect_schematic');
+    const preview = await inspect.execute({ filename: 'starter-cabin.schem', originX: 0, originY: 0, originZ: 0 }, { bot });
+    assert.ok(memoryManager.getActiveBuildSite()?.schematicHash);
+    const build = createSchematicTools({ config, memoryManager }).find(t => t.name === 'build_schematic');
+    const result = await build.execute({ planId: preview.planId }, { bot });
+    assert.equal(result.complete, true, JSON.stringify(result));
+  } finally {
+    memoryManager.close();
+  }
+});
+
+test('saved schematic plan rejects a changed source hash before placing blocks', async () => {
+  const memoryManager = new MemoryManager(':memory:');
+  try {
+    const { bot, mutations } = makeBot();
+    const config = { safety: { maxBuildBlocks: 400 } };
+    const inspect = createSchematicTools({ config, memoryManager }).find(t => t.name === 'inspect_schematic');
+    const preview = await inspect.execute({ filename: 'starter-cabin.schem', originX: 0, originY: 0, originZ: 0 }, { bot });
+    memoryManager.setActiveBuildSite({ ...memoryManager.getActiveBuildSite(), schematicHash: 'changed' });
+    const build = createSchematicTools({ config, memoryManager }).find(t => t.name === 'build_schematic');
+    const result = await build.execute({ planId: preview.planId }, { bot });
+    assert.equal(result.errorCode, 'SCHEMATIC_CHANGED');
+    assert.equal(mutations(), 0);
+  } finally {
+    memoryManager.close();
+  }
 });
 
 test('wrong stair orientation is not verified and is rejected before construction', async () => {
@@ -213,6 +247,10 @@ test('find_flat_build_site avoids existing house and survival_best_effort mode s
 
   const built = await build.execute({ planId: bestInspect.planId, allowPartial: true }, { bot });
   assert.equal(built.ok, true, JSON.stringify(built));
+  // This mock only writes names, with no directional states or automatic door halves.
+  assert.equal(built.complete, false);
+  assert.equal(built.partial, true);
+  assert.ok(built.stateIssueCount > 0 && built.remainingBlocks > 0);
   assert.equal(built.conflictCount, 0, 'Own protected build zone must not self-conflict on post-build inspect');
   assert.ok(built.placed > 2300, `Expected >2300 placed blocks for tropica-3, got ${built.placed}`);
 });

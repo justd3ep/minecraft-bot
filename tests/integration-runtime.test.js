@@ -14,8 +14,6 @@ const { ChatHandler } = require('../src/chat/chat-handler');
 const { DashboardServer } = require('../src/server/dashboard-server');
 
 const EXPECTED_TOOLS = [
-  'continue_project',
-  'clear_area',
   'creative_get_item',
   'get_player_status',
   'get_inventory',
@@ -36,6 +34,7 @@ const EXPECTED_TOOLS = [
   'collect_blocks',
   'collect_items',
   'excavate_pattern',
+  'clear_area',
   'plan_crafting_dependencies',
   'craft_item',
   'smelt_item',
@@ -48,8 +47,10 @@ const EXPECTED_TOOLS = [
   'equip_weapon',
   'place_block',
   'edit_structure',
+  'rollback_structure_edits',
   'add_upper_floor',
   'build_blueprint',
+  'clear_build_area',
   'list_schematics',
   'inspect_schematic',
   'build_schematic',
@@ -72,6 +73,7 @@ const EXPECTED_TOOLS = [
   'recall_memory',
   'send_chat',
   'run_checklist',
+  'continue_project',
 ];
 
 test('createDefaultToolRegistry registers every required gameplay tool with valid OpenAI schema', () => {

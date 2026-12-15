@@ -38,6 +38,7 @@ class TerminalPrompt {
 
     this.rl = null;
     this.started = false;
+    this._handlingLine = false;
     this._boundListeners = [];
   }
 
@@ -63,10 +64,13 @@ class TerminalPrompt {
         return;
       }
 
+      this._handlingLine = true;
       try {
         await this.handleLine(line);
       } catch (err) {
         this.printLine(`[terminal] Error: ${err.message}`);
+      } finally {
+        this._handlingLine = false;
       }
 
       if (this.started && this.rl) {
@@ -107,7 +111,9 @@ class TerminalPrompt {
       readline.clearLine(this.output, 0);
       readline.cursorTo(this.output, 0);
       this.output.write(`${text}\n`);
-      this.rl.prompt(true);
+      if (!this._handlingLine) {
+        this.rl.prompt(true);
+      }
     } else {
       this.output.write(`${text}\n`);
     }
@@ -133,25 +139,11 @@ class TerminalPrompt {
     });
 
     bind(this.taskManager, 'task_completed', (task) => {
-      const summary = task.resultSummary || 'Done';
-      this.printLine(`[TASK COMPLETED] "${task.instruction}" -> ${summary}`);
-      this.chatHandler?.companionChat?.conversationMemory?.recordTurn?.({
-        speaker: 'terminal',
-        channel: 'terminal',
-        role: 'assistant',
-        text: `Completed "${task.instruction}": ${String(summary).replace(/\s+/g, ' ').slice(0, 320)}`,
-      });
+      this.printLine(`[TASK COMPLETED] "${task.instruction}" -> ${task.resultSummary || 'Done'}`);
     });
 
     bind(this.taskManager, 'task_failed', (task) => {
-      const errMsg = task.errorMessage || 'Unknown error';
-      this.printLine(`[TASK FAILED] "${task.instruction}" -> ${errMsg}`);
-      this.chatHandler?.companionChat?.conversationMemory?.recordTurn?.({
-        speaker: 'terminal',
-        channel: 'terminal',
-        role: 'assistant',
-        text: `Stopped "${task.instruction}": ${String(errMsg).replace(/\s+/g, ' ').slice(0, 320)}`,
-      });
+      this.printLine(`[TASK FAILED] "${task.instruction}" -> ${task.errorMessage || 'Unknown error'}`);
     });
 
     bind(this.taskManager, 'task_paused', (task) => {
@@ -236,7 +228,7 @@ class TerminalPrompt {
       this.printLine(
         [
           'Terminal Commands:',
-          '  <any instruction>   Give the AI a gameplay task (or ask a question / chat naturally)',
+          '  <any instruction>   Give the AI an autonomous task (companion chat stays in Minecraft chat)',
           '  /chat <message>     Chat conversationally with the AI without stopping the active task',
           '  /status             Show connection, position, health, hunger, and active task',
           '  /inv                Show bot inventory & equipped items',
@@ -389,22 +381,9 @@ class TerminalPrompt {
     }
 
     if (lower === '/resume' || lower === 'resume') {
-      const resumed = this.taskManager?.resumePersistedTasks({ manual: true }) || [];
+      const resumed = this.taskManager?.resumePersistedTasks() || [];
       this.printLine(resumed.length > 0 ? `Resumed ${resumed.length} task(s).` : 'No paused or unfinished tasks found.');
       return { handled: true, command: 'resume' };
-    }
-
-    if (lower === '/history' || lower === '/projects') {
-      if (lower === '/history') {
-        const tasks = this.memoryManager?.getRecentTasks?.(20) || [];
-        for (const task of tasks) this.printLine(`${task.status}: ${task.progress?.command || task.instruction}${task.progress?.projectId ? ` | project ${task.progress.projectId}` : ''}`);
-        if (!tasks.length) this.printLine('No recent commands saved.');
-      } else {
-        const projects = this.taskManager?.projects?.recent(20) || [];
-        for (const project of projects) this.printLine(`${project.id} | ${project.status} | ${project.instruction} | ${JSON.stringify(this.taskManager.projects.bounds(project))}`);
-        if (!projects.length) this.printLine('No saved projects.');
-      }
-      return { handled: true, command: lower.slice(1) };
     }
 
     if (lower === '/rerun' || lower === 'rerun' || lower === '/retry' || lower === 'retry') {
@@ -587,13 +566,12 @@ class TerminalPrompt {
       return { handled: false, command: 'unknown' };
     }
 
-    // Route through ChatHandler: conversational turns reply without stopping active tasks;
-    // actionable gameplay objectives preempt & run in TaskManager.
+    // Terminal bare lines always run as autonomous objectives (companion chat is restricted to Minecraft chat unless /chat is explicit).
     const res = await this.chatHandler.executeCommand({
       instruction: line,
       requestedBy: 'terminal',
+      mode: 'task',
     });
-    if (res?.reason === 'transcript_output') return { handled: false, command: 'ignored_output' };
 
     if (res?.mode === 'chat_reply') {
       const botName = this.connectionManager?.getBot?.()?.username || this.config?.minecraft?.username || 'AI_Bot';

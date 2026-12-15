@@ -14,7 +14,7 @@ test('observation cap persists across cycles and resets only on actual actions',
   let reads = 0;
   let calls = 0;
   registry.register({ name: 'scan_structure', category: 'perception', requiresBot: false,
-    parameters: { type: 'object', properties: {} }, execute: async () => { reads++; return { ok: true }; } });
+    parameters: { type: 'object', properties: { scan: { type: 'integer' } } }, execute: async () => { reads++; return { ok: true }; } });
   registry.register({ name: 'edit_structure', category: 'building', requiresBot: false,
     parameters: { type: 'object', properties: {} }, execute: async () => ({ ok: true, placedCount: 1 }) });
   const caller = new ToolCaller({ config, registry, openrouter: new OpenRouterClient(config, {
@@ -22,7 +22,7 @@ test('observation cap persists across cycles and resets only on actual actions',
       calls++;
       const name = calls <= 3 || calls >= 5 ? 'scan_structure' : 'edit_structure';
       return { ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: {
-        role: 'assistant', content: '', tool_calls: [{ id: String(calls), type: 'function', function: { name, arguments: '{}' } }],
+        role: 'assistant', content: '', tool_calls: [{ id: String(calls), type: 'function', function: { name, arguments: name === 'scan_structure' ? JSON.stringify({ scan: calls }) : '{}' } }],
       } }] }) };
     },
   }) });
@@ -209,4 +209,39 @@ test('construction repeat tracker extracts exact edit_structure failedSample coo
   assert.equal(res.errorCode, 'NO_PROGRESS');
   assert.match(res.finalText, /"x":96,"y":73,"z":160/);
   assert.doesNotMatch(res.finalText, /failure at \{\}/);
+});
+
+test('reconnect leaves manually paused tasks alone but resumes disconnect pauses', () => {
+  const tasks = [
+    { id: 'manual', status: 'paused', priority: 5, progress: { pauseKind: 'manual' } },
+    { id: 'disconnect', status: 'paused', priority: 5, progress: { pauseKind: 'disconnect' } },
+  ];
+  const manager = {
+    memoryManager: { getActiveOrResumableTasks: () => tasks },
+    queue: [], activeTask: null, logger: null, _processNext() {},
+  };
+  const resumed = TaskManager.prototype.resumePersistedTasks.call(manager, { includeManual: false });
+  assert.deepEqual(resumed.map(t => t.id), ['disconnect']);
+  assert.equal(manager.queue[0].progress.pauseKind, undefined);
+  assert.equal(tasks[0].status, 'paused');
+});
+
+test('survival emergency pauses an active task and resumes its saved plan', async () => {
+  const saved = [];
+  const manager = new TaskManager({
+    memoryManager: { saveTask: task => saved.push({ status: task.status, pauseKind: task.progress?.pauseKind }) },
+    connectionManager: { getBot: () => null },
+  });
+  manager.activeTask = { id: 'build', status: 'running', progress: {}, plan: [{ title: 'Roof', status: 'partial' }] };
+  manager.activeAbortController = new AbortController();
+  const pending = manager.beginEmergency();
+  assert.equal(manager.activeAbortController.signal.aborted, true);
+  manager.activeTask.status = 'paused';
+  manager.emit('task_paused', manager.activeTask);
+  assert.equal(await pending, 'build');
+  assert.equal(manager.activeTask.progress.pauseKind, 'emergency');
+  assert.equal(saved[0].pauseKind, 'emergency');
+  manager.activeTask = null;
+  manager.resumePersistedTasks = options => { assert.deepEqual(options, { includeManual: false, includeEmergency: true }); };
+  manager.endEmergency('build');
 });

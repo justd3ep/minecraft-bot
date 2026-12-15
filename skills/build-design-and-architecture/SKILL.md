@@ -15,3 +15,4 @@ priority: 2
    - For procedural builds (`build_blueprint`), pick cohesive 2-4 block palettes (`medieval`, `rustic`, `modern`, `castle`), set `facing`, and spawn-proof interiors/entrances with torches or lanterns every ~6 blocks.
 3. **Preserve existing architecture:** Never mistake `scan_structure` bounds for a flat roof or wall box; preserve pitched roofs, overhangs, windows, doors, and crafting/storage stations.
 4. **Finishing touches:** Add doors, lighting, beds, and storage separately after building a basic cabin shell.
+5. **Final check:** Verify the entrance is reachable and the roof, windows, doors, lights, and interior match the chosen design. Count unfinished or wrongly oriented blocks before claiming completion.

@@ -39,7 +39,7 @@ class TaskManager extends EventEmitter {
   attachBot(bot) {
     if (this.boundBot !== bot) {
       this.boundBot?.removeListener?.('game', this.onGameChange);
-      if (this.boundBot && this.activeTask) this.pauseCurrentTask('Connection replaced; validating task context.');
+      if (this.boundBot && this.activeTask) this.pauseCurrentTask('Connection replaced; validating task context.', { resumeOnReconnect: true });
       this.boundBot = bot;
       this.onGameChange = () => this.syncContext(bot);
       bot?.on?.('game', this.onGameChange);
@@ -93,14 +93,16 @@ class TaskManager extends EventEmitter {
     }
 
     const executionContext = this.syncContext();
-
     let project = this.projects?.findResume(cleanInstruction, { dimension: executionContext.dimension, version: this.connectionManager?.getBot()?.version });
     if (project && this.connectionManager?.getBot()?.entity) reopenChangedComponents(project, this.connectionManager.getBot());
     if (!project && resumeRequest(cleanInstruction) && this.memoryManager) {
       const bot = this.connectionManager?.getBot();
-      if (bot?.entity) for (const previous of this.memoryManager.getLegacyBuildTasks?.(20) || this.memoryManager.getRecentTasks(20)) {
-        if (previous.status === 'completed' || !previous.progress?.latestBlueprintTargets?.length) continue;
-        project = this.projects?.migrateLegacy(previous, bot); if (project) break;
+      if (bot?.entity) {
+        for (const previous of this.memoryManager.getLegacyBuildTasks?.(20) || this.memoryManager.getRecentTasks(20)) {
+          if (previous.status === 'completed' || !previous.progress?.latestBlueprintTargets?.length) continue;
+          project = this.projects?.migrateLegacy(previous, bot);
+          if (project) break;
+        }
       }
     }
     const previous = project && (this.activeTask?.progress?.projectId === project.id ? this.activeTask : this.memoryManager?.getTask?.(project.taskId));
@@ -119,12 +121,28 @@ class TaskManager extends EventEmitter {
       status: 'pending',
       priority: Math.min(10, Math.max(1, Number(priority) || 5)),
       plan: reusePlan ? JSON.parse(JSON.stringify(previous?.plan || [])) : [],
-      progress: project ? { ...restored, command: cleanInstruction, scope: scopeFor(this.config), projectId: project.id, resumeRequest: cleanInstruction,
-        resumeExistingProject: true, localProjectPending: pendingComponents(project).length > 0,
-        projectPendingComponents: pendingComponents(project).length,
-        cycleCount: 0, localBatchCount: 0, efficiency: {}, conversationHistory: [], clearAreaPlans: {}, unverifiedStructureAnswers: 0 } : {
-        command: cleanInstruction, scope: scopeFor(this.config), ...(resumeRequest(cleanInstruction) ? { resumeExistingProject: true, missingProjectMemory: true } : {}),
-      },
+      progress: project
+        ? {
+            ...restored,
+            command: cleanInstruction,
+            scope: scopeFor(this.config),
+            projectId: project.id,
+            resumeRequest: cleanInstruction,
+            resumeExistingProject: true,
+            localProjectPending: pendingComponents(project).length > 0,
+            projectPendingComponents: pendingComponents(project).length,
+            cycleCount: 0,
+            localBatchCount: 0,
+            efficiency: {},
+            conversationHistory: [],
+            clearAreaPlans: {},
+            unverifiedStructureAnswers: 0,
+          }
+        : {
+            command: cleanInstruction,
+            scope: scopeFor(this.config),
+            ...(resumeRequest(cleanInstruction) ? { resumeExistingProject: true, missingProjectMemory: true } : {}),
+          },
       currentStep: reusePlan ? previous?.currentStep || 0 : 0,
       errorCode: null,
       errorMessage: null,
@@ -136,8 +154,12 @@ class TaskManager extends EventEmitter {
     };
     task.progress.executionContext = executionContext;
     task.progress.contextPending = !this.connectionManager?.getBot()?.entity;
-    if (project) { project.taskId = task.id; project.status = 'unfinished'; this.projects.save(project);
-      this.logger?.info?.(`Resuming saved project ${project.id} at its original site; no new house/site will be selected.`); }
+    if (project) {
+      project.taskId = task.id;
+      project.status = 'unfinished';
+      this.projects.save(project);
+      this.logger?.info?.(`Resuming saved project ${project.id} at its original site; no new house/site will be selected.`);
+    }
 
     this.lastTask = {
       id: task.id,
@@ -165,9 +187,10 @@ class TaskManager extends EventEmitter {
    */
   rerunLastTask({ requestedBy = null } = {}) {
     let source = this.lastTask;
-    if (source && !sameContext(source.executionContext, liveContext(this.connectionManager?.getBot(), this.config))) source = null;
+    const currentCtx = liveContext(this.connectionManager?.getBot(), this.config);
+    if (source && source.executionContext && !sameContext(source.executionContext, currentCtx)) source = null;
     if (!source && this.memoryManager) {
-      const recent = this.memoryManager.getRecentTasks(20).filter(task => sameContext(task.progress?.executionContext, liveContext(this.connectionManager?.getBot(), this.config)));
+      const recent = this.memoryManager.getRecentTasks(20).filter(task => !task.progress?.executionContext || sameContext(task.progress.executionContext, currentCtx));
       if (recent.length > 0) {
         source = {
           instruction: recent[0].instruction,
@@ -191,35 +214,58 @@ class TaskManager extends EventEmitter {
    * Load unfinished tasks from SQLite (e.g. after reconnect or bot restart)
    * and resume them when connected.
    */
-  resumePersistedTasks({ manual = false } = {}) {
+  resumePersistedTasks({ includeManual = true, includeEmergency = false, manual = false } = {}) {
     if (!this.memoryManager) return [];
     this.syncContext?.();
-    // Never recover unknown legacy context or transplant a survival plan into
-    // creative. Explicit project resume can revalidate its saved geometry.
     const latestId = this.memoryManager.getRecentTasks?.(1)[0]?.id;
-    const resumable = this.memoryManager.getActiveOrResumableTasks().filter(task => (!latestId || task.id === latestId) && sameContext(task.progress?.executionContext, this.runtimeContext)).slice(0, 1);
-    if (manual && resumable[0]?.progress?.projectId) {
-      const command = 'resume ' + resumable[0].instruction;
+    const allResumable = this.memoryManager.getActiveOrResumableTasks().filter(task => {
+      if (task.progress?.waitingForRepairDesign) return false;
+      if (!manual && !includeManual && task.status === 'paused' && task.progress?.pauseKind !== 'disconnect' &&
+          !(includeEmergency && task.progress?.pauseKind === 'emergency')) return false;
+      if (!manual && !includeEmergency && task.status === 'paused' && task.progress?.pauseKind === 'emergency') return false;
+      if (latestId && task.id !== latestId) return false;
+      if (task.progress?.executionContext && !sameContext(task.progress.executionContext, this.runtimeContext)) return false;
+      if (!task.progress?.executionContext && this.runtimeContext?.dimension && !task.progress?.pauseKind) return false;
+      return true;
+    }).slice(0, 1);
+
+    if (manual && allResumable[0]?.progress?.projectId) {
+      const command = 'resume ' + allResumable[0].instruction;
       const selected = this.projects?.findResume(command, { dimension: this.runtimeContext?.dimension, version: this.connectionManager?.getBot()?.version });
-      if (selected && selected.id !== resumable[0].progress.projectId) return [this.enqueueTask({ instruction: command, requestedBy: 'terminal' })];
+      if (selected && selected.id !== allResumable[0].progress.projectId) {
+        return [this.enqueueTask({ instruction: command, requestedBy: 'terminal' })];
+      }
     }
-    if (manual && !resumable.length && (this.projects?.recent(20).some(project => project.status !== 'completed') || this.memoryManager.getLegacyBuildTasks?.(20).some(task => task.status !== 'completed'))) {
+    if (manual && !allResumable.length && (this.projects?.recent(20).some(project => project.status !== 'completed') || this.memoryManager.getLegacyBuildTasks?.(20).some(task => task.status !== 'completed'))) {
       return [this.enqueueTask({ instruction: 'resume building', requestedBy: 'terminal' })];
     }
-    const added = [];
 
-    for (const task of resumable) {
+    const added = [];
+    for (const task of allResumable) {
       if (task.progress?.waitingForRepairDesign) continue;
+      if (!manual && !includeManual && task.status === 'paused' && task.progress?.pauseKind !== 'disconnect' &&
+          !(includeEmergency && task.progress?.pauseKind === 'emergency')) continue;
+      if (!manual && !includeEmergency && task.status === 'paused' && task.progress?.pauseKind === 'emergency') continue;
       const alreadyQueued =
         (this.activeTask && this.activeTask.id === task.id) ||
         this.queue.some((t) => t.id === task.id);
       if (!alreadyQueued) {
         task.progress ||= {};
-        if (manual && !task.progress.projectId && task.progress.latestBlueprintTargets?.length) this.projects?.migrateLegacy(task, this.connectionManager?.getBot());
-        if (task.progress.projectId) { if (manual) { task.progress.cycleCount = 0; task.progress.localBatchCount = 0; task.progress.efficiency = {}; }
+        if (manual && !task.progress.projectId && task.progress.latestBlueprintTargets?.length) {
+          this.projects?.migrateLegacy(task, this.connectionManager?.getBot());
+        }
+        if (task.progress.projectId) {
+          if (manual) {
+            task.progress.cycleCount = 0;
+            task.progress.localBatchCount = 0;
+            task.progress.efficiency = {};
+          }
           task.progress.conversationHistory = [];
-          task.progress.resumeExistingProject = true; task.progress.localProjectPending = true; }
+          task.progress.resumeExistingProject = true;
+          task.progress.localProjectPending = true;
+        }
         task.status = 'pending';
+        delete task.progress.pauseKind;
         this.queue.push(task);
         added.push(task);
       }
@@ -235,16 +281,51 @@ class TaskManager extends EventEmitter {
     return added;
   }
 
-  pauseCurrentTask(reason = 'Paused') {
+  pauseCurrentTask(reason = 'Paused', { resumeOnReconnect = false, pauseKind = null } = {}) {
     if (this.rerunTimer) {
       clearTimeout(this.rerunTimer);
       this.rerunTimer = null;
     }
     if (!this.activeTask || !this.activeAbortController) return false;
+    this.activeTask.progress ||= {};
+    this.activeTask.progress.pauseKind = pauseKind || (resumeOnReconnect ? 'disconnect' : 'manual');
     this.activeTask._pauseRequested = true;
     this.activeTask._pauseReason = reason;
+    if (this.memoryManager) this.memoryManager.saveTask(this.activeTask);
+    const bot = this.connectionManager?.getBot();
+    if (bot) stopPathfinder(bot);
     this.activeAbortController.abort();
     return true;
+  }
+
+  async beginEmergency() {
+    const taskId = this.activeTask?.id;
+    if (!taskId || !this.activeAbortController) return null;
+    const paused = new Promise(resolve => {
+      const onPaused = task => {
+        if (task.id !== taskId) return;
+        clearTimeout(timer);
+        this.off('task_paused', onPaused);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        this.off('task_paused', onPaused);
+        resolve(false);
+      }, 3000);
+      this.on('task_paused', onPaused);
+    });
+    if (!this.pauseCurrentTask('Survival emergency', { pauseKind: 'emergency' })) return null;
+    await paused;
+    return taskId;
+  }
+
+  endEmergency(taskId, { safe = true } = {}) {
+    if (!taskId || !safe) return;
+    if (this.activeTask?.id === taskId) {
+      this._emergencyResumeRequested = taskId;
+      return;
+    }
+    this.resumePersistedTasks({ includeManual: false, includeEmergency: true });
   }
 
   cancelCurrentTask(reason = 'Cancelled by user') {
@@ -299,7 +380,18 @@ class TaskManager extends EventEmitter {
             progress: {
               cycleCount: this.activeTask.progress?.cycleCount || 0,
               lastTool: this.activeTask.progress?.lastTool || null,
+              evidence: this.activeTask.progress?.evidence || [],
               lastToolOk: this.activeTask.progress?.lastToolOk ?? null,
+              efficiency: this.activeTask.progress?.efficiency
+                ? {
+                    requests: this.activeTask.progress.efficiency.requests || 0,
+                    observations: this.activeTask.progress.efficiency.observations || 0,
+                    actionCalls: this.activeTask.progress.efficiency.actionCalls || 0,
+                    repeatedObservations: this.activeTask.progress.efficiency.repeatedObservations || 0,
+                    localBrainHits: this.activeTask.progress.efficiency.localBrainHits || 0,
+                  }
+                : null,
+              localBrainUsed: Boolean(this.activeTask.progress?.localBrainUsed),
             },
             errorMessage: this.activeTask.errorMessage,
             resultSummary: this.activeTask.resultSummary,
@@ -367,6 +459,33 @@ class TaskManager extends EventEmitter {
           this.emit('task_cancelled', finishedTask);
         } else if (finishedTask.status === 'paused') {
           this.emit('task_paused', finishedTask);
+          // Reconnect may arrive before the aborting tool has finished.
+          // Queue the same persisted task once it is actually paused.
+          const connected = this.connectionManager?.getBot();
+          if (finishedTask.progress?.pauseKind === 'disconnect' && connected?.entity) {
+            finishedTask.status = 'pending';
+            delete finishedTask.progress.pauseKind;
+            if (this.memoryManager) this.memoryManager.saveTask(finishedTask);
+            this.queue.unshift(finishedTask);
+            continue;
+          }
+          if (finishedTask.progress?.pauseKind === 'emergency' &&
+              this._emergencyResumeRequested === finishedTask.id && connected?.entity) {
+            this._emergencyResumeRequested = null;
+            finishedTask.status = 'pending';
+            delete finishedTask.progress.pauseKind;
+            if (this.memoryManager) this.memoryManager.saveTask(finishedTask);
+            this.queue.unshift(finishedTask);
+            continue;
+          }
+          if (finishedTask.errorCode === 'PROVIDER_COOLDOWN_PAUSED') {
+            const delay = Math.min(300000, Math.max(2000, Number(finishedTask.resumeAfterMs) || 60000));
+            if (this.rerunTimer) clearTimeout(this.rerunTimer);
+            this.rerunTimer = setTimeout(() => {
+              this.rerunTimer = null;
+              this.resumePersistedTasks({ includeManual: false, includeEmergency: true });
+            }, delay);
+          }
           break; // Wait for reconnect/resume
         }
 
@@ -400,6 +519,7 @@ class TaskManager extends EventEmitter {
       'TASK_CONTEXT_CHANGED',
     ]);
 
+    if (['QUANTITY_UNVERIFIED', 'CHECKLIST_INCOMPLETE'].includes(failedTask.errorCode)) return;
     if (!autoRerun || maxReruns <= 0) return;
     if (failedTask.errorCode && nonRerunnable.has(failedTask.errorCode)) return;
 
@@ -426,7 +546,7 @@ class TaskManager extends EventEmitter {
     }
     this.rerunTimer = setTimeout(() => {
       this.rerunTimer = null;
-      if (!sameContext(failedTask.progress?.executionContext, liveContext(this.connectionManager?.getBot(), this.config))) return;
+      if (failedTask.progress?.executionContext && !sameContext(failedTask.progress.executionContext, liveContext(this.connectionManager?.getBot(), this.config))) return;
       this.enqueueTask({
         instruction: failedTask.instruction,
         requestedBy: failedTask.requestedBy,

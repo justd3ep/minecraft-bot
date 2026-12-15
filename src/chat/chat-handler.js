@@ -1,11 +1,11 @@
 'use strict';
+const { isTranscriptLine } = require('../utils/command-history');
 
 const EventEmitter = require('events');
 const { isPlayerAuthorized } = require('../utils/safety');
 const { summarizeInventory } = require('../tools/inventory');
 const { redactSecrets } = require('../utils/logger');
 const { CompanionChatResponder, classifyMessageIntent } = require('./companion-chat');
-const { isTranscriptLine } = require('../utils/command-history');
 
 function escapeRegExp(text) {
   return String(text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -65,26 +65,43 @@ class ChatHandler extends EventEmitter {
 
   attachToBot(bot) {
     if (!bot || this._attachedBot === bot) return;
-    for (const [event, listener] of this._botListeners) this._attachedBot?.removeListener?.(event, listener);
+    for (const [event, listener] of this._botListeners) {
+      this._attachedBot?.removeListener?.(event, listener);
+    }
     this._botListeners = [];
     this._seenChatPackets = new WeakSet();
     this._attachedBot = bot;
-    const bind = (event, listener) => { bot.on(event, listener); this._botListeners.push([event, listener]); };
+
+    const bind = (event, listener) => {
+      bot.on(event, listener);
+      this._botListeners.push([event, listener]);
+    };
     const route = (entry, packet) => {
       if (this._attachedBot !== bot) return;
       if (packet && typeof packet === 'object') {
         if (this._seenChatPackets.has(packet)) return;
         this._seenChatPackets.add(packet);
       }
-      Promise.resolve(this.handleIncomingMessage(entry)).catch(err => {
-        this.logger?.error?.(`Minecraft chat handling failed: ${redactSecrets(err.message, [this.config.openrouter?.apiKey, this.config.nous?.apiKey].filter(Boolean))}`);
+      Promise.resolve(this.handleIncomingMessage(entry)).catch((err) => {
+        this.logger?.error?.(
+          `Minecraft chat handling failed: ${redactSecrets(
+            err.message,
+            [this.config.openrouter?.apiKey, this.config.nous?.apiKey].filter(Boolean)
+          )}`
+        );
       });
     };
-    for (const channel of ['chat', 'whisper']) bind(channel, (username, message, _translate, packet) => {
-      // Modern sender UUID metadata arrives on messagestr in the same event turn.
-      if (packet && typeof packet === 'object') queueMicrotask(() => route({ username, message, channel }, packet));
-      else route({ username, message, channel }, packet);
-    });
+
+    for (const channel of ['chat', 'whisper']) {
+      bind(channel, (username, message, _translate, packet) => {
+        // Modern sender UUID metadata arrives on messagestr in the same event turn.
+        if (packet && typeof packet === 'object') {
+          queueMicrotask(() => route({ username, message, channel }, packet));
+        } else {
+          route({ username, message, channel }, packet);
+        }
+      });
+    }
 
     bind('messagestr', (message, position, packet, sender, verified) => {
       if (position === 'game_info') return;
@@ -94,8 +111,11 @@ class ChatHandler extends EventEmitter {
         return;
       }
       if (sender && packet && typeof packet === 'object') {
-        const normalizedUuid = value => Buffer.isBuffer(value) ? value.toString('hex') : String(value || '').replace(/-/g, '').toLowerCase();
-        const player = Object.entries(bot.players || {}).find(([, entry]) => normalizedUuid(entry.uuid) === normalizedUuid(sender));
+        const normalizedUuid = (value) =>
+          Buffer.isBuffer(value) ? value.toString('hex') : String(value || '').replace(/-/g, '').toLowerCase();
+        const player = Object.entries(bot.players || {}).find(
+          ([, entry]) => normalizedUuid(entry.uuid) === normalizedUuid(sender)
+        );
         if (!player) {
           this._seenChatPackets.add(packet);
           this.logger?.debug?.('Ignored player chat: sender UUID is not in the current player list.');
@@ -103,9 +123,11 @@ class ChatHandler extends EventEmitter {
         }
         const json = packet.json || packet;
         const parts = packet.with || json.with;
-        const partText = part => {
+        const partText = (part) => {
           if (typeof part === 'string' || typeof part === 'number') return String(part);
-          if (part && typeof part.toString === 'function' && part.toString !== Object.prototype.toString) return part.toString();
+          if (part && typeof part.toString === 'function' && part.toString !== Object.prototype.toString) {
+            return part.toString();
+          }
           return typeof part?.text === 'string' ? part.text + (part.extra || []).map(partText).join('') : '';
         };
         let content = Array.isArray(parts) && parts.length >= 2 ? partText(parts.at(-1)) : '';
@@ -113,11 +135,17 @@ class ChatHandler extends EventEmitter {
         // still comes from protocol UUID metadata, never a name claimed by body text.
         if (!content) {
           const name = escapeRegExp(player[0]);
-          const match = String(message || '').replace(/§[0-9a-fklmnor]/gi, '').match(new RegExp(`^(?:\\[[^\\]\\r\\n]{1,32}\\]\\s*)*<?${name}>?\\s*(?:[:»>]| -)\\s+(.+)$`, 'i'));
+          const match = String(message || '')
+            .replace(/§[0-9a-fklmnor]/gi, '')
+            .match(new RegExp(`^(?:\\[[^\\]\\r\\n]{1,32}\\]\\s*)*<?${name}>?\\s*(?:[:»>]| -)\\s+(.+)$`, 'i'));
           content = match?.[1] || '';
         }
         if (content) {
-          const channel = /(?:commands\.message\.display\.incoming|whispers?)/i.test(packet.translate || json.translate || '') ? 'whisper' : 'chat';
+          const channel = /(?:commands\.message\.display\.incoming|whispers?)/i.test(
+            packet.translate || json.translate || ''
+          )
+            ? 'whisper'
+            : 'chat';
           route({ username: player[0], message: content.replace(/§[0-9a-fklmnor]/gi, ''), channel }, packet);
           return;
         }
@@ -127,8 +155,13 @@ class ChatHandler extends EventEmitter {
       }
       this.handleSystemMessage({ message, position });
     });
+
     const botName = bot.username || this.config.minecraft.username;
-    this.logger?.info?.(`In-game commands: @${botName} <goal> or /msg ${botName} <goal>. Authorized players: ${this.config.chat.allowAllPlayers ? 'all players' : this.config.chat.authorizedPlayers.join(', ') || '(none)'}.`);
+    this.logger?.info?.(
+      `In-game commands: @${botName} <goal> or /msg ${botName} <goal>. Authorized players: ${
+        this.config.chat.allowAllPlayers ? 'all players' : this.config.chat.authorizedPlayers.join(', ') || '(none)'
+      }.`
+    );
   }
 
   handleSystemMessage({ message, position = 'system' } = {}) {
@@ -338,10 +371,13 @@ class ChatHandler extends EventEmitter {
 
     if (!addr.addressed || !addr.text) {
       if (isPlayerAuthorized(username, this.config) && classifyMessageIntent(message).intent === 'task') {
-        const now = Date.now(), last = this._lastAddressHint.get(username.toLowerCase()) || 0;
+        const now = Date.now();
+        const last = this._lastAddressHint.get(username.toLowerCase()) || 0;
         if (now - last > 10000) {
           this._lastAddressHint.set(username.toLowerCase(), now);
-          this.logger?.info?.(`Ignored unaddressed message from authorized player "${username}". Use @${myName} <goal> or /msg ${myName} <goal>.`);
+          this.logger?.info?.(
+            `Ignored unaddressed message from authorized player "${username}". Use @${myName} <goal> or /msg ${myName} <goal>.`
+          );
         }
       }
       return { ignored: true, reason: 'not_addressed' };
@@ -389,7 +425,6 @@ class ChatHandler extends EventEmitter {
     const clean = String(instruction || '').trim();
     if (!clean) return { handled: false, reason: 'empty' };
     if (['terminal', 'dashboard'].includes(requestedBy) && isTranscriptLine(clean)) {
-      this.logger?.info?.('Ignored pasted application log output; enter the gameplay instruction itself.');
       return { handled: false, reason: 'transcript_output' };
     }
 
@@ -571,10 +606,10 @@ class ChatHandler extends EventEmitter {
       return { handled: true, mode: 'instant', command: 'help' };
     }
 
-    // 2. Conversational AI chat -> reply naturally without interrupting any running task
+    // 2. Conversational AI chat -> Minecraft chat only (terminal bare lines always execute tasks unless /chat mode='chat' is explicit)
     const canConverse =
       mode === 'chat' ||
-      (mode !== 'task' && this.companionChat?.isConversationalFeatureEnabled?.());
+      (mode !== 'task' && requestedBy !== 'terminal' && this.companionChat?.isConversationalFeatureEnabled?.());
     if (canConverse) {
       const intentInfo = classifyMessageIntent(clean, { mode });
       if (intentInfo.intent === 'chat') {
@@ -605,7 +640,9 @@ class ChatHandler extends EventEmitter {
       priority: 5,
       replaceCurrent: true,
     });
-    if (!isRemoteOperator) this.logger?.info?.(`Accepted Minecraft ${effectiveChannel} task from "${requestedBy}" (${task.id}).`);
+    if (!isRemoteOperator) {
+      this.logger?.info?.(`Accepted Minecraft ${effectiveChannel} task from "${requestedBy}" (${task.id}).`);
+    }
 
     return { handled: true, mode: 'autonomous_task', taskId: task.id };
   }

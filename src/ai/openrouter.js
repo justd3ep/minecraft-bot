@@ -56,6 +56,18 @@ class OpenRouterClient {
       openrouter: 0,
       nous: 0,
     };
+    this._modelsWithoutCacheControl = new Set();
+    const savedCooldowns = this.memoryManager?.getFact?.('provider_cooldowns');
+    if (savedCooldowns) {
+      try {
+        const parsed = JSON.parse(savedCooldowns);
+        const now = Date.now();
+        if (Number(parsed.openrouter) > now) this._providerCooldownUntil.openrouter = Number(parsed.openrouter);
+        if (Number(parsed.nous) > now) this._providerCooldownUntil.nous = Number(parsed.nous);
+      } catch (_err) {
+        // Ignore corrupt persisted cooldown JSON
+      }
+    }
     this.sessionUsage = {
       requests: 0,
       promptTokens: 0,
@@ -157,10 +169,24 @@ class OpenRouterClient {
     return clean;
   }
 
+  getProviderCooldowns(now = Date.now()) {
+    return {
+      openrouter: {
+        active: this._providerCooldownUntil.openrouter > now,
+        remainingMs: Math.max(0, (this._providerCooldownUntil.openrouter || 0) - now),
+      },
+      nous: {
+        active: this._providerCooldownUntil.nous > now,
+        remainingMs: Math.max(0, (this._providerCooldownUntil.nous || 0) - now),
+      },
+    };
+  }
+
   getUsageStats() {
     return {
       session: { ...this.sessionUsage },
       persistent: this.memoryManager ? this.memoryManager.getUsageSummary() : null,
+      cooldowns: this.getProviderCooldowns(),
     };
   }
 
@@ -407,6 +433,12 @@ class OpenRouterClient {
     }
     if (cooldownMs > 0) {
       this._providerCooldownUntil[providerName] = Date.now() + cooldownMs;
+      this.memoryManager?.rememberFact?.({
+        key: 'provider_cooldowns',
+        topic: 'system',
+        content: JSON.stringify(this._providerCooldownUntil),
+        importance: 1,
+      });
     }
   }
 
@@ -454,9 +486,23 @@ class OpenRouterClient {
       );
     }
 
+    const preparedMessages = this._sanitizeOutboundMessages(messages);
+    const usePromptCache =
+      providerCfg.isOpenRouter &&
+      this.config?.ai?.promptCacheEnabled !== false &&
+      !this._modelsWithoutCacheControl.has(activeModel) &&
+      preparedMessages.some((m) => m?.role === 'system' && typeof m.content === 'string' && m.content.length >= 256);
+
+    const withCacheControl = (msgs) =>
+      msgs.map((m) =>
+        m?.role === 'system' && typeof m.content === 'string'
+          ? { role: 'system', content: [{ type: 'text', text: m.content, cache_control: { type: 'ephemeral' } }] }
+          : m
+      );
+
     const body = {
       model: activeModel,
-      messages: this._sanitizeOutboundMessages(messages),
+      messages: usePromptCache ? withCacheControl(preparedMessages) : preparedMessages,
       max_tokens: maxTokens ?? providerCfg.maxTokens,
       temperature: temperature ?? providerCfg.temperature,
     };
@@ -484,10 +530,24 @@ class OpenRouterClient {
       }
       await this._waitForRateWindow(providerCfg, abortSignal);
 
+      let cacheFallbackDone = false;
       try {
         const result = await this._sendSingleRequest(providerCfg, body, activeModel, abortSignal);
         return result;
       } catch (err) {
+        if (err.code === 'BAD_REQUEST' && usePromptCache && !cacheFallbackDone) {
+          cacheFallbackDone = true;
+          this._modelsWithoutCacheControl.add(activeModel);
+          body.messages = preparedMessages;
+          if (this.logger) {
+            this.logger.debug(`${providerCfg.label} model "${activeModel}" rejected cache_control; retrying without prompt cache hints.`);
+          }
+          try {
+            return await this._sendSingleRequest(providerCfg, body, activeModel, abortSignal);
+          } catch (retryErr) {
+            err = retryErr;
+          }
+        }
         lastError = err;
         if (err.code === 'CANCELLED' || abortSignal?.aborted) {
           throw new OpenRouterError('Request cancelled.', { code: 'CANCELLED', retryable: false });

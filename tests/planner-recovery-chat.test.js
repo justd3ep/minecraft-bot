@@ -531,6 +531,20 @@ test('run_checklist executes an entire checklist in one API round, handles skip/
   const optToolEntry = cycleRes.executedTools.find((t) => t.name === 'step_optional_check');
   assert.equal(optToolEntry.ignoredByChecklist, true);
 
+  const partialTask = { plan: [] };
+  const calls = [];
+  const partial = await subRegistry.executeTool('run_checklist', { steps: [
+    { title: 'Build', tool: 'build_schematic', args: { planId: 'fixed' } },
+    { title: 'Furnish', tool: 'place_block', args: {} },
+  ] }, { task: partialTask, bot: { entity: {} }, executeTool: async name => {
+    calls.push(name);
+    return { ok: true, complete: false, remainingBlocks: 7, planId: 'fixed' };
+  } });
+  assert.deepEqual(calls, ['build_schematic']);
+  assert.equal(partial.checklistCompleted, false);
+  assert.equal(partial.partialStep.remainingBlocks, 7);
+  assert.deepEqual(partialTask.plan.map(step => step.status), ['partial', 'pending']);
+
   // 2. Test onError: "stop" stops immediately and leaves trailing steps pending
   const stopTask = { id: 't_stop', instruction: 'fail mid checklist', plan: [], currentStep: 0 };
   const stopRes = await subRegistry.executeTool(
@@ -617,7 +631,7 @@ test('run_checklist pauses on BATCH_LIMIT in_progress step instead of marking do
   assert.equal(chkRes.status, 'in_progress');
   assert.equal(chkRes.pausedAtStep, 1);
   assert.equal(wallCalls, 0, 'Step 2 must not execute while Step 1 is still BATCH_LIMIT in_progress');
-  assert.deepEqual(task.plan.map(p => p.status), ['in_progress', 'pending']);
+  assert.deepEqual(task.plan.map(p => p.status), ['partial', 'pending']);
 
   const cont = await registry.executeTool('continue_project', { projectId: chkRes.projectId }, { bot, task });
   assert.equal(cont.complete, true, JSON.stringify(cont));

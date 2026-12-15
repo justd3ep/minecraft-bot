@@ -1,7 +1,7 @@
 'use strict';
 
 const { normalizeMinecraftName } = require('./validation');
-const { isCreative } = require('../bot/creative');
+const { isNonSurvivalMode } = require('./creative');
 
 const HOSTILE_MOB_TYPES = new Set([
   'zombie',
@@ -265,6 +265,22 @@ function evaluateSurvivalState(bot, config) {
 
   const health = Number.isFinite(bot.health) ? bot.health : 20;
   const food = Number.isFinite(bot.food) ? bot.food : 20;
+  const nonSurvival = isNonSurvivalMode(bot);
+
+  if (nonSurvival) {
+    return {
+      spawned: true,
+      creative: String(bot.game?.gameMode || '').toLowerCase() === 'creative',
+      health,
+      food,
+      saturation: Number.isFinite(bot.foodSaturation) ? bot.foodSaturation : 0,
+      isCriticalHealth: false,
+      isLowHealth: false,
+      isLowFood: false,
+      shouldRetreat: false,
+      nearbyHostiles: [],
+    };
+  }
 
   const nearbyHostiles = [];
   if (bot.entities && bot.entity.position) {
@@ -290,10 +306,9 @@ function evaluateSurvivalState(bot, config) {
     nearbyHostiles.sort((a, b) => a.distance - b.distance);
   }
 
-  const survivalNeeds = !isCreative(bot) && bot.game?.gameMode !== 'spectator';
-  const isCriticalHealth = survivalNeeds && health <= config.safety.criticalHealthThreshold;
-  const isLowHealth = survivalNeeds && health <= config.safety.lowHealthThreshold;
-  const isLowFood = survivalNeeds && food <= config.safety.lowFoodThreshold;
+  const isCriticalHealth = health <= config.safety.criticalHealthThreshold;
+  const isLowHealth = health <= config.safety.lowHealthThreshold;
+  const isLowFood = food <= config.safety.lowFoodThreshold;
   const closestThreat = nearbyHostiles[0];
   const shouldRetreat =
     isCriticalHealth || (isLowHealth && Boolean(closestThreat && closestThreat.distance <= 8));

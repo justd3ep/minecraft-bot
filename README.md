@@ -54,6 +54,8 @@ Resume selects saved geometry matching the requested structure and observed prog
 
 Completion messages and final construction reports recheck live saved targets, including interior air space, fixtures, openings and block states. Cropped scans cannot certify the full project, and skipped occupied cells remain unfinished. Later window/door edits override older wall targets during resume. Creative item selection reuses its scratch slot across inventory updates; interior placements check floor support and sneak against interactive furniture. Full area clearing includes ores by default; a material filter explicitly reports blocks left behind. A failed site survey never uses the bot's flight height as a fallback foundation.
 
+Undo history, saved schematic plans, and constructed-structure records use the same world scope. Learned local plans require a matching game mode before replay; older entries without mode evidence must be relearned before live reuse.
+
 Construction now saves exact blueprint/schematic geometry, coordinates, component progress and world/player scope in SQLite before execution. Schematic plans, clearing bounds and edit targets survive process restarts. Resuming verifies existing blocks and requests materials only for missing blocks; already placed blocks are skipped. A partially built project's own protection zone is allowed, while unrelated protected zones remain protected.
 
 `resume building`, `continue the house`, `build again`, `/rerun` for an unfinished build, and `/resume` recover the unfinished project instead of choosing a nearby site. Named resume requests can recover an older matching project. An explicit new/another/different house request starts separately. Resume requests lock the original footprint and reject new-site searches or a replacement design. If older records lack recoverable geometry, the bot must inspect the original structure or obtain its location; it cannot silently invent another site. Legacy absolute block targets can be recovered when their recorded server/player scope matches.
@@ -64,17 +66,9 @@ Known unfinished batches use `continue_project` locally rather than asking the L
 
 ## Creative building
 
-New build sites are compared across nearby elevations, using the full requested footprint. `find_flat_build_site` surveys loaded surface columns instead of a small band around the bot's current height, checks candidate origins at one-block resolution, and ranks level land before plots needing terrain removal or filling. Its default radius is 48 blocks (up to 96); results include preparation estimates and survey coverage. Trees are separated from ground elevation. Water, existing structures, protected positions and any unknown footprint columns exclude a candidate.
-
-By default, an uneven plot is not accepted as a flat site. If no level footprint fits, the tool reports that rather than saving the current hill as the base. `allowTerraforming=true` permits estimated uneven alternatives only when terrain reshaping is wanted. Site selection itself never clears blocks.
-
 The bot reads its actual server game mode on each task. In creative mode, blueprints, schematic builds, repairs and single-block placements select required items from the creative catalog automatically, even with an empty inventory. `equip_item` can also select missing equipment; `creative_get_item` explicitly selects another item. Keep one empty inventory slot for building material selection. Existing inventory is preserved.
 
 Creative clearing (`mine_block`, `excavate_pattern`, `edit_structure`) needs no mining tools or harvest tiers and uses flight for access. The bot switches away from held weapons/debug sticks that prevent creative breaking. Destruction is verified from world blocks; it is not resource collection. `collect_blocks` directs creative tasks to item selection or intentional clearing instead of destroying resources while waiting for nonexistent drops. Block protection and configured break permissions still apply.
-
-For large creative clearing, `clear_area` takes fixed inclusive bounds (`minX`, `maxX`, `minY`, `maxY`, `minZ`, `maxZ`). A 50x50 footprint uses `maxX=minX+49`, `maxZ=minZ+49`; choose the vertical range explicitly to preserve the ground. It clears all visible blocks within reach around each hover position, then flies to the nearest remaining work. Each invocation removes up to 512 blocks or uses its time budget; `status=in_progress` returns a `planId` to resume the same region without selecting new coordinates. Completion requires `complete=true` and zero remaining targets. Filters, protected stations, unloaded chunks, server rejections and cancellation remain visible in the result. Creative `edit_structure` clearing also uses the local sweep.
-
-`MAX_CLEAR_VOLUME` defaults to 32768 cells per region. `CREATIVE_CLEAR_BATCH_DURATION_MS` defaults to 120000 ms per batch. These limit each operation, not the total amount of resumable work; the model does not need one API request per block. Plans live for the current bot session and cannot be retargeted during continuation.
 
 `move_to` uses flight in creative, and builders automatically fly within reach of elevated targets. Flight checks loaded chunks and player collision space, detours around obstacles, and stops advancing when cancelled. The bot hovers after flight; switching to survival restores normal gravity and survival material requirements. Creative tasks skip resource gathering and hunger/health emergency routines.
 
@@ -178,6 +172,14 @@ If you want a browser UI for live inventory, logs, model switching, and chat:
 3. Run `npm start` and open `http://127.0.0.1:3001`.
 
 ## Project Layout
+
+Keep external generator code in `src/builder/vendor/`, local plans in `schematics/`, and editable playbooks in `skills/`. The bot loads JavaScript directly. Java mod binaries and decompiler files are unnecessary at runtime. Learned skills and SQLite state live under `data/`.
+
+### Building workflow
+
+The tools in `src/tools/schematics.js` inspect the site and hold the plan. The blueprint engine executes supported placements using `src/builder/autobuild-policy.js`. Creative inventory and flight share `src/bot/creative.js`. The compatibility helpers in `src/utils/creative.js` retain requested stacks for other tools.
+
+AutoBuild-inspired pacing defaults to a 50 ms delay after placement and a 150-second batch budget. Adjust `BUILD_PLACEMENT_DELAY_MS` and `BUILD_BATCH_DURATION_MS` in your environment. Continue an advancing batch with the same plan ID. For a paused batch, check `pauseReason`, `stateIssues`, and missing materials first. A partial request may return `ok: true` for progress. Only `complete: true` confirms the full schematic.
 
 ```text
 src/

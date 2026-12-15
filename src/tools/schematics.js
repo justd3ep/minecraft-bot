@@ -2,14 +2,24 @@
 
 const fs = require('fs/promises');
 const crypto = require('crypto');
+const path = require('path');
 const { Vec3 } = require('vec3');
 const { LIBRARY, loadSchematic, matchesBlock, AIR } = require('../builder/schematic-library');
-const { BlueprintEngine, isReplaceableGroundCover } = require('../planning/blueprint-engine');
+const { validateArchitecture } = require('../builder/architecture-validator');
+const { BlueprintEngine, isReplaceableGroundCover, isNaturalSiteObstacle } = require('../planning/blueprint-engine');
 const { summarizeInventory } = require('./inventory');
 const { isCreative } = require('../bot/creative');
 const { projectsFor } = require('../memory/build-projects');
 const { clearCreativeTargets } = require('../planning/creative-clear');
 const { checkBlockBreakPermission, isNaturalTerrainBlock } = require('../utils/safety');
+const {
+  sameOrigin,
+  getActiveBuildSite,
+  anchorPendingBuildSite,
+  recordBuildProgress,
+  clearUncommittedAnchor,
+  ensureNearBuildOrigin,
+} = require('../planning/build-site-anchor');
 
 function inspectPlan(bot, plan, memoryManager, config = null) {
   const missing = [];
@@ -17,14 +27,19 @@ function inspectPlan(bot, plan, memoryManager, config = null) {
   const terrainConflicts = [];
   const ignoreProperties = plan.mode === 'survival_best_effort';
   const creativeAutoClear = plan.mode === 'creative' && isCreative(bot);
-  const ownZonePrefix = `build_${plan.blueprint.name}_${plan.origin.x}_${plan.origin.y}_${plan.origin.z}`;
+    const mismatches = [];
+  const ownZonePrefix = `build_${plan.blueprint.name}_${plan.origin.x}_${plan.origin.y}_${plan.origin.z}`.toLowerCase();
   for (const cell of [...plan.blueprint.blocks, ...plan.blueprint.air]) {
     const pos = plan.origin.offset(cell.dx, cell.dy, cell.dz);
     const actual = bot.blockAt(pos);
     if (!actual) { conflicts.push({ ...pos, reason: 'Unloaded' }); continue; }
-    if (matchesBlock(actual, cell, { ignoreProperties }) || (AIR.has(cell.block) && (AIR.has(actual.name) || isReplaceableGroundCover(actual)))) continue;
+    if (actual.name === cell.block && !matchesBlock(actual, cell)) {
+      mismatches.push({ x: pos.x, y: pos.y, z: pos.z, block: cell.block, reason: 'Different block state', cell });
+      continue;
+    }
+    if (matchesBlock(actual, cell) || (AIR.has(cell.block) && (AIR.has(actual.name) || isReplaceableGroundCover(actual)))) continue;
     const protection = memoryManager?.isProtectedPosition(pos);
-    if (protection?.protected && !String(protection.reason || '').startsWith(ownZonePrefix)) {
+    if (protection?.protected && !String(protection.reason || '').toLowerCase().startsWith(ownZonePrefix)) {
       conflicts.push({ ...pos, reason: 'Protected' });
       continue;
     }
@@ -37,23 +52,26 @@ function inspectPlan(bot, plan, memoryManager, config = null) {
       conflicts.push({ ...pos, actual: actual.name, reason: `Occupied by ${actual.name}, expected ${cell.block}` });
       continue;
     }
-    if (!cell.skipPlacement) missing.push(cell);
+    if (cell.skipPlacement) mismatches.push({ x: pos.x, y: pos.y, z: pos.z, block: cell.block, reason: 'Missing automatic half', cell });
+    else missing.push(cell);
   }
-  const area = BlueprintEngine.inspectBuildArea(bot, plan.origin, plan.blueprint, { memoryManager });
+  const area = BlueprintEngine.inspectBuildArea(bot, plan.origin, plan.blueprint, { memoryManager, ownZonePrefix });
   const materials = BlueprintEngine.checkInventoryMaterials({ blocks: missing }, summarizeInventory(bot).counts, bot);
-  return { missing, conflicts, terrainConflicts, area, materials };
+  return { missing, conflicts, terrainConflicts, area, materials, mismatches };
 }
 
 function createSchematicTools({ config, memoryManager, logger }) {
   const projects = projectsFor(memoryManager, config);
   const plans = new Map();
+  const fileHash = async filename => crypto.createHash('sha256')
+    .update(await fs.readFile(path.join(LIBRARY, filename))).digest('hex');
   return [
     { name: 'list_schematics', category: 'building', requiresBot: false,
-      description: 'List local WorldEdit .schem building plans with dimensions and recommended survival mode. These use exact coordinates instead of inferred bounding boxes.',
+      description: 'List local schematic building plans (.schem, .nbt, .schematic, .litematic) with dimensions, compatibility, and recommended survival mode.',
       parameters: { type: 'object', properties: {}, additionalProperties: false },
       async execute(_args, context) {
         await fs.mkdir(LIBRARY, { recursive: true });
-        const files = (await fs.readdir(LIBRARY)).filter((f) => f.endsWith('.schem'));
+        const files = (await fs.readdir(LIBRARY)).filter((f) => /\.(?:schem|nbt|schematic|litematic)$/i.test(f));
         const summaries = [];
         const version = context?.bot?.version || '1.21.11';
         const maxBuildBlocks = config?.safety?.maxBuildBlocks || 4000;
@@ -63,10 +81,12 @@ function createSchematicTools({ config, memoryManager, logger }) {
             const activeBlockCount = (loaded.blocks || []).filter((b) => !b.skipPlacement).length;
             summaries.push({
               filename,
+              format: loaded.format || 'sponge_schem',
               dimensions: loaded.dimensions,
               blockCount: activeBlockCount,
               maxBuildBlocks,
               exceedsMaxBuildBlocks: activeBlockCount > maxBuildBlocks,
+              compatibility: loaded.compatibility || null,
               recommendedMode: loaded.unsupported.length > 0 ? 'survival_best_effort' : 'strict',
             });
           } catch (_err) {
@@ -94,9 +114,28 @@ function createSchematicTools({ config, memoryManager, logger }) {
         required: ['filename', 'originX', 'originY', 'originZ'],
         additionalProperties: false,
       },
-      async execute(args, { bot, task }) {
+      async execute(args, { bot, task, abortSignal }) {
+        const dimension = bot.game?.dimension || 'overworld';
+        const activeSite = getActiveBuildSite({ task, memoryManager, dimension });
+        const requestedOrigin = { x: Math.floor(args.originX), y: Math.floor(args.originY), z: Math.floor(args.originZ) };
+        if (
+          activeSite &&
+          (activeSite.remainingBlocks === undefined || activeSite.remainingBlocks > 0) &&
+          activeSite.origin &&
+          !sameOrigin(requestedOrigin, activeSite.origin)
+        ) {
+          return {
+            ok: false,
+            errorCode: 'ACTIVE_BUILD_IN_PROGRESS',
+            error: `Unfinished "${activeSite.blueprintName}" (${activeSite.remainingBlocks ?? 'unknown'} blocks left) is already underway at (${activeSite.origin.x}, ${activeSite.origin.y}, ${activeSite.origin.z}). Resume${activeSite.planId ? ` planId="${activeSite.planId}"` : ''} at that exact origin.`,
+            activeOrigin: activeSite.origin,
+            ...(activeSite.planId ? { activePlanId: activeSite.planId } : {}),
+          };
+        }
         const mode = !args.mode || args.mode === 'auto' ? (isCreative(bot) ? 'creative' : 'strict') : args.mode;
-        if (mode === 'creative' && !isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'Creative schematic mode requires creative game mode.' };
+        if (mode === 'creative' && !isCreative(bot)) {
+          return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'Creative schematic mode requires creative game mode.' };
+        }
         const blueprint = await loadSchematic(args.filename, bot.version);
         const maxBuildBlocks = config?.safety?.maxBuildBlocks || 4000;
         const activeBlockCount = (blueprint.blocks || []).filter((b) => !b.skipPlacement).length;
@@ -107,12 +146,45 @@ function createSchematicTools({ config, memoryManager, logger }) {
             error: `Schematic "${args.filename}" requires ${activeBlockCount} blocks, exceeding MAX_BUILD_BLOCKS (${maxBuildBlocks}).`,
           };
         }
-        const plan = { blueprint, origin: new Vec3(args.originX, args.originY, args.originZ), dimension: bot.game?.dimension, version: bot.version, mode };
-        const saved = projects?.register(task, bot, 'schematic', { origin: plan.origin, blueprint, mode, filename: args.filename, identity: { origin: plan.origin, blueprint } });
+        const schematicHash = await fileHash(args.filename);
+        const planOrigin = new Vec3(requestedOrigin.x, requestedOrigin.y, requestedOrigin.z);
+        await ensureNearBuildOrigin(bot, planOrigin, { config, abortSignal });
+        const plan = { blueprint, origin: planOrigin, filename: args.filename, dimension, version: bot.version, mode, schematicHash };
+        const saved = projects?.register(task, bot, 'schematic', { origin: planOrigin, blueprint, mode, filename: args.filename, identity: { origin: planOrigin, blueprint } });
         const planId = saved ? `${saved.project.id}:${saved.component.id}` : crypto.randomUUID();
-        if (plans.size >= 20) plans.delete(plans.keys().next().value);
+        if (plans.size >= 20) {
+          const evictKey = [...plans.keys()].find((k) => k !== activeSite?.planId);
+          if (evictKey) plans.delete(evictKey);
+        }
         plans.set(planId, plan);
+        memoryManager?.saveSchematicPlan?.({
+          planId,
+          filename: args.filename,
+          schematicHash,
+          origin: plan.origin,
+          dimension,
+          version: bot.version,
+          mode,
+        });
         const report = inspectPlan(bot, plan, memoryManager, config);
+        if (!report.conflicts.length && !report.area.hazardCount && (!activeSite || sameOrigin(plan.origin, activeSite.origin))) {
+          anchorPendingBuildSite({
+            task,
+            memoryManager,
+            dimension,
+            site: {
+              tool: 'build_schematic',
+              filename: args.filename,
+              blueprintName: blueprint.name,
+              planId,
+              mode,
+              version: bot.version,
+              schematicHash,
+              origin: plan.origin,
+              remainingBlocks: report.missing.length,
+            },
+          });
+        }
         const footprint = Math.max(1, blueprint.dimensions.width * blueprint.dimensions.length);
         const severeAirGap = !isCreative(bot) && report.area.airBelowCount > Math.floor(footprint * 0.15);
         const strictBuildable = !blueprint.unsupported.length && !report.conflicts.length && (isCreative(bot) || report.area.airBelowCount === 0) && report.materials.hasAllMaterials;
@@ -125,7 +197,9 @@ function createSchematicTools({ config, memoryManager, logger }) {
             : !isCreative(bot) && report.area.airBelowCount > 0
               ? 'Minor ground dips below origin; fill foundation or pick a flatter site via find_flat_build_site.'
               : !report.materials.hasAllMaterials
-                ? (isCreative(bot) ? 'Check creative item names and inventory API access; these materials are unavailable in the creative catalog.' : 'Gather missing materials or try a procedural build_blueprint (wooden_house / house / shelter) matching inventory.')
+                ? (isCreative(bot)
+                  ? 'Check creative item names and inventory API access; these materials are unavailable in the creative catalog.'
+                  : 'Gather missing materials or try a procedural build_blueprint (wooden_house / house / shelter) matching inventory.')
                 : null;
         return {
           ok: true,
@@ -139,11 +213,14 @@ function createSchematicTools({ config, memoryManager, logger }) {
           creativeBuildable,
           strictBuildable,
           survivalBestEffortBuildable,
+          stateIssues: report.mismatches.slice(0, 8).map(({ cell: _cell, ...rest }) => rest),
           missingCount: report.missing.length,
           conflictCount: report.conflicts.length,
           conflicts: report.conflicts.slice(0, 15),
           materials: report.materials,
           area: report.area,
+          compatibility: blueprint.compatibility || null,
+          architecture: validateArchitecture(blueprint),
           ...(hint ? { hint } : {}),
         };
       } },
@@ -154,20 +231,96 @@ function createSchematicTools({ config, memoryManager, logger }) {
         properties: {
           planId: { type: 'string' },
           allowPartial: { type: 'boolean', default: false, description: 'In survival_best_effort mode, place available materials now instead of failing on missing exotic items.' },
+          clearArea: { type: 'boolean', default: false, description: 'If true, nukes all non-protected, non-hazard obstacles (e.g. dirt, trees, stones, stray blocks) inside the schematic bounds before building.' },
         },
         required: ['planId'],
         additionalProperties: false,
       },
-      async execute({ planId, allowPartial = false }, { bot, abortSignal, task }) {
+      async execute({ planId, allowPartial = false, clearArea = false }, { bot, abortSignal, task }) {
+        const dimension = bot.game?.dimension || 'overworld';
         let plan = plans.get(planId);
-        const [projectId, componentId] = planId.split(':');
-        const project = projects?.get(projectId), component = project?.components.find(c => c.id === componentId && c.kind === 'schematic');
-        if (!plan && component) plan = { ...component.data, origin: new Vec3(component.data.origin.x, component.data.origin.y, component.data.origin.z), dimension: project.dimension, version: project.version };
+        const [projectId, componentId] = String(planId).split(':');
+        const project = projectId ? projects?.get(projectId) : null;
+        const component = project?.components.find(c => c.id === componentId && c.kind === 'schematic');
+        if (!plan && component) {
+          plan = {
+            ...component.data,
+            origin: new Vec3(component.data.origin.x, component.data.origin.y, component.data.origin.z),
+            dimension: project.dimension,
+            version: project.version,
+          };
+          plans.set(planId, plan);
+        }
+        const savedActive = getActiveBuildSite({ task, memoryManager, dimension });
+        if (plan?.filename) {
+          const expectedHash = (savedActive?.planId === planId && savedActive.schematicHash) || plan.schematicHash;
+          if (expectedHash && (await fileHash(plan.filename)) !== expectedHash) {
+            return { ok: false, errorCode: 'SCHEMATIC_CHANGED', error: 'The saved schematic file changed. Inspect it again before building.' };
+          }
+        }
+        if (!plan) {
+          const persistedPlan = memoryManager?.getSchematicPlan?.(planId);
+          const saved = persistedPlan || (savedActive?.planId === planId ? savedActive : null);
+          const expectedHash = (savedActive?.planId === planId && savedActive.schematicHash) || saved?.schematicHash;
+          if (saved && saved.filename && expectedHash &&
+              saved.version === bot.version && saved.dimension === dimension) {
+            const blueprint = await loadSchematic(saved.filename, bot.version);
+            if (await fileHash(saved.filename) !== expectedHash) {
+              return { ok: false, errorCode: 'SCHEMATIC_CHANGED', error: 'The saved schematic file changed. Inspect it again before building.' };
+            }
+            plan = { blueprint, origin: new Vec3(saved.origin.x, saved.origin.y, saved.origin.z),
+              filename: saved.filename, dimension, version: bot.version, mode: saved.mode || 'strict', schematicHash: expectedHash };
+            if (plans.size >= 20) {
+              const evictKey = [...plans.keys()].find((k) => k !== savedActive?.planId && k !== planId);
+              if (evictKey) plans.delete(evictKey);
+            }
+            plans.set(planId, plan);
+          }
+        }
         if (!plan || plan.version !== bot.version || plan.dimension !== bot.game?.dimension) return { ok: false, errorCode: 'INVALID_BUILD_PLAN', error: 'Inspect the schematic in this world first.' };
+        const activeSite = getActiveBuildSite({ task, memoryManager, dimension });
+        if (activeSite && (activeSite.remainingBlocks === undefined || activeSite.remainingBlocks > 0) && activeSite.origin && !sameOrigin(plan.origin, activeSite.origin)) {
+          return {
+            ok: false,
+            errorCode: 'ACTIVE_BUILD_IN_PROGRESS',
+            error: `Unfinished "${activeSite.blueprintName}" (${activeSite.remainingBlocks ?? 'unknown'} blocks left) is already underway at (${activeSite.origin.x}, ${activeSite.origin.y}, ${activeSite.origin.z}). Resume that exact origin instead of building somewhere else.`,
+            activeOrigin: activeSite.origin,
+          };
+        }
+        const batchStartedAt = Date.now();
+        // Reserve an 80s safety buffer below ToolRegistry's 180s timeout so partial batches save & return cleanly.
+        const maxBatchMs = Math.min(config?.safety?.buildBatchDurationMs ?? 100000, 100000);
+        const batchDeadlineAt = batchStartedAt + maxBatchMs;
+        await ensureNearBuildOrigin(bot, plan.origin, { config, abortSignal });
         const isBestEffort = plan.mode === 'survival_best_effort';
         const creativePlan = plan.mode === 'creative';
-        if (creativePlan && !isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'Creative mode ended; re-inspect the plan using survival constraints.' };
-        const report = inspectPlan(bot, plan, memoryManager, config);
+        if (creativePlan && !isCreative(bot)) {
+          return {
+            ok: false,
+            errorCode: 'CREATIVE_REQUIRED',
+            error: 'Creative mode ended; re-inspect the plan using survival constraints.',
+          };
+        }
+        let report = inspectPlan(bot, plan, memoryManager, config);
+        const ownZonePrefix = `build_${plan.blueprint.name}_${plan.origin.x}_${plan.origin.y}_${plan.origin.z}`.toLowerCase();
+        const hasNaturalConflict = report.conflicts.some((c) => c.actual && isNaturalSiteObstacle({ name: c.actual, boundingBox: 'block' }));
+        if (clearArea === true || hasNaturalConflict) {
+          const clearDeadlineAt = Math.min(batchDeadlineAt - 20000, Date.now() + 35000);
+          if (clearDeadlineAt > Date.now()) {
+            const cleared = await BlueprintEngine.clearBuildArea(bot, plan.origin, plan.blueprint, {
+              config,
+              memoryManager,
+              logger,
+              abortSignal,
+              ownZonePrefix,
+              clearMode: clearArea === true ? 'nuke' : 'terrain',
+              deadlineAt: clearDeadlineAt,
+            });
+            if (cleared.clearedCount > 0) {
+              report = inspectPlan(bot, plan, memoryManager, config);
+            }
+          }
+        }
         const footprint = Math.max(1, plan.blueprint.dimensions.width * plan.blueprint.dimensions.length);
         const severeAirGap = !isCreative(bot) && (report.area.airBelowCount > Math.floor(footprint * 0.15) || report.area.solidGroundCount === 0);
         const missingMaterialsNow = !report.materials.hasAllMaterials && !(isBestEffort && allowPartial);
@@ -180,7 +333,9 @@ function createSchematicTools({ config, memoryManager, logger }) {
           missingMaterialsNow
         ) {
           const failureReasons = [];
-          if (creativePlan && plan.blueprint.unsupported.includes('entity or block-entity data')) failureReasons.push('entity/block-entity NBT cannot be reproduced by player placement');
+          if (creativePlan && plan.blueprint.unsupported.includes('entity or block-entity data')) {
+            failureReasons.push('entity/block-entity NBT cannot be reproduced by player placement');
+          }
           if (!isBestEffort && !creativePlan && plan.blueprint.unsupported.length) {
             failureReasons.push('design uses directional/state blocks (re-inspect with mode="survival_best_effort")');
           }
@@ -195,6 +350,26 @@ function createSchematicTools({ config, memoryManager, logger }) {
           }
           if (missingMaterialsNow) {
             failureReasons.push(`missing materials: ${JSON.stringify(report.materials.missing)}`);
+          }
+          if ((report.conflicts.length || severeAirGap || report.area.hazardCount) && !missingMaterialsNow) {
+            clearUncommittedAnchor({ task, memoryManager, dimension });
+          } else if (missingMaterialsNow) {
+            anchorPendingBuildSite({
+              task,
+              memoryManager,
+              dimension,
+              site: {
+                tool: 'build_schematic',
+                filename: plan.filename || null,
+                blueprintName: plan.blueprint.name,
+                planId,
+                mode: plan.mode,
+                version: plan.version,
+                schematicHash: plan.schematicHash,
+                origin: plan.origin,
+                remainingBlocks: report.missing.length,
+              },
+            });
           }
           return {
             ok: false,
@@ -248,31 +423,89 @@ function createSchematicTools({ config, memoryManager, logger }) {
           const inv = summarizeInventory(bot).counts;
           targetBlocks = report.missing.filter((step) => {
             const key = step.item || step.block;
-            return (inv[key] || 0) > 0;
+            const needed = step.itemCount || 1;
+            if ((inv[key] || 0) < needed) return false;
+            inv[key] -= needed;
+            return true;
           });
         }
+        const execDeadlineAt = Math.max(Date.now() + 250, batchDeadlineAt - Math.min(8000, Math.floor(maxBatchMs * 0.1)));
         const result = await BlueprintEngine.executeBlueprint(
           bot,
           plan.origin,
           { ...plan.blueprint, blocks: targetBlocks },
-          { config, memoryManager, logger, abortSignal, survivalBestEffort: isBestEffort }
+          { config, memoryManager, logger, abortSignal, survivalBestEffort: isBestEffort, deadlineAt: execDeadlineAt }
         );
-        const after = inspectPlan(bot, plan, memoryManager, config);
-        const partialOk = isBestEffort && allowPartial && result.placed > 0 && after.conflicts.length === 0;
-        const complete = result.ok && !after.missing.length && !after.conflicts.length;
-        const inProgress = result.ok && result.status === 'in_progress' && !after.conflicts.length;
+        let after = inspectPlan(bot, plan, memoryManager, config);
+        let correctedStates = 0;
+        if (
+          after.mismatches.length > 0 &&
+          typeof bot.dig === 'function' &&
+          result.errorCode !== 'CANCELLED' &&
+          Date.now() + 2000 < batchDeadlineAt
+        ) {
+          plan.attemptedStateFixes ||= new Set();
+          const correction = await BlueprintEngine.correctMismatchedStates(bot, plan.origin, after.mismatches, {
+            config,
+            memoryManager,
+            logger,
+            abortSignal,
+            deadlineAt: batchDeadlineAt,
+            survivalBestEffort: isBestEffort,
+            skipKeys: plan.attemptedStateFixes,
+          });
+          correctedStates = correction.correctedCount || 0;
+          if (correctedStates > 0) {
+            after = inspectPlan(bot, plan, memoryManager, config);
+          }
+        }
+        const remaining = after.missing.length + after.mismatches.length;
+        const partialOk = remaining > 0 && (result.placed > 0 || correctedStates > 0) && !after.conflicts.length &&
+          (result.status === 'in_progress' || (isBestEffort && allowPartial && result.errorCode !== 'CANCELLED'));
+        const finished = result.ok && !remaining && !after.conflicts.length;
+        if (finished) {
+          recordBuildProgress({ task, memoryManager, dimension, complete: true });
+          memoryManager?.deleteSchematicPlan?.(planId);
+        } else if (result.placed > 0 || result.alreadyCorrect > 0 || correctedStates > 0 || activeSite?.committed) {
+          recordBuildProgress({
+            task,
+            memoryManager,
+            dimension,
+            site: {
+              tool: 'build_schematic',
+              filename: plan.filename || null,
+              blueprintName: plan.blueprint.name,
+              planId,
+              mode: plan.mode,
+              version: plan.version,
+              schematicHash: plan.schematicHash,
+              origin: plan.origin,
+              placed: result.placed,
+              alreadyCorrect: result.alreadyCorrect,
+              remainingBlocks: remaining,
+            },
+          });
+        }
         const outcome = {
           ...result,
-          ok: complete || inProgress || partialOk,
-          complete,
-          ...(partialOk && after.missing.length ? { errorCode: undefined, partial: true } : {}),
+          ok: finished || partialOk,
+          complete: finished,
+          status: finished ? 'complete' : result.status === 'in_progress' && result.placed > 0 ? 'in_progress' : 'paused',
+          partial: !finished && (result.placed > 0 || correctedStates > 0),
+          correctedStates,
+          stateIssueCount: after.mismatches.length,
+          stateIssues: after.mismatches.slice(0, 8).map(({ cell: _cell, ...rest }) => rest),
+          ...(!finished && !partialOk && !result.errorCode ? { errorCode: 'BUILD_INCOMPLETE', error: 'Check remaining materials, conflicts and block states before resuming.' } : {}),
           mode: plan.mode,
           planId,
-          remainingBlocks: after.missing.length,
+          remainingBlocks: remaining,
           conflictCount: after.conflicts.length,
           missingMaterials: after.materials.missing,
         };
-        if (component) { projects.update(project.id, component.id, outcome, task); outcome.projectId = project.id; }
+        if (component) {
+          projects.update(project.id, component.id, outcome, task);
+          outcome.projectId = project.id;
+        }
         return outcome;
       } },
   ];

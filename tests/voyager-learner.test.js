@@ -60,6 +60,16 @@ test('VoyagerCritic verifies quantitative goals strictly and rejects partial or 
   assert.equal(partial.remainingCount, 5);
   assert.match(partial.critique, /3\/8/);
 
+  const inflatedReport = critic.evaluate({
+    instruction: 'collect 64 oak logs',
+    status: 'completed',
+    _startSnapshot: { health: 20, inventoryCounts: {} },
+    _endSnapshot: { health: 20, inventoryCounts: { oak_log: 37 } },
+    _toolHistory: [{ name: 'collect_blocks', ok: true, args: { blockType: 'oak_log', count: 64 }, summary: { minedCount: 64, minedBlock: 'oak_log' } }],
+  }, { strictQuantity: true });
+  assert.equal(inflatedReport.success, false);
+  assert.equal(inflatedReport.remainingCount, 27);
+
   const readOnly = critic.evaluate({
     instruction: 'craft 1 iron_pickaxe',
     status: 'completed',
@@ -116,6 +126,7 @@ test('VoyagerLearner stores verified skills, upgrades versions v1->v2, and retri
     let retrieved = s.brain.voyager.retrieveSkills('need diamond pickaxe ore', 3);
     assert.equal(retrieved.length, 1);
     assert.equal(retrieved[0].version, 1);
+    assert.ok(retrieved[0].reliability > 0 && retrieved[0].reliability < 1);
     assert.ok(fs.existsSync(s.brain.voyager.listSkills()[0].skillPath));
 
     // Shorter, higher-reward safe V2 upgrades the skill!
@@ -271,7 +282,7 @@ test('TaskExecutor invokes Voyager Critic to retry partial resource shortage aut
 
     assert.equal(doneTask.status, 'completed');
     assert.equal(cycleNum, 2, 'Critic must trigger 1 continuation cycle when 3/6 iron mined');
-    assert.match(String(hints[1]), /^\[VOYAGER CRITIC\] Only obtained 3\/6 iron/);
+    assert.match(String(hints[1]), /^\[VOYAGER CRITIC\] Inventory confirms 3\/6 iron/);
     assert.equal(ironCount, 6);
   } finally {
     s.cleanup();

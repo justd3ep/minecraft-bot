@@ -271,7 +271,7 @@ test('old failed edit removed by a later completed clear is not replayed during 
 });
 
 test('a blocked initial build locks its saved project against site-search detours', async t => {
-  const f = fixture(t); f.world.set(new Vec3(1, 65, 0).toString(), 'dirt');
+  const f = fixture(t); f.world.set(new Vec3(1, 65, 0).toString(), 'cobblestone');
   const registry = f.registry();
   const first = await registry.executeTool('build_blueprint', f.spec, { bot: f.bot, task: f.task });
   assert.equal(first.errorCode, 'PROJECT_BLOCK_CONFLICT');

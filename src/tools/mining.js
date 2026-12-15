@@ -196,12 +196,16 @@ function computeBlockDigMs(bot, block, item) {
  */
 async function equipBestToolForBlock(bot, block, { requireHarvest = true } = {}) {
   if (!bot || !block) return;
-  if (isCreative(bot)) { await prepareCreativeBreak(bot); return; }
+  if (isCreative(bot)) {
+    await prepareCreativeBreak(bot);
+    return;
+  }
+  const effectiveRequireHarvest = requireHarvest;
 
   // Fallback for lightweight unit-test mock bots without prismarine-block methods
   if (typeof block.digTime !== 'function' || typeof block.canHarvest !== 'function') {
     if (bot.tool && typeof bot.tool.equipForBlock === 'function') {
-      await bot.tool.equipForBlock(block, { requireHarvest });
+      await bot.tool.equipForBlock(block, { requireHarvest: effectiveRequireHarvest });
     }
     return;
   }
@@ -216,12 +220,12 @@ async function equipBestToolForBlock(bot, block, { requireHarvest = true } = {})
 
   const preferredFamilies = getPreferredToolFamilies(block);
   const candidates = [...invItems];
-  const handAllowed = !requireHarvest || block.canHarvest(null);
+  const handAllowed = !effectiveRequireHarvest || block.canHarvest(null);
   if (handAllowed && (emptySlots >= 1 || currentHand == null)) {
     candidates.push(null);
   }
 
-  const harvestable = requireHarvest
+  const harvestable = effectiveRequireHarvest
     ? candidates.filter((item) => block.canHarvest(item ? item.type : null))
     : candidates;
 
@@ -618,6 +622,7 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal, 
           if (!perm.allowed || hasAdjacentHazard(bot, candidate.pos)) continue;
           try {
             await reachBuildTarget(bot, candidate.pos, { config, abortSignal });
+            await prepareCreativeBreak(bot);
             const oldName = candidate.block.name;
             await digSingleBlockWithAbort(bot, candidate.block, abortSignal);
             for (let w = 0; w < 4 && bot.blockAt(candidate.pos)?.name === oldName; w++) await sleep(50);
@@ -626,32 +631,29 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal, 
               clearedOne = true;
               break;
             }
-          } catch (accessErr) {
-            if (['CANCELLED', 'GAME_MODE_CHANGED'].includes(accessErr.code)) throw accessErr;
+          } catch (_clearErr) {
+            // Try next natural access blocker
           }
         }
-        if (!clearedOne) {
-          const blockingNames = neighbors.slice(0, 3).map(n => `${n.block.name}@(${n.pos.x},${n.pos.y},${n.pos.z})`).join(', ');
-          return {
-            broken: false,
-            clearedBlockers,
-            extraTargetBreaks: 0,
-            reason: blockingNames
-              ? `Target at (${pos.x}, ${pos.y}, ${pos.z}) is enclosed and blocked by ${blockingNames}.`
-              : err.message,
-          };
-        }
+        if (!clearedOne) throw err;
       }
     }
-    if (!isCreative(bot)) throw Object.assign(new Error('Creative mode ended; retry using survival tool checks.'), { code: 'GAME_MODE_CHANGED' });
+    if (!isCreative(bot)) {
+      throw Object.assign(new Error('Creative mode ended; retry using survival tool checks.'), { code: 'GAME_MODE_CHANGED' });
+    }
     const current = bot.blockAt(pos);
-    if (!current || current.name !== block.name) return { broken: false, clearedBlockers, extraTargetBreaks: 0, reason: 'Block changed before breaking.' };
+    if (!current || current.name !== block.name) {
+      return { broken: false, clearedBlockers, extraTargetBreaks: 0, reason: 'Block changed before breaking.' };
+    }
+    await prepareCreativeBreak(bot);
     await digSingleBlockWithAbort(bot, current, abortSignal);
     // Creative normally produces no drops. Verify the actual block, not inventory gains.
     for (let attempt = 0; attempt < 4; attempt++) {
       if (abortSignal?.aborted) throw Object.assign(new Error('Mining cancelled.'), { code: 'CANCELLED' });
       const after = bot.blockAt(pos);
-      if (after && after.name !== current.name) return { broken: true, clearedBlockers, extraTargetBreaks: 0 };
+      if (after && after.name !== current.name) {
+        return { broken: true, clearedBlockers, extraTargetBreaks: 0 };
+      }
       await sleep(50);
     }
     return { broken: false, clearedBlockers, extraTargetBreaks: 0, reason: 'Server did not confirm creative block removal.' };
@@ -910,7 +912,13 @@ function createMiningTools({ config, memoryManager, logger }) {
         additionalProperties: false,
       },
       async execute({ blockType, count = 8, maxDistance = 48 }, { bot, abortSignal }) {
-        if (isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_NO_DROPS', error: 'Creative breaking normally produces no item drops. Use creative_get_item to select resources, or excavate_pattern/edit_structure for intentional clearing.' };
+        if (isCreative(bot)) {
+          return {
+            ok: false,
+            errorCode: 'CREATIVE_NO_DROPS',
+            error: 'Creative breaking normally produces no item drops. Use creative_get_item to select resources, or excavate_pattern/edit_structure for intentional clearing.',
+          };
+        }
         const targetBlock = normalizeMinecraftName(blockType);
         const candidates = [targetBlock];
         if (targetBlock.endsWith('_ore') && !targetBlock.startsWith('deepslate_')) {
@@ -1448,9 +1456,15 @@ function createMiningTools({ config, memoryManager, logger }) {
             const centerZ = Math.round(layer.reduce((s, p) => s + p.z, 0) / layer.length);
             if (isCreative(bot)) {
               try {
-                await flyTo(bot, new Vec3(centerX + 0.5, minY, centerZ + 0.5), { abortSignal, maxDistance: config.safety.maxNavigationDistance });
-                stepsAdvanced++;
-              } catch (err) { stopReason = err.code || 'FLIGHT_BLOCKED'; break; }
+                await flyTo(bot, new Vec3(centerX + 0.5, minY, centerZ + 0.5), {
+                  abortSignal,
+                  maxDistance: config.safety.maxNavigationDistance,
+                });
+                stepsAdvanced += 1;
+              } catch (err) {
+                stopReason = err.code || 'FLIGHT_BLOCKED';
+                break;
+              }
               continue;
             }
             const floorCheck = bot.blockAt(new Vec3(centerX, minY - 1, centerZ));

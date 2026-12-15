@@ -8,6 +8,7 @@ const { Server: SocketIOServer } = require('socket.io');
 const { getPublicConfig } = require('../utils/config');
 const { getRecentLogs, logEvents } = require('../utils/logger');
 const { buildTelemetrySnapshot } = require('../bot/events');
+const { buildWorldModel } = require('../brain/world-model');
 
 /**
  * Local Express + Socket.IO backend for the real-time React web dashboard.
@@ -21,6 +22,7 @@ class DashboardServer {
     openrouter,
     memoryManager,
     chatHandler,
+    registry = null,
   } = {}) {
     this.config = config;
     this.logger = logger;
@@ -29,6 +31,7 @@ class DashboardServer {
     this.openrouter = openrouter;
     this.memoryManager = memoryManager;
     this.chatHandler = chatHandler;
+    this.registry = registry;
 
     this.app = express();
     this.server = http.createServer(this.app);
@@ -45,6 +48,14 @@ class DashboardServer {
     const bot = this.connectionManager?.getBot();
     const liveTelemetry =
       bot && bot.entity ? buildTelemetrySnapshot(bot, this.config) : this._latestTelemetry;
+    const activeTask = this.taskManager?.activeTask || null;
+    const usageStats = this.openrouter ? this.openrouter.getUsageStats() : null;
+    const memoryContext = this.memoryManager?.getRelevantContext?.({
+      query: activeTask?.instruction || '',
+      position: liveTelemetry?.position || null,
+      dimension: liveTelemetry?.dimension || bot?.game?.dimension || 'overworld',
+      stateSnapshot: liveTelemetry,
+    }) || null;
 
     return {
       connection: this.connectionManager ? this.connectionManager.getStatus() : null,
@@ -58,7 +69,8 @@ class DashboardServer {
         inventorySlotsFree: 36,
       },
       tasks: this.taskManager ? this.taskManager.getStatusSnapshot() : null,
-      usage: this.openrouter ? this.openrouter.getUsageStats() : null,
+      usage: usageStats,
+      worldModel: buildWorldModel({ stateSnapshot: liveTelemetry, memoryContext, task: activeTask, usage: usageStats }),
       config: getPublicConfig(this.config),
       recentChat: this.chatHandler ? this.chatHandler.getRecentMessages(40) : [],
       recentLogs: getRecentLogs(80),
@@ -68,6 +80,7 @@ class DashboardServer {
             locations: this.memoryManager.listLocations(15),
             chests: this.memoryManager.listChests(10),
             deposits: this.memoryManager.findDeposits(null, 15),
+            typed: this.memoryManager.getTypedMemorySnapshot?.(liveTelemetry?.dimension || bot?.game?.dimension || 'overworld') || null,
           }
         : null,
     };
@@ -75,10 +88,20 @@ class DashboardServer {
 
   _setupRoutes() {
     this.app.use(express.json());
-    this.app.use((_req, res, next) => {
+    this.app.use((req, res, next) => {
       res.setHeader('Access-Control-Allow-Origin', '*');
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization,X-Dashboard-Token');
+      if (req.method === 'OPTIONS') return res.sendStatus(204);
+      const token = String(this.config?.dashboard?.authToken || '').trim();
+      if (token && req.path.startsWith('/api/') && req.path !== '/api/health') {
+        const bearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+        const headerToken = String(req.headers['x-dashboard-token'] || '').trim();
+        const queryToken = String(req.query?.token || '').trim();
+        if (bearer !== token && headerToken !== token && queryToken !== token) {
+          return res.status(401).json({ ok: false, error: 'Unauthorized: invalid or missing dashboard token.' });
+        }
+      }
       next();
     });
 
@@ -102,6 +125,7 @@ class DashboardServer {
 
     this.app.get('/api/memory', (_req, res) => {
       if (!this.memoryManager) return res.json({ ok: true, data: null });
+      const dim = this.connectionManager?.getBot?.()?.game?.dimension || 'overworld';
       res.json({
         ok: true,
         data: {
@@ -109,6 +133,7 @@ class DashboardServer {
           locations: this.memoryManager.listLocations(50),
           chests: this.memoryManager.listChests(30),
           deposits: this.memoryManager.findDeposits(null, 30),
+          typed: this.memoryManager.getTypedMemorySnapshot?.(dim) || null,
         },
       });
     });
@@ -171,6 +196,24 @@ class DashboardServer {
     this.app.post('/api/control/resume', (_req, res) => {
       const resumed = this.taskManager.resumePersistedTasks();
       res.json({ ok: true, resumedCount: resumed.length });
+    });
+
+    this.app.post('/api/control/undo', async (_req, res) => {
+      try {
+        const bot = this.connectionManager?.getBot();
+        if (!bot || !bot.entity || !this.registry) {
+          return res.status(400).json({ ok: false, error: 'Bot is not spawned or tool registry is unavailable.' });
+        }
+        const result = await this.registry.executeTool('rollback_structure_edits', {}, {
+          bot,
+          config: this.config,
+          memoryManager: this.memoryManager,
+        });
+        this.io.emit('state:update', this._buildStatePayload());
+        res.json({ ok: Boolean(result.ok), result });
+      } catch (err) {
+        res.status(500).json({ ok: false, error: err.message });
+      }
     });
 
     this.app.post('/api/control/reconnect', async (_req, res) => {

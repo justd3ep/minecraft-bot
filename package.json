@@ -13,7 +13,9 @@
     "dev": "node --watch src/index.js",
     "test": "node --test tests/*.test.js",
     "test:connection": "node scripts/test-connection.js",
+    "benchmark:live": "node scripts/benchmark-live.js",
     "test:objective": "node scripts/run-goal.js",
+    "audit:layout": "node scripts/audit-layout.js",
     "dashboard:install": "npm --prefix dashboard install",
     "dashboard:build": "npm --prefix dashboard run build",
     "dashboard:dev": "npm --prefix dashboard run dev"

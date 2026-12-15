@@ -152,9 +152,16 @@ function createInventoryTools({ config }) {
       name: 'creative_get_item',
       category: 'crafting',
       description: 'In server-confirmed creative mode, select a stack of any valid item without gathering, crafting, commands or operator permissions. Building tools do this automatically.',
-      parameters: { type: 'object', properties: { itemName: { type: 'string' } }, required: ['itemName'], additionalProperties: false },
+      parameters: {
+        type: 'object',
+        properties: { itemName: { type: 'string' } },
+        required: ['itemName'],
+        additionalProperties: false,
+      },
       async execute({ itemName }, { bot, abortSignal }) {
-        if (!isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'This tool requires creative mode.' };
+        if (!isCreative(bot)) {
+          return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'This tool requires creative mode.' };
+        }
         const item = await ensureBuildItem(bot, itemName, { abortSignal });
         return { ok: true, item: item.name, count: item.count, source: 'creative_inventory' };
       },
@@ -230,7 +237,9 @@ function createInventoryTools({ config }) {
           }
         }
 
-        if (!item && isCreative(bot)) item = await ensureBuildItem(bot, target, { abortSignal });
+        if (!item && isCreative(bot)) {
+          item = await ensureBuildItem(bot, target, { abortSignal });
+        }
 
         if (!item) {
           return {

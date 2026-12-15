@@ -976,8 +976,7 @@ class AutoLearner extends EventEmitter {
         if (isStaleOrNoisyLesson(cat, entry.text)) {
           continue;
         }
-        // Markdown lessons are portable, unlike coordinates/plan IDs from an
-        // unscoped historical server. Keep those in scoped SQLite projects.
+        // Markdown lessons are portable across worlds/sessions; skip coordinate-locked entries or creative survival recipes.
         if (/"(?:x|y|z|min[XYZ]|max[XYZ]|origin[XYZ]|center[XYZ])"\s*:\s*-?\d|"(?:planId|projectId)"\s*:|\bat\s*\(?-?\d+\s*,\s*-?\d+\s*,\s*-?\d+/i.test(entry.text)) continue;
         if ((stateSnapshot?.gameMode === 'creative' || stateSnapshot?.gameMode === 1) &&
             (cat === 'survival' || /\b(?:collect_blocks|craft_item|smelt_item|hunt_food|eat_food)\(/.test(entry.text))) continue;

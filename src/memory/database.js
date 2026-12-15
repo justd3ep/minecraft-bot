@@ -255,6 +255,68 @@ function initializeSchema(db) {
       updated_at TEXT NOT NULL,
       PRIMARY KEY(scope, task_key)
     );
+    CREATE TABLE IF NOT EXISTS schematic_plans (
+      plan_id TEXT PRIMARY KEY,
+      filename TEXT NOT NULL,
+      schematic_hash TEXT NOT NULL,
+      origin_x INTEGER NOT NULL,
+      origin_y INTEGER NOT NULL,
+      origin_z INTEGER NOT NULL,
+      dimension TEXT NOT NULL DEFAULT 'overworld',
+      version TEXT NOT NULL DEFAULT '1.21.11',
+      mode TEXT NOT NULL DEFAULT 'strict',
+      rotation INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS build_edit_history (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      dimension TEXT NOT NULL DEFAULT 'overworld',
+      task_id TEXT,
+      description TEXT NOT NULL DEFAULT '',
+      changes_json TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS constructed_structures (
+      name TEXT PRIMARY KEY,
+      blueprint_name TEXT NOT NULL,
+      template TEXT,
+      dimension TEXT NOT NULL DEFAULT 'overworld',
+      origin_x INTEGER NOT NULL,
+      origin_y INTEGER NOT NULL,
+      origin_z INTEGER NOT NULL,
+      width INTEGER NOT NULL,
+      height INTEGER NOT NULL,
+      length INTEGER NOT NULL,
+      blocks_json TEXT NOT NULL DEFAULT '[]',
+      updated_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS brain_thought_processes (
+      scope TEXT NOT NULL,
+      thought_key TEXT NOT NULL,
+      instruction_sample TEXT NOT NULL,
+      goal_kind TEXT NOT NULL,
+      target_item TEXT NOT NULL DEFAULT '',
+      requested_count INTEGER,
+      thought_summary TEXT NOT NULL DEFAULT '',
+      steps_json TEXT NOT NULL DEFAULT '[]',
+      preconditions_json TEXT NOT NULL DEFAULT '{}',
+      success_count INTEGER NOT NULL DEFAULT 1,
+      fail_count INTEGER NOT NULL DEFAULT 0,
+      avg_duration_ms REAL NOT NULL DEFAULT 0,
+      last_used_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY(scope, thought_key)
+    );
+    CREATE TABLE IF NOT EXISTS brain_thought_tokens (
+      scope TEXT NOT NULL,
+      token TEXT NOT NULL,
+      thought_key TEXT NOT NULL,
+      PRIMARY KEY(scope, token, thought_key),
+      FOREIGN KEY(scope, thought_key) REFERENCES brain_thought_processes(scope, thought_key) ON DELETE CASCADE
+    );
+
     CREATE INDEX IF NOT EXISTS idx_brain_experience_task ON brain_experiences(scope, task_id, id);
     CREATE INDEX IF NOT EXISTS idx_brain_experience_curve ON brain_experiences(scope, scope_index);
     CREATE INDEX IF NOT EXISTS idx_brain_hazards ON brain_action_values(scope, dimension, cell_x, cell_z);

@@ -3,7 +3,7 @@
 const { Vec3 } = require('vec3');
 const { evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
-const { detectStructureBounds, scanStructureRegion } = require('../planning/structure-inspector');
+const { detectStructureBounds, scanStructureRegion, computeSavedBlueprintRepairDiff } = require('../planning/structure-inspector');
 const { getEquippedSlots } = require('./inventory');
 const { capabilities } = require('../bot/creative');
 const { scanCoversProject } = require('../planning/construction-verifier');
@@ -219,14 +219,14 @@ function createPerceptionTools({ config, memoryManager }) {
           centerX: { type: 'integer', description: 'Optional center X near target structure (defaults to bot X).' },
           centerY: { type: 'integer', description: 'Optional center Y near target structure (defaults to bot Y).' },
           centerZ: { type: 'integer', description: 'Optional center Z near target structure (defaults to bot Z).' },
-          searchRadius: { type: 'integer', minimum: 4, maximum: 32, default: 14 },
+          searchRadius: { type: 'integer', minimum: 4, maximum: 24, default: 14 },
           minX: { type: 'integer' },
           minY: { type: 'integer' },
           minZ: { type: 'integer' },
           maxX: { type: 'integer' },
           maxY: { type: 'integer' },
           maxZ: { type: 'integer' },
-          maxLayers: { type: 'integer', minimum: 1, maximum: 24, default: 12 },
+          maxLayers: { type: 'integer', minimum: 1, maximum: 12, default: 8 },
         },
         additionalProperties: false,
       },
@@ -266,7 +266,7 @@ function createPerceptionTools({ config, memoryManager }) {
           }
         }
 
-        for (const [min, max, limit] of [['minX', 'maxX', 36], ['minY', 'maxY', 24], ['minZ', 'maxZ', 36]]) {
+        for (const [min, max, limit] of [['minX', 'maxX', 64], ['minY', 'maxY', 64], ['minZ', 'maxZ', 64]]) {
           if (bounds[min] > bounds[max] || bounds[max] - bounds[min] + 1 > limit) {
             return {
               ok: false,
@@ -279,8 +279,17 @@ function createPerceptionTools({ config, memoryManager }) {
         const result = scanStructureRegion(bot, bounds, { maxLayers: args.maxLayers ?? 12 });
         const project = memoryManager?.projects?.get(task?.progress?.projectId);
         if (project && result.damageReport && !scanCoversProject(result, project)) result.damageReport = { ...result.damageReport, enclosureIntact: result.damageReport.isIntact, isIntact: false, overallVerdict: 'PARTIAL_SCAN', issues: [...result.damageReport.issues, 'Scan bounds cover only part of the saved build. Use the full project bounds for completion verification.'] };
+        const savedStructure = memoryManager?.findConstructedStructureNear?.({
+          dimension: bot.game?.dimension || 'overworld',
+          min: { x: bounds.minX, y: bounds.minY, z: bounds.minZ },
+          max: { x: bounds.maxX, y: bounds.maxY, z: bounds.maxZ },
+        }) || null;
+        const exactBlueprintDiff = savedStructure ? computeSavedBlueprintRepairDiff(bot, savedStructure) : null;
         return {
           ...result,
+          ...(exactBlueprintDiff
+            ? { repairMode: 'exact_repair', repairConfidence: exactBlueprintDiff.confidence, exactBlueprintDiff }
+            : {}),
           boundsSource: hasExplicitBounds ? 'explicit' : Object.keys(args).some((key) => /^(min|max)[XYZ]$/.test(key)) ? 'mixed' : 'detected',
           inferredBounds: Object.keys(bounds).filter((key) => args[key] === undefined),
           rescanArgs: { minX: bounds.minX, maxX: bounds.maxX, minY: bounds.minY, maxY: bounds.maxY, minZ: bounds.minZ, maxZ: bounds.maxZ },
