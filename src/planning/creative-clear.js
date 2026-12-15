@@ -1,7 +1,7 @@
 'use strict';
 
 const { Vec3 } = require('vec3');
-const { isCreative, prepareCreativeBreak, reachBuildTarget, canReachBlock, startCreativeHover } = require('../bot/creative');
+const { isCreative, prepareCreativeBreak, reachBuildTarget, canReachBlock, startCreativeHover, throttleCreativeAction } = require('../bot/creative');
 const { checkBlockBreakPermission } = require('../utils/safety');
 
 const air = block => block && ['air', 'cave_air', 'void_air'].includes(block.name);
@@ -15,17 +15,18 @@ async function clearCreativeTargets(bot, targets, {
   config, memoryManager, abortSignal, authorizedStructureBreak = false,
   maxBlocks = 512, durationMs = 120000, canBreak = null, onlyBlocks = null,
   moveIntoReach = reachBuildTarget, exposeTarget = null, logger,
+  allowedProtectionNames = [],
 } = {}) {
   if (!isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', complete: false, error: 'Area sweeping requires creative mode.' };
   const dimension = bot.game?.dimension, deadline = Date.now() + durationMs;
   const cells = [...new Map(targets.map(p => [key(p), new Vec3(p.x, p.y, p.z)])).values()];
   const filter = onlyBlocks?.length ? new Set(onlyBlocks) : null;
   const pending = new Map(), buckets = new Map(), failures = new Map(), deferred = new Set(), exposedTried = new Set();
-  let clearedCount = 0, movementCount = 0, alreadyClear = 0, lastTarget = null, stopReason = null;
+  let clearedCount = 0, movementCount = 0, alreadyClear = 0, lastTarget = null, stopReason = null, lastDigAt = 0;
   const matches = block => !filter || filter.has(block?.name);
   const permission = (block, p) => {
     const authorized = typeof authorizedStructureBreak === 'function' ? authorizedStructureBreak(block, p) : authorizedStructureBreak;
-    const basic = checkBlockBreakPermission(bot, block, config, memoryManager, { authorizedStructureBreak: authorized });
+    const basic = checkBlockBreakPermission(bot, block, config, memoryManager, { authorizedStructureBreak: authorized, allowedProtectionNames });
     return basic.allowed && canBreak ? canBreak(block, p) : basic;
   };
   const fail = (p, reason) => { failures.set(key(p), { x: p.x, y: p.y, z: p.z, reason }); pending.delete(key(p)); };
@@ -100,6 +101,7 @@ async function clearCreativeTargets(bot, targets, {
     if (!check.allowed) { fail(chosen, check.reason); continue; }
     try {
       await prepareCreativeBreak(bot);
+      lastDigAt = await throttleCreativeAction(bot, config, lastDigAt, abortSignal);
       if (reasonToStop()) { stopReason = reasonToStop(); break; }
       const onAbort = () => bot.stopDigging?.();
       abortSignal?.addEventListener('abort', onAbort, { once: true });
@@ -118,10 +120,11 @@ async function clearCreativeTargets(bot, targets, {
     }
   }
   // Includes gravity updates, blocks restored by the server and work from prior batches.
-  let remainingBlocks = 0;
+  let remainingBlocks = 0, excludedBlocks = 0;
   for (const p of cells) {
     const block = bot.blockAt(p);
     if (!air(block) && (!block || matches(block))) remainingBlocks++;
+    else if (block && !air(block) && !matches(block)) excludedBlocks++;
   }
   const complete = remainingBlocks === 0 && !['CANCELLED', 'GAME_MODE_CHANGED', 'DIMENSION_CHANGED'].includes(stopReason);
   const inProgress = !complete && stopReason === 'BATCH_LIMIT' && failures.size === 0;
@@ -130,6 +133,7 @@ async function clearCreativeTargets(bot, targets, {
     status: complete ? 'complete' : inProgress ? 'in_progress' : 'blocked',
     clearedCount, minedCount: clearedCount, movementCount, alreadyClear,
     totalTargets: cells.length, verifiedCount: cells.length - remainingBlocks, remainingBlocks,
+    scope: filter ? 'filtered' : 'entire_region', excludedBlocks,
     failedCount: failures.size, failedSample: [...failures.values()].slice(0, 6),
     pauseReason: complete ? null : stopReason || 'CLEARING_BLOCKED',
     ...(!complete && !inProgress ? { errorCode: stopReason || 'CLEARING_BLOCKED', error: 'Area is not fully clear; resolve the reported blocker before resuming.' } : {}),

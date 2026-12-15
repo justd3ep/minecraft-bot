@@ -2,10 +2,12 @@
 
 const { Vec3 } = require('vec3');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { isDeepStrictEqual } = require('node:util');
 
 const states = new WeakMap();
 const error = (code, message) => Object.assign(new Error(message), { code });
 const isCreative = bot => bot?.game?.gameMode === 'creative' || bot?.game?.gameMode === 1;
+const itemIdentity = item => item ? { name: item.name, type: item.type, metadata: item.metadata, nbt: structuredClone(item.nbt || null), components: structuredClone(item.components || []), removedComponents: structuredClone(item.removedComponents || []) } : null;
 
 function stateFor(bot) {
   if (!states.has(bot)) {
@@ -62,7 +64,7 @@ async function ensureBuildItem(bot, name, { abortSignal } = {}) {
   if (!definition) throw error('UNKNOWN_CREATIVE_ITEM', `No placeable item named ${name} exists in this Minecraft version.`);
   const state = stateFor(bot), slots = bot.inventory?.slots;
   if (!slots) throw error('CREATIVE_UNAVAILABLE', 'Player inventory is unavailable.');
-  if (state.slot === null || (slots[state.slot] && slots[state.slot] !== state.item)) {
+  if (state.slot === null || (slots[state.slot] && !isDeepStrictEqual(itemIdentity(slots[state.slot]), state.itemIdentity))) {
     state.slot = [...Array.from({ length: 9 }, (_, i) => i + 36), ...Array.from({ length: 27 }, (_, i) => i + 9)]
       .find(slot => !slots[slot]) ?? null;
   }
@@ -75,6 +77,7 @@ async function ensureBuildItem(bot, name, { abortSignal } = {}) {
   const confirmed = slots[state.slot];
   if (confirmed?.name !== name || confirmed.count < 1) throw error('CREATIVE_ITEM_REJECTED', `Server did not accept creative item ${name}.`);
   state.item = confirmed;
+  state.itemIdentity = itemIdentity(confirmed);
   return confirmed;
 }
 
@@ -200,7 +203,7 @@ async function flyTo(bot, target, { abortSignal, timeoutMs = 15000, maxDistance 
         await pause(50, abortSignal);
       }
     }
-    await pause(100, abortSignal);
+    await pause(bot?._client ? 150 : 100, abortSignal);
     if (abortSignal?.aborted) throw error('CANCELLED', 'Flight cancelled.');
     if (!isCreative(bot)) throw error('GAME_MODE_CHANGED', 'Creative mode ended during flight.');
     if (bot.entity.position.distanceTo(target) > 0.75) throw error('FLIGHT_NOT_VERIFIED', 'Server corrected the flight position.');
@@ -248,19 +251,20 @@ function exposedHitPoints(bot, target, { referenceBlock, faceVector } = {}) {
   return points;
 }
 
-function canHitAnyPoint(bot, position, hitPoints, target, { requireNoOverlap = false } = {}) {
+function canHitAnyPoint(bot, position, hitPoints, target, { requireNoOverlap = false, blockHeight = 1, maxReach = 4.5, maxAboveEyeDelta = 3.7 } = {}) {
   if (requireNoOverlap) {
     const overlapsTarget =
       position.x + 0.3 > target.x && position.x - 0.3 < target.x + 1 &&
       position.z + 0.3 > target.z && position.z - 0.3 < target.z + 1 &&
-      position.y + 1.8 > target.y && position.y < target.y + 1;
+      position.y + 1.8 > target.y && position.y < target.y + blockHeight;
     if (overlapsTarget) return false;
   }
   const eye = position.offset(0, bot.entity.eyeHeight ?? 1.62, 0);
   const pointsToTest = bot.world?.raycast ? hitPoints : hitPoints.slice(0, 1);
   for (const { hit, allowed } of pointsToTest) {
     const delta = hit.minus(eye), distance = delta.norm();
-    if (distance > 4.5) continue;
+    if (distance > maxReach) continue;
+    if (requireNoOverlap && (eye.y - hit.y) > maxAboveEyeDelta) continue;
     if (bot.world?.raycast && distance > 0.01) {
       const obstruction = bot.world.raycast(eye, delta.scaled(1 / distance), distance - 0.01);
       if (obstruction?.position && !obstruction.position.equals(allowed)) continue;
@@ -330,21 +334,35 @@ async function flyNear(bot, target, { range = 1.5, abortSignal, timeoutMs = 1500
   throw lastErr || error('FLIGHT_BLOCKED', 'Flight destination is obstructed or unloaded.');
 }
 
-async function reachBuildTarget(bot, target, { referenceBlock, faceVector, abortSignal, config, timeoutMs = null } = {}) {
+const DEFAULT_PLACEMENT_REACH = 3.9;
+
+function canReachPlacement(bot, target, { referenceBlock, faceVector, blockHeight = 1, config = null } = {}) {
+  if (!bot?.entity?.position) return false;
+  const maxReach = config?.safety?.placementReach ?? DEFAULT_PLACEMENT_REACH;
+  const hitPoints = exposedHitPoints(bot, target, { referenceBlock, faceVector });
+  return canHitAnyPoint(bot, bot.entity.position, hitPoints, target, {
+    requireNoOverlap: Boolean(referenceBlock && faceVector),
+    blockHeight,
+    maxReach,
+  });
+}
+
+async function reachBuildTarget(bot, target, { referenceBlock, faceVector, abortSignal, config, timeoutMs = null, blockHeight = 1, maxReach = null } = {}) {
   const hitPoints = exposedHitPoints(bot, target, { referenceBlock, faceVector });
   const requireNoOverlap = Boolean(referenceBlock && faceVector);
-  const reachable = position => canHitAnyPoint(bot, position, hitPoints, target, { requireNoOverlap });
-  if (reachable(bot.entity.position)) return;
+  const effectiveReach = maxReach ?? (requireNoOverlap ? (config?.safety?.placementReach ?? DEFAULT_PLACEMENT_REACH) : 4.2);
+  const reachable = position => canHitAnyPoint(bot, position, hitPoints, target, { requireNoOverlap, blockHeight, maxReach: effectiveReach });
+  if (reachable(bot.entity.position) && (!requireNoOverlap || Math.abs(bot.entity.position.y - target.y) <= 2.1)) return;
+  const hitCenter = hitPoints[0]?.hit || target.offset(0.5, 0.5, 0.5);
   const offsets = [
+    [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
     [0, 1, 1], [1, 1, 0], [-1, 1, 0], [0, 1, -1],
     [1, 1, 1], [-1, 1, 1], [1, 1, -1], [-1, 1, -1],
-    [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
-    [0, 2, 0], [0, 1, 2], [2, 1, 0], [-2, 1, 0], [0, 1, -2],
-    [0, 2, 1], [1, 2, 0], [-1, 2, 0], [0, 2, -1],
-    [0, 2, 2], [2, 2, 0], [-2, 2, 0], [0, 2, -2],
-    [1, 2, 1], [-1, 2, 1], [1, 2, -1], [-1, 2, -1],
-    [0, 3, 0],
     [0, 0, 2], [2, 0, 0], [-2, 0, 0], [0, 0, -2],
+    [0, 1, 2], [2, 1, 0], [-2, 1, 0], [0, 1, -2],
+    [0, 2, 0], [0, 2, 1], [1, 2, 0], [-1, 2, 0], [0, 2, -1],
+    [1, 2, 1], [-1, 2, 1], [1, 2, -1], [-1, 2, -1],
+    [0, 2, 2], [2, 2, 0], [-2, 2, 0], [0, 2, -2],
     [1, -1, 0], [-1, -1, 0], [0, -1, 1], [0, -1, -1],
   ];
   const seen = new Set();
@@ -356,7 +374,17 @@ async function reachBuildTarget(bot, target, { referenceBlock, faceVector, abort
     seen.add(k);
     if (reachable(p) && clearBody(bot, p)) candidates.push(p);
   }
-  candidates.sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position));
+  if (requireNoOverlap) {
+    const scoreCandidate = (p) => {
+      const heightPenalty = Math.abs((p.y - target.y) - 0.5);
+      const eyeDist = p.offset(0, bot.entity.eyeHeight ?? 1.62, 0).distanceTo(hitCenter);
+      const travelDist = p.distanceTo(bot.entity.position);
+      return heightPenalty * 3.0 + eyeDist * 1.5 + travelDist * 0.35;
+    };
+    candidates.sort((a, b) => scoreCandidate(a) - scoreCandidate(b));
+  } else {
+    candidates.sort((a, b) => a.distanceTo(bot.entity.position) - b.distanceTo(bot.entity.position));
+  }
   const maxBudgetMs = Number.isFinite(timeoutMs) ? timeoutMs : (config?.safety?.toolExecutionTimeoutMs || 15000);
   const overallDeadline = Date.now() + maxBudgetMs;
   let failure;
@@ -403,4 +431,18 @@ function listExposedNeighbors(bot, target) {
   return out;
 }
 
-module.exports = { isCreative, capabilities, ensureBuildItem, prepareCreativeBreak, clearBody, flightRoute, flyTo, flyNear, reachBuildTarget, canReachBlock, startCreativeHover, listExposedNeighbors };
+/** Pace rapid creative block packets when connected to a real server socket to avoid rate-limit kicks. */
+async function throttleCreativeAction(bot, config, lastActionAt = 0, abortSignal = null) {
+  const activeSocket = Boolean(bot?._client || config?.safety?.forceCreativeActionDelay);
+  const minDelayMs = activeSocket ? (config?.safety?.creativeActionDelayMs ?? 25) : 0;
+  if (minDelayMs > 0 && lastActionAt > 0) {
+    const waitMs = lastActionAt + minDelayMs - Date.now();
+    if (waitMs > 0) {
+      await pause(waitMs, abortSignal);
+      if (abortSignal?.aborted) throw error('CANCELLED', 'Cancelled during creative action pacing.');
+    }
+  }
+  return Date.now();
+}
+
+module.exports = { isCreative, capabilities, ensureBuildItem, prepareCreativeBreak, clearBody, flightRoute, flyTo, flyNear, reachBuildTarget, canReachPlacement, canReachBlock, startCreativeHover, listExposedNeighbors, throttleCreativeAction };

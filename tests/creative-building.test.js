@@ -459,6 +459,7 @@ test('blueprint auto-scaffolds floating corner stairs, cleans temp support, and 
   assert.equal(world.get('(3, 65, 5)'), 'air', 'Temporary scaffold must be removed cleanly');
 
   const placeTool = createBuildingTools({ config }).find(t => t.name === 'place_block');
+  world.set('(2, 66, 2)', 'stone'); // A top stair needs a ceiling face or a side face.
   const manual = await placeTool.execute({ blockType: 'stone_brick_stairs', x: 2, y: 65, z: 2, facing: 'east', half: 'top' }, { bot });
   assert.equal(manual.ok, true);
   assert.equal(propsMap.get('(2, 65, 2)')?.facing, 'east');
@@ -510,4 +511,193 @@ test('creative move_to handles integer corners near walls, mine_block clears unp
   const scanTool = createPerceptionTools({ config }).find(t => t.name === 'scan_structure');
   const scan = await scanTool.execute({ minX: 0, maxX: 25, minY: 64, maxY: 77, minZ: 0, maxZ: 25, maxLayers: 14 }, { bot });
   assert.equal(scan.ok, true, JSON.stringify(scan));
+});
+
+test('edit_structure batches large floors with continue_project and creative blueprint auto-clears natural dirt/ores', async () => {
+  const { MemoryManager } = require('../src/memory/memory-manager');
+  const { createProjectTools } = require('../src/tools/projects');
+  const { bot, world, config } = fixture();
+  config.safety.projectBatchPlacements = 4;
+  const mem = new MemoryManager(':memory:');
+  const editTool = createBuildingTools({ config, memoryManager: mem }).find(t => t.name === 'edit_structure');
+  const contTool = createProjectTools({ config, memoryManager: mem }).find(t => t.name === 'continue_project');
+  const task = { id: 'batch-edit', instruction: 'build stone floor', progress: {} };
+
+  const b1 = await editTool.execute({
+    operations: [{ op: 'floor', block: 'stone_bricks', minX: 0, maxX: 3, minY: 65, maxY: 65, minZ: 0, maxZ: 1 }],
+  }, { bot, task });
+  assert.equal(b1.ok, true, JSON.stringify(b1));
+  assert.equal(b1.status, 'in_progress');
+  assert.equal(b1.pauseReason, 'BATCH_LIMIT');
+  assert.equal(b1.placedCount, 4);
+  assert.equal(b1.remainingBlocks, 4);
+
+  const b2 = await contTool.execute({ projectId: b1.projectId }, { bot, task });
+  assert.equal(b2.complete, true, JSON.stringify(b2));
+  assert.equal(b2.placedCount, 4);
+
+  // Creative build_blueprint clears unprotected dirt, stone, and iron_ore in footprint automatically
+  world.set(new Vec3(10, 65, 0).toString(), 'dirt');
+  world.set(new Vec3(11, 65, 0).toString(), 'iron_ore');
+  config.safety.projectBatchPlacements = 50;
+  const buildTool = createBuildingTools({ config, memoryManager: mem }).find(t => t.name === 'build_blueprint');
+  const res = await buildTool.execute({
+    template: 'custom',
+    originX: 10,
+    originY: 65,
+    originZ: 0,
+    blocks: [
+      { dx: 0, dy: 0, dz: 0, block: 'stone_bricks' },
+      { dx: 1, dy: 0, dz: 0, block: 'stone_bricks' },
+    ],
+  }, { bot });
+  assert.equal(res.complete, true, JSON.stringify(res));
+  assert.equal(bot.blockAt(new Vec3(10, 65, 0)).name, 'stone_bricks');
+  assert.equal(bot.blockAt(new Vec3(11, 65, 0)).name, 'stone_bricks');
+  mem.close();
+});
+
+test('walls safety cap checks perimeter shell blocks instead of interior volume, and creative schematics auto-clear dirt/ores', async t => {
+  const fs = require('node:fs/promises');
+  const path = require('node:path');
+  const zlib = require('node:zlib');
+  const nbt = require('prismarine-nbt');
+  const { LIBRARY } = require('../src/builder/schematic-library');
+  const { expandEditOperations } = require('../src/planning/structure-inspector');
+  const { bot, world, config } = fixture();
+
+  // 20x6x20 bounding volume is 2400 (> 1500), but actual perimeter shell is only 456 blocks
+  const wallPlan = expandEditOperations(bot, [{
+    op: 'walls', block: 'stone_bricks', pillarMaterial: 'dark_oak_log',
+    minX: 0, maxX: 19, minY: 65, maxY: 70, minZ: 0, maxZ: 19,
+  }], { maxOpBlocks: 1500 });
+  assert.equal(wallPlan.placeTargets.length, 456);
+  assert.equal(wallPlan.warnings.some(w => /exceeds/.test(w)), false);
+
+  const hugeSolid = expandEditOperations(bot, [{
+    op: 'floor', block: 'stone_bricks', minX: 0, maxX: 49, minY: 65, maxY: 65, minZ: 0, maxZ: 49,
+  }], { maxOpBlocks: 1500 });
+  assert.equal(hugeSolid.placeTargets.length, 0);
+  assert.equal(hugeSolid.warnings.some(w => /2500 blocks.*exceeds 1500/.test(w)), true);
+
+  // Creative inspect_schematic + build_schematic auto-clear natural dirt and iron_ore in footprint
+  const filename = `test-creative-clear-${process.pid}.schem`;
+  const file = path.join(LIBRARY, filename);
+  await fs.writeFile(file, zlib.gzipSync(nbt.writeUncompressed({ type: 'compound', name: 'Schematic', value: {
+    Version: { type: 'int', value: 2 },
+    Width: { type: 'short', value: 2 },
+    Height: { type: 'short', value: 1 },
+    Length: { type: 'short', value: 1 },
+    Palette: { type: 'compound', value: { 'minecraft:oak_planks': { type: 'int', value: 0 } } },
+    BlockData: { type: 'byteArray', value: [0, 0] },
+  } })));
+  t.after(() => fs.unlink(file).catch(() => {}));
+
+  world.set(new Vec3(10, 65, 0).toString(), 'dirt');
+  world.set(new Vec3(11, 65, 0).toString(), 'iron_ore');
+  const tools = createSchematicTools({ config });
+  const inspect = tools.find(tool => tool.name === 'inspect_schematic');
+  const build = tools.find(tool => tool.name === 'build_schematic');
+  const preview = await inspect.execute({ filename, originX: 10, originY: 65, originZ: 0 }, { bot });
+  assert.equal(preview.buildable, true, JSON.stringify(preview));
+  const res = await build.execute({ planId: preview.planId }, { bot });
+  assert.equal(res.complete, true, JSON.stringify(res));
+  assert.equal(bot.blockAt(new Vec3(10, 65, 0)).name, 'oak_planks');
+  assert.equal(bot.blockAt(new Vec3(11, 65, 0)).name, 'oak_planks');
+});
+
+test('doors require solid full support below and refuse stairs fast; single blueprint refusal defers without aborting valid blocks', async () => {
+  const { bot, world, config } = fixture();
+  const readDoor = bot.blockAt, placeDoor = bot.placeBlock;
+  bot.blockAt = p => { const block = readDoor(p); return block.name.endsWith('_door') ? { ...block, getProperties: () => ({ facing: 'south', half: p.y === 67 ? 'upper' : 'lower' }) } : block; };
+  bot.placeBlock = async (ref, face) => { await placeDoor(ref, face); if (bot.heldItem.name.endsWith('_door')) world.set(ref.position.plus(face).offset(0, 1, 0).toString(), bot.heldItem.name); };
+  bot.look = async () => {};
+  bot.waitForTicks = async () => {};
+  world.set(new Vec3(2, 65, 0).toString(), 'cobblestone_stairs');
+  const buildingTools = createBuildingTools({ config });
+  const placeTool = buildingTools.find(tool => tool.name === 'place_block');
+  const editTool = buildingTools.find(tool => tool.name === 'edit_structure');
+
+  const badPlace = await placeTool.execute({ blockType: 'spruce_door', x: 2, y: 66, z: 0, facing: 'south' }, { bot });
+  assert.equal(badPlace.ok, false);
+  assert.equal(badPlace.errorCode, 'DOOR_SUPPORT_INVALID');
+  assert.match(badPlace.error, /cobblestone_stairs/);
+  assert.equal(bot.sent, 0);
+
+  const badEdit = await editTool.execute({
+    operations: [{ op: 'place', block: 'spruce_door', x: 2, y: 66, z: 0, facing: 'south' }],
+  }, { bot });
+  assert.equal(badEdit.ok, false);
+  assert.equal(badEdit.errorCode, 'STRUCTURE_EDIT_INCOMPLETE');
+  assert.equal(badEdit.failedSample[0].errorCode, 'DOOR_SUPPORT_INVALID');
+  assert.equal(bot.sent, 0);
+
+  // Valid full-block support places door cleanly
+  const okPlace = await placeTool.execute({ blockType: 'spruce_door', x: 3, y: 66, z: 0, facing: 'south' }, { bot });
+  // (3, 65, 0) is air by default, place support at (3, 65, 0) first
+  assert.equal(okPlace.errorCode, 'DOOR_SUPPORT_INVALID');
+  world.set(new Vec3(3, 65, 0).toString(), 'stone_bricks');
+  const validPlace = await placeTool.execute({ blockType: 'spruce_door', x: 3, y: 66, z: 0, facing: 'south' }, { bot });
+  assert.equal(validPlace.ok, true, JSON.stringify(validPlace));
+
+  // Single cell server refusal in blueprint must defer instead of aborting remaining valid blocks
+  const origPlace = bot.placeBlock.bind(bot);
+  bot.placeBlock = async (ref, face) => {
+    const dest = ref.position.plus(face);
+    if (dest.x === 5 && dest.y === 65 && dest.z === 0) {
+      throw new Error('Server refused to place stripped_spruce_log at (5, 65, 0): the block is still air');
+    }
+    return origPlace(ref, face);
+  };
+  const bpRes = await BlueprintEngine.executeBlueprint(bot, new Vec3(5, 65, 0), {
+    name: 'defer_single_refusal',
+    blocks: [
+      { dx: 0, dy: 0, dz: 0, block: 'stripped_spruce_log' },
+      { dx: 1, dy: 0, dz: 0, block: 'stone_bricks' },
+      { dx: 2, dy: 0, dz: 0, block: 'stone_bricks' },
+    ],
+  }, { config });
+  assert.equal(bpRes.ok, false);
+  assert.equal(bpRes.placed, 2, 'Remaining valid blocks must still be placed when 1 block refuses');
+  assert.equal(bpRes.verifiedCount, 2);
+  assert.equal(bpRes.failedCount, 1);
+});
+
+test('reachBuildTarget descends from high above to close eye-level placement reach', async () => {
+  const { reachBuildTarget } = require('../src/bot/creative');
+  const { bot, config } = fixture();
+  const target = new Vec3(5, 65, 0);
+  const referenceBlock = bot.blockAt(new Vec3(5, 64, 0));
+  const faceVector = new Vec3(0, 1, 0);
+  bot.entity.position = new Vec3(5.5, 68, 0.5); // Hovering 3 blocks directly above target (eye at 69.62)
+
+  await reachBuildTarget(bot, target, { referenceBlock, faceVector, config });
+  const eye = bot.entity.position.offset(0, 1.62, 0);
+  const hit = referenceBlock.position.offset(0.5, 0.5, 0.5).plus(faceVector.scaled(0.5));
+  assert.ok(bot.entity.position.y <= 66, `Expected bot to descend to chest/step level (<= 66), got y=${bot.entity.position.y}`);
+  assert.ok(eye.distanceTo(hit) <= 3.9, `Expected eye distance <= 3.9, got ${eye.distanceTo(hit)}`);
+});
+
+test('follow_player falls back to Creative flight on indoor NO_PATH while Survival preserves NO_PATH', async () => {
+  const { bot, config } = fixture();
+  bot.creative.flyTo = async (dest) => { bot.entity.position = dest.clone(); };
+  bot.players = {
+    Hero: { username: 'Hero', entity: { position: new Vec3(6.5, 70, 0.5) } },
+  };
+  bot.pathfinder.isMoving = () => false;
+  bot.pathfinder.setGoal = () => {
+    queueMicrotask(() => bot.emit('path_update', { status: 'noPath' }));
+  };
+  const followTool = createMovementTools({ config }).find((t) => t.name === 'follow_player');
+
+  const creativeRes = await followTool.execute({ username: 'Hero', distance: 2.5, comeOnce: true }, { bot });
+  assert.equal(creativeRes.ok, true);
+  assert.equal(creativeRes.mode, 'arrived');
+  assert.ok(bot.entity.position.distanceTo(bot.players.Hero.entity.position) <= 3);
+
+  bot.game.gameMode = 'survival';
+  await assert.rejects(
+    () => followTool.execute({ username: 'Hero', distance: 2.5, comeOnce: true }, { bot }),
+    (err) => err?.code === 'NO_PATH' || /safe route/i.test(err?.message || '')
+  );
 });

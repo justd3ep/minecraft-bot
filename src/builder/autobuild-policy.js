@@ -234,8 +234,25 @@ async function placeWithState(bot, reference, face, step, properties, { abortSig
   const half = properties.half || properties.type;
   if (half === 'top' || half === 'bottom') options.half = half;
   if (abortSignal?.aborted) throw Object.assign(new Error('Placement cancelled.'), { code: 'CANCELLED' });
-  if (bot._placeBlockWithOptions) await bot._placeBlockWithOptions(reference, face, options);
-  else await bot.placeBlock(reference, face);
+  const support = checkFixtureSupport(bot, reference.position.plus(face), step.block);
+  if (!support.ok) throw Object.assign(new Error(support.reason), { code: support.errorCode });
+  const interactive = /(?:chest|furnace|smoker|barrel|crafting_table|anvil|lectern|loom|stonecutter|_door|_trapdoor|_fence_gate|_button)$/.test(reference.name || '');
+  const wasSneaking = bot.getControlState?.('sneak') ?? bot.controlState?.sneak ?? false;
+  try {
+    if (interactive) bot.setControlState?.('sneak', true);
+    if (bot._placeBlockWithOptions) await bot._placeBlockWithOptions(reference, face, options);
+    else await bot.placeBlock(reference, face);
+  } finally {
+    if (interactive) bot.setControlState?.('sneak', wasSneaking);
+  }
+}
+
+function checkFixtureSupport(bot, target, blockName) {
+  if (!/^(?:crafting_table|(?:trapped_|ender_)?chest|(?:blast_)?furnace|smoker|barrel|(?:chipped_|damaged_)?anvil)$/.test(blockName || '')) return { ok: true };
+  const below = bot.blockAt(target.offset(0, -1, 0));
+  return below && below.boundingBox === 'block'
+    ? { ok: true }
+    : { ok: false, errorCode: 'FIXTURE_SUPPORT_MISSING', reason: `${blockName} at (${target.x},${target.y},${target.z}) has no supporting floor below. Place it on a verified floor; a nearby wall is not floor support.` };
 }
 
 function snapshotBlock(block) {
@@ -248,12 +265,43 @@ function clickWithinReach(bot, reference, face, reach = 4.5) {
   return eye.distanceTo(hit) <= reach;
 }
 
+const NON_DOOR_SUPPORT_NAME = /(?:_stairs|_slab|_door|_fence|_fence_gate|_wall|_trapdoor|_bed|_carpet|_button|_pressure_plate|_pane)$/;
+const NON_DOOR_SUPPORT_EXACT = new Set(['iron_bars', 'chest', 'trapped_chest', 'ender_chest', 'ladder', 'torch', 'wall_torch', 'lantern', 'soul_lantern', 'scaffolding']);
+
+/** Verify a Minecraft door target has full solid support below (y-1) and open headroom above (y+1). */
+function checkDoorPlacement(bot, pos, blockName) {
+  const clean = normalizeMinecraftName(blockName);
+  if (!clean || (!clean.endsWith('_door') && clean !== 'iron_door')) return { ok: true };
+  if (!bot?.blockAt) return { ok: true };
+  const below = bot.blockAt(pos.offset(0, -1, 0));
+  const belowName = normalizeMinecraftName(below?.name || '');
+  if (!below || below.boundingBox !== 'block' || NON_DOOR_SUPPORT_NAME.test(belowName) || NON_DOOR_SUPPORT_EXACT.has(belowName)) {
+    const found = belowName || 'unloaded';
+    return {
+      ok: false,
+      errorCode: 'DOOR_SUPPORT_INVALID',
+      reason: `Cannot place ${clean} at (${pos.x}, ${pos.y}, ${pos.z}): block directly below at (${pos.x}, ${pos.y - 1}, ${pos.z}) is ${found}. Doors require a full solid support block underneath (never stairs or slabs).`,
+    };
+  }
+  const above = bot.blockAt(pos.offset(0, 1, 0));
+  if (above && above.boundingBox === 'block') {
+    return {
+      ok: false,
+      errorCode: 'DOOR_HEADROOM_BLOCKED',
+      reason: `Cannot place ${clean} at (${pos.x}, ${pos.y}, ${pos.z}): upper door half (${pos.x}, ${pos.y + 1}, ${pos.z}) is occupied by ${above.name}.`,
+    };
+  }
+  return { ok: true };
+}
+
 module.exports = {
   orderBuildBlocks,
   sleep,
   placeWithState,
   snapshotBlock,
   clickWithinReach,
+  checkDoorPlacement,
+  checkFixtureSupport,
   isHorizontalDirectionalBlock,
   inferDefaultFacing,
   stairSupportBlock,

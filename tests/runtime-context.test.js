@@ -193,3 +193,32 @@ test('mode guard rejects stale model tools even if a game-change event was misse
   const result = await caller.runCycle({ systemPrompt: 'test', messages: [], toolContext: { bot: f.bot, task } });
   assert.equal(result.errorCode, 'TASK_CONTEXT_CHANGED'); assert.equal(calls, 0);
 });
+
+test('socket disconnect pauses the active task cleanly without throwing TASK_CONTEXT_CHANGED', async t => {
+  const { TaskExecutor } = require('../src/planning/executor');
+  const { RecoveryEngine } = require('../src/planning/recovery');
+  const f = setup(t);
+  let activeBot = f.bot;
+  const controller = new AbortController();
+  const task = {
+    id: 'disconnect-task',
+    instruction: 'continue building',
+    status: 'pending',
+    plan: [{ title: 'Continue build', status: 'in_progress' }],
+    progress: { executionContext: liveContext(f.bot, f.config) },
+    currentStep: 0,
+  };
+  const planner = {
+    async runReasoningCycle() {
+      activeBot = null;
+      task._pauseRequested = true;
+      task._pauseReason = 'Server connection lost; waiting to reconnect.';
+      controller.abort();
+      return { status: 'cancelled', executedTools: [], messages: [] };
+    },
+  };
+  const executor = new TaskExecutor({ config: f.config, planner, recovery: new RecoveryEngine({ config: f.config }) });
+  const finished = await executor.executeTask(task, { getBot: () => activeBot, abortController: controller });
+  assert.equal(finished.status, 'paused', finished.errorMessage);
+  assert.equal(finished.errorCode, undefined);
+});

@@ -309,16 +309,24 @@ class ExperienceBrain extends EventEmitter {
     const healthLost = (previous?.health_lost || 0) + riskHealth;
     const deaths = (previous?.deaths || 0) + riskDeaths;
     if (healthLost || deaths) q = Math.min(0, q); // Resource bonuses cannot promote known harmful behavior.
+    const errCode = String(event.outcome?.errorCode || '').trim();
+    const errMsg = String(event.outcome?.error || event.outcome?.pauseReason || '').trim();
+    const nextError =
+      event.outcome?.ok === false
+        ? this._clean([errCode, errMsg].filter(Boolean).join(': ') || 'Action failed').slice(0, 220)
+        : event.outcome?.ok === true && event.safeSuccess
+          ? ''
+          : (previous?.last_error || '');
     const p = state?.position || { x: 0, z: 0 };
     this.db.prepare(`INSERT INTO brain_action_values
-      (scope,context_key,action_key,tool_name,target,dimension,cell_x,cell_z,visits,safe_successes,failures,diamonds,health_lost,deaths,total_reward,q_value,instruction,args_json,last_seen_at)
-      VALUES (@scope,@context_key,@action_key,@tool_name,@target,@dimension,@cell_x,@cell_z,1,@safe_success,@failure,@diamonds,@risk_health,@risk_deaths,@value_reward,@q,@instruction,@args_json,@created_at)
+      (scope,context_key,action_key,tool_name,target,dimension,cell_x,cell_z,visits,safe_successes,failures,diamonds,health_lost,deaths,total_reward,q_value,instruction,args_json,last_error,last_seen_at)
+      VALUES (@scope,@context_key,@action_key,@tool_name,@target,@dimension,@cell_x,@cell_z,1,@safe_success,@failure,@diamonds,@risk_health,@risk_deaths,@value_reward,@q,@instruction,@args_json,@last_error,@created_at)
       ON CONFLICT(scope,context_key,action_key) DO UPDATE SET visits=visits+1,safe_successes=safe_successes+excluded.safe_successes,
         failures=failures+excluded.failures,diamonds=diamonds+excluded.diamonds,health_lost=health_lost+excluded.health_lost,deaths=deaths+excluded.deaths,
-        total_reward=total_reward+excluded.total_reward,q_value=excluded.q_value,instruction=excluded.instruction,args_json=excluded.args_json,last_seen_at=excluded.last_seen_at`)
+        total_reward=total_reward+excluded.total_reward,q_value=excluded.q_value,instruction=excluded.instruction,args_json=excluded.args_json,last_error=excluded.last_error,last_seen_at=excluded.last_seen_at`)
       .run({ ...data, target: event.target || '', dimension: state?.dimension || 'overworld',
         cell_x: Math.floor(p.x / 16), cell_z: Math.floor(p.z / 16), failure: event.outcome?.ok === false ? 1 : 0,
-        risk_health: riskHealth, risk_deaths: riskDeaths, value_reward: reward, q });
+        risk_health: riskHealth, risk_deaths: riskDeaths, value_reward: reward, q, last_error: nextError });
     const stmt = this.db.prepare('INSERT OR IGNORE INTO brain_policy_tokens(scope,token,context_key,action_key) VALUES (?,?,?,?)');
     for (const token of tokens(`${data.tool_name} ${event.target || ''} ${data.instruction}`)) stmt.run(this.scope, token, data.context_key, data.action_key);
   }
@@ -338,6 +346,7 @@ class ExperienceBrain extends EventEmitter {
       `Diamonds earned=${row.diamonds}; health lost=${row.health_lost}; deaths=${row.deaths}.`,
       `World scope: ${JSON.stringify(this.scope)}; context: ${JSON.stringify(contextKey)}.`,
       `Objective example: ${JSON.stringify(row.instruction)}`, `Tool/arguments: ${row.tool_name} ${row.args_json}`,
+      ...(row.last_error ? [`Last error: ${row.last_error}`] : []),
       row.health_lost || row.deaths ? 'Health loss was observed during/after this behavior; this is not proof of causation. Prefer safer routes/equipment and obey survival recovery. Health/death penalties dominate diamond bonuses.'
         : 'Reuse only when current prerequisites and world state match. One success is tentative; repeated safe successes strengthen the recommendation.',
       'SQLite is the source of truth. This file is a generated, replaceable evidence summary.', ''].join('\n');
@@ -356,8 +365,16 @@ class ExperienceBrain extends EventEmitter {
     const verified = gameplay && task.status === 'completed' && !getStructureCompletionIssue(task) && actions.some(e => e.safe_success) && task.progress?.review?.verified !== 'warning';
     const bonus = verified && !healthLoss && !deaths ? 5 : gameplay && task.status === 'failed' && actions.length && !healthLoss && !deaths ? -5 : 0;
     const episodeReturn = events.reduce((sum, e) => sum + e.reward, 0) + bonus;
-    const steps = actions.filter(e => e.safe_success || JSON.parse(e.outcome_json).ok === false)
-      .map(e => ({ tool: e.tool_name, args: JSON.parse(e.args_json), ok: JSON.parse(e.outcome_json).ok }));
+    const parsedActions = actions.map(e => ({ e, out: JSON.parse(e.outcome_json || '{}') }));
+    const steps = parsedActions
+      .filter(({ e, out }) => e.safe_success || out.ok === false)
+      .map(({ e, out }) => ({
+        tool: e.tool_name,
+        args: JSON.parse(e.args_json),
+        ok: out.ok,
+        ...(out.errorCode ? { errorCode: out.errorCode } : {}),
+      }));
+    const lastFailedOutcome = [...parsedActions].reverse().find(({ out }) => out.ok === false)?.out || null;
     const signature = tokens(task.instruction).sort().join('-');
     const id = this._record({ eventKey: `task:${this.scope}:${task.id}:${task.status}`, kind: 'workflow', toolName: 'workflow',
       actionKey: `workflow:${hash(`${signature}|${steps.map(s => s.tool).join('>')}`)}`, task, args: { steps },
@@ -365,7 +382,19 @@ class ExperienceBrain extends EventEmitter {
       after: actions.at(-1) ? JSON.parse(actions.at(-1).after_json) : null,
       reward: bonus, policyReward: verified ? episodeReturn : Math.min(-5, episodeReturn), policyHealthLoss: healthLoss, policyDeaths: deaths,
       updatePolicy: gameplay && actions.length > 0,
-      safeSuccess: verified && !healthLoss && !deaths, outcome: { ok: verified, status: task.status, episodeReturn, steps },
+      safeSuccess: verified && !healthLoss && !deaths,
+      outcome: {
+        ok: verified,
+        status: task.status,
+        episodeReturn,
+        steps,
+        ...(task.status === 'failed' || !verified
+          ? {
+              errorCode: (task.errorCode && task.errorCode !== 'NO_PROGRESS' ? task.errorCode : lastFailedOutcome?.errorCode || task.errorCode) || '',
+              error: task.errorMessage || lastFailedOutcome?.error || '',
+            }
+          : {}),
+      },
     });
     if (this.voyager?.enabled) {
       const durationMs = task.createdAt ? Math.max(0, this.now() - (Date.parse(task.createdAt) || this.now())) : 0;
@@ -418,16 +447,47 @@ class ExperienceBrain extends EventEmitter {
         ON p.scope=t.scope AND p.context_key=t.context_key AND p.action_key=t.action_key
         WHERE p.scope=? AND t.token IN (${queryTokens.map(() => '?').join(',')}) ORDER BY p.last_seen_at DESC LIMIT 80`).all(this.scope, ...queryTokens);
     }
-    const score = row => queryTokens.reduce((n, token) => n + (`${row.instruction} ${row.tool_name} ${row.target}`.toLowerCase().includes(token) ? 2 : 0), 0) +
-      Math.min(3, Math.log1p(row.visits)) + (row.deaths || row.health_lost ? 3 : row.safe_successes >= 2 ? 3 + Math.min(2, Math.max(0, row.q_value) / 10) : Math.min(1, Math.max(0, row.q_value) / 10));
     const mode = liveContext({ game: { gameMode: stateSnapshot?.gameMode } }).gameMode;
-    const filtered = candidates.filter(row => (!mode || row.context_key.endsWith(`|mode:${mode}`)) && !(row.tool_name === 'workflow' && row.safe_successes === 0 && row.health_lost === 0 && row.deaths === 0));
+    const recentFailures = this.db.prepare(`SELECT * FROM brain_action_values
+      WHERE scope=? AND failures > 0 AND last_error != ''
+      ORDER BY last_seen_at DESC LIMIT 20`).all(this.scope);
+    const seenKeys = new Set(candidates.map(r => `${r.context_key}|${r.action_key}`));
+    for (const f of recentFailures) {
+      if (mode && !f.context_key.endsWith(`|mode:${mode}`)) continue;
+      const k = `${f.context_key}|${f.action_key}`;
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        candidates.push(f);
+      }
+    }
+    const score = row => {
+      const overlap = queryTokens.reduce((n, token) => n + (`${row.instruction} ${row.tool_name} ${row.target} ${row.last_error || ''}`.toLowerCase().includes(token) ? 2 : 0), 0);
+      const failureSignal = row.failures > 0 && row.last_error ? Math.min(2.5, 1 + row.failures * 0.5) : 0;
+      return overlap + Math.min(3, Math.log1p(row.visits)) +
+        (row.deaths || row.health_lost ? 3 : row.safe_successes >= 2 ? 3 + Math.min(2, Math.max(0, row.q_value) / 10) : Math.max(failureSignal, Math.min(1, Math.max(0, row.q_value) / 10)));
+    };
+    const filtered = candidates.filter(row =>
+      (!mode || row.context_key.endsWith(`|mode:${mode}`)) &&
+      !(row.tool_name === 'workflow' && row.safe_successes === 0 && row.failures === 0 && row.health_lost === 0 && row.deaths === 0)
+    );
     const lessons = filtered.sort((a, b) => score(b) - score(a)).slice(0, limit).map(row => ({
       tool: row.tool_name, target: row.target, q: Math.round(row.q_value * 100) / 100, observations: row.visits,
-      safeSuccesses: row.safe_successes, healthLost: row.health_lost, deaths: row.deaths,
-      recommendation: row.deaths || row.health_lost ? 'caution: harm observed; use safer alternatives' : row.safe_successes >= 3 ? 'repeated safe success' : row.safe_successes > 0 ? 'tentative evidence' : 'caution: failed prerequisite or unverified',
+      safeSuccesses: row.safe_successes, failures: row.failures, healthLost: row.health_lost, deaths: row.deaths,
+      recommendation: row.deaths || row.health_lost
+        ? 'caution: harm observed; use safer alternatives'
+        : row.safe_successes >= 3 && row.q_value > 0
+          ? 'repeated safe success'
+          : row.failures > 0 && row.last_error && row.q_value < 0
+            ? `caution: ${row.last_error}`
+            : row.safe_successes > 0
+              ? 'tentative evidence'
+              : row.last_error
+                ? `caution: ${row.last_error}`
+                : 'caution: failed prerequisite or unverified',
+      ...(row.last_error ? { lastError: row.last_error } : {}),
       context: row.context_key, example: row.instruction.slice(0, 160), skillPath: row.skill_path,
       exampleWorkflow: (JSON.parse(row.args_json).steps || []).slice(0, 8).map(step => ({ tool: step.tool, ok: step.ok,
+        ...(step.errorCode ? { errorCode: step.errorCode } : {}),
         args: Object.fromEntries(Object.entries(step.args || {}).filter(([key]) =>
           ['blockType', 'itemName', 'filename', 'template', 'count', 'width', 'length', 'height', 'material', 'pattern', 'destination', 'mode'].includes(key))) })),
     }));

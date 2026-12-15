@@ -66,6 +66,54 @@ const UNBREAKABLE_OR_HAZARD_BLOCKS = new Set([
   'void_air',
 ]);
 
+const NATURAL_TERRAIN_EXACT = new Set([
+  'dirt',
+  'grass_block',
+  'coarse_dirt',
+  'rooted_dirt',
+  'podzol',
+  'mycelium',
+  'mud',
+  'muddy_mangrove_roots',
+  'sand',
+  'red_sand',
+  'gravel',
+  'clay',
+  'stone',
+  'deepslate',
+  'andesite',
+  'diorite',
+  'granite',
+  'tuff',
+  'calcite',
+  'dripstone_block',
+  'sandstone',
+  'red_sandstone',
+  'moss_block',
+  'snow_block',
+  'ice',
+  'packed_ice',
+  'netherrack',
+  'basalt',
+  'blackstone',
+  'end_stone',
+  'ancient_debris',
+  'raw_iron_block',
+  'raw_copper_block',
+  'raw_gold_block',
+  'amethyst_block',
+  'amethyst_cluster',
+  'budding_amethyst',
+]);
+
+/** Return true for natural terrain, stone, ores, and wild trees (never player-crafted masonry/wood/stations). */
+function isNaturalTerrainBlock(blockName) {
+  const n = normalizeMinecraftName(blockName);
+  if (!n || UNBREAKABLE_OR_HAZARD_BLOCKS.has(n)) return false;
+  if (NATURAL_TERRAIN_EXACT.has(n)) return true;
+  return /_(?:ore|log|leaves)$/.test(n);
+}
+
 /**
  * Determine whether a Minecraft username is authorized to command the bot.
  */
@@ -127,7 +175,7 @@ function checkBlockBreakPermission(bot, block, config, memoryManager, options = 
   // Protect player-built structures or registered protected zones unless explicitly authorized
   if (!config.safety.allowPlayerStructureBreaking && !options.authorizedStructureBreak) {
     if (memoryManager && typeof memoryManager.isProtectedPosition === 'function') {
-      const protection = memoryManager.isProtectedPosition(block.position);
+      const protection = memoryManager.isProtectedPosition(block.position, bot?.game?.dimension || 'overworld', { ignoredZoneNames: options.allowedProtectionNames || [] });
       if (protection.protected) {
         return {
           allowed: false,
@@ -267,6 +315,7 @@ module.exports = {
   HOSTILE_MOB_TYPES,
   FOOD_MOB_TYPES,
   UNBREAKABLE_OR_HAZARD_BLOCKS,
+  isNaturalTerrainBlock,
   isPlayerAuthorized,
   checkNavigationSafety,
   checkBlockBreakPermission,

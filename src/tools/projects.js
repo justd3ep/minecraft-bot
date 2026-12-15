@@ -2,7 +2,8 @@
 
 const { projectsFor } = require('../memory/build-projects');
 const { runComponent } = require('../planning/project-runner');
-const { activeComponents, pendingComponents, ownedZone, intentScore } = require('../memory/project-state');
+const { activeComponents, pendingComponents, ownedZone, intentScore, selectNextComponent, isFlatFloorOnlyProject } = require('../memory/project-state');
+const { verifyProject, reopenChangedComponents, verificationInstruction } = require('../planning/construction-verifier');
 
 function createProjectTools({ config, memoryManager, logger }) {
   const projects = projectsFor(memoryManager, config);
@@ -22,15 +23,32 @@ function createProjectTools({ config, memoryManager, logger }) {
       if (task) {
         task.progress ||= {}; task.progress.projectId = id; task.progress.resumeExistingProject = true;
       }
-      const component = pendingComponents(project)[0];
+      if (reopenChangedComponents(project, bot)) projects.save(project);
+      const component = selectNextComponent(project, {
+        activeComponentId: task?.progress?.activeComponentId,
+        maxBuildBlocks: config?.safety?.maxBuildBlocks || 4000,
+      });
       if (!component) {
         if (task?.progress) task.progress.projectPendingComponents = 0;
+        const verification = verifyProject(project, bot, { instruction: verificationInstruction(task, project) });
+        if (!verification.complete) return { ok: false, complete: false, projectId: id, errorCode: 'PROJECT_NOT_VERIFIED', error: verification.issue, verification };
         return { ok: true, complete: true, projectId: id, remainingBlocks: 0, knownComponentsComplete: true, hint: 'All saved components are complete. Check the original objective for any further requested components; do not create another building.' };
       }
       const allowedProtectionNames = project.components.filter(c => c.data.blueprint && c.data.origin).map(c => ownedZone(c.data));
-      const result = await runComponent(bot, component, { config, memoryManager, logger, abortSignal, allowedProtectionNames });
+      const result = await runComponent(bot, component, { config, memoryManager, logger, abortSignal, allowedProtectionNames, project });
       projects.update(id, component.id, result, task);
-      const after = projects.get(id), complete = pendingComponents(after).length === 0;
+      const after = projects.get(id);
+      let complete = pendingComponents(after).length === 0;
+      if (complete) {
+        const verification = verifyProject(after, bot, { instruction: verificationInstruction(task, project) });
+        if (task) task.progress.projectWorldVerification = verification;
+        if (!verification.complete) {
+          complete = false;
+          if (task) task.progress.buildVerification = null;
+          Object.assign(result, { ok: false, complete: false, errorCode: 'PROJECT_NOT_VERIFIED', error: verification.issue, remainingBlocks: verification.missingCount, verification });
+        }
+      }
+      const flatFloorOnly = complete && isFlatFloorOnlyProject(after, task?.instruction || project.instruction);
       if (task) {
         task.progress ||= {}; task.progress.projectId = id;
         const advanced = result.complete || result.placed > 0 || result.placedCount > 0 || result.clearedCount > 0;
@@ -38,13 +56,23 @@ function createProjectTools({ config, memoryManager, logger }) {
         if (activeComponents(after).filter(c => c.kind === 'clear').every(c => c.complete)) {
           for (const state of Object.values(task.progress.clearAreaPlans || {})) state.complete = true;
         }
-        if (complete && activeComponents(after).some(c => ['blueprint', 'schematic'].includes(c.kind) || c.kind === 'edit' && c.data.placeTargets?.length)) task.progress.buildVerification = { projectId: id, method: 'saved_project_targets', components: activeComponents(after).length };
+        if (complete && !flatFloorOnly && activeComponents(after).some(c => ['blueprint', 'schematic'].includes(c.kind) || c.kind === 'edit' && c.data.placeTargets?.length)) {
+          task.progress.buildVerification = { projectId: id, method: 'saved_project_targets', components: activeComponents(after).length };
+        } else if (flatFloorOnly) {
+          task.progress.buildVerification = null;
+        }
+        if (result.ok && result.complete && task._checklistManaged && Array.isArray(task.plan)) {
+          const activePlanStep = task.plan.find(p => p.status === 'in_progress');
+          if (activePlanStep) activePlanStep.status = 'done';
+        }
         if (task.id && task.status) memoryManager.saveTask(task);
       }
       return { ...result, complete, projectId: id, componentId: component.id,
         status: complete ? 'complete' : result.ok ? 'in_progress' : 'blocked',
         pendingComponents: pendingComponents(after).length,
-        hint: complete ? 'Saved components verified. Keep the original objective/site; do not create a new house.' : result.ok ? 'Continue this same saved project locally.' : 'Resolve this saved project blocker without choosing a new site.' };
+        hint: flatFloorOnly
+          ? 'Only a flat floor/base layer is built so far. Build the requested walls, doors, windows, and roof on top before claiming completion.'
+          : complete ? 'Saved components verified. Keep the original objective/site; do not create a new house.' : result.ok ? 'Continue this same saved project locally.' : 'Resolve this saved project blocker without choosing a new site.' };
     },
   }];
 }

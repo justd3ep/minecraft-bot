@@ -6,6 +6,7 @@ const { stopPathfinder } = require('../bot/plugins');
 const { projectsFor, scopeFor, resumeRequest } = require('../memory/build-projects');
 const { liveContext, sameContext } = require('../bot/runtime-context');
 const { pendingComponents } = require('../memory/project-state');
+const { reopenChangedComponents } = require('./construction-verifier');
 
 /**
  * Coordinates task queuing, priority ordering, persistent recovery across server
@@ -94,6 +95,7 @@ class TaskManager extends EventEmitter {
     const executionContext = this.syncContext();
 
     let project = this.projects?.findResume(cleanInstruction, { dimension: executionContext.dimension, version: this.connectionManager?.getBot()?.version });
+    if (project && this.connectionManager?.getBot()?.entity) reopenChangedComponents(project, this.connectionManager.getBot());
     if (!project && resumeRequest(cleanInstruction) && this.memoryManager) {
       const bot = this.connectionManager?.getBot();
       if (bot?.entity) for (const previous of this.memoryManager.getLegacyBuildTasks?.(20) || this.memoryManager.getRecentTasks(20)) {

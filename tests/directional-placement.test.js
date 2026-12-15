@@ -167,7 +167,7 @@ test('edit_structure aligns adjacent chests/furnaces outward, builds stone_brick
   assert.equal(f.bot.blockAt(new Vec3(1, 70, 6)).name, 'stone_bricks', 'Upper floor landing at top exit must be solid');
 });
 
-test('edit_structure keeps component complete when replaceExisting=false skips already-built blocks', async () => {
+test('edit_structure leaves the component unfinished when an occupied cell prevents the requested replacement', async () => {
   const { MemoryManager } = require('../src/memory/memory-manager');
   const { createBuildingTools } = require('../src/tools/building');
   const f = fixture();
@@ -175,6 +175,7 @@ test('edit_structure keeps component complete when replaceExisting=false skips a
     const pos = ref.position.plus(face);
     f.world.set(pos.toString(), { name: f.bot.heldItem.name, properties: {} });
   };
+  f.bot._placeBlockWithOptions = f.bot.placeBlock;
   f.world.set(new Vec3(1, 65, 1).toString(), { name: 'cobblestone', properties: {} });
   const mem = new MemoryManager(':memory:');
   const editTool = createBuildingTools({ config: f.config, memoryManager: mem }).find(t => t.name === 'edit_structure');
@@ -182,9 +183,11 @@ test('edit_structure keeps component complete when replaceExisting=false skips a
   const res = await editTool.execute({
     operations: [{ op: 'floor', block: 'stone_bricks', minX: 1, maxX: 2, minY: 65, maxY: 65, minZ: 1, maxZ: 1 }],
   }, { bot: f.bot, task });
-  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.ok, false, JSON.stringify(res));
   assert.equal(res.occupiedSkipped, 1);
-  assert.equal(res.complete, true);
-  assert.equal(task.progress.projectPendingComponents, 0);
+  assert.equal(res.complete, false);
+  assert.equal(res.remainingBlocks, 1);
+  assert.equal(res.placedCount, 1);
+  assert.equal(task.progress.projectPendingComponents, 1);
   mem.close();
 });

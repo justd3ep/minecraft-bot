@@ -7,10 +7,14 @@ const { checkBlockBreakPermission } = require('../utils/safety');
 const { stopPathfinder } = require('../bot/plugins');
 const { equipBestToolForBlock } = require('../tools/mining');
 const { summarizeInventory } = require('../tools/inventory');
-const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak, listExposedNeighbors } = require('../bot/creative');
+const { matchesBlock } = require('../builder/schematic-library');
+const { isCreative, ensureBuildItem, reachBuildTarget, canReachPlacement, prepareCreativeBreak, listExposedNeighbors, throttleCreativeAction } = require('../bot/creative');
 const { clearCreativeTargets } = require('./creative-clear');
 const {
   placeWithState,
+  clickWithinReach,
+  checkDoorPlacement,
+  checkFixtureSupport,
   isHorizontalDirectionalBlock,
   inferDefaultFacing,
   stairSupportBlock,
@@ -59,6 +63,17 @@ const TERRAIN_DEBRIS_BLOCKS = new Set([
   'clay',
   'netherrack',
 ]);
+
+const isTerrainDebris = name => TERRAIN_DEBRIS_BLOCKS.has(name) || /_ore$/.test(name || '') || name === 'ancient_debris';
+
+function matchesEditTarget(actual, target, bot) {
+  if (!matchesBlock(actual, { block: target.block, properties: { ...(target.facing ? { facing: target.facing } : {}), ...(target.half ? { half: target.half } : {}) } })) return false;
+  if (bot && target.block.endsWith('_door')) {
+    const upper = bot.blockAt(new Vec3(target.x, target.y + 1, target.z));
+    if (upper?.name !== target.block || (upper.getProperties?.().half && upper.getProperties().half !== 'upper')) return false;
+  }
+  return true;
+}
 
 const PROTECTED_UTILITY_BLOCKS = new Set([
   'chest',
@@ -135,7 +150,7 @@ function isLogBlock(name) {
 
 function isStrongArchitecturalBlock(name) {
   const n = normalizeMinecraftName(name);
-  if (!n || isPassableOrAir(n) || TERRAIN_DEBRIS_BLOCKS.has(n)) return false;
+  if (!n || isPassableOrAir(n) || isTerrainDebris(n)) return false;
   if (STRONG_ARCHITECTURAL_EXACT.has(n)) return true;
   if (
     n.endsWith('_planks') ||
@@ -536,7 +551,7 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
           boundingBox: blk?.boundingBox || 'empty',
         });
         if (isPassableOrAir(name)) continue;
-        if (TERRAIN_DEBRIS_BLOCKS.has(name)) {
+        if (isTerrainDebris(name)) {
           terrainCounts[name] = (terrainCounts[name] || 0) + 1;
         } else {
           archCounts[name] = (archCounts[name] || 0) + 1;
@@ -574,6 +589,7 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
 
   const isBoxWideEnough = b.width >= 3 && b.length >= 3;
   const wallLayerStats = [];
+  const layerInteriorStats = new Map();
   const missingPerimeterSamples = [];
   const missingSides = { N: 0, S: 0, E: 0, W: 0 };
   let totalMissingPerimeter = 0;
@@ -586,7 +602,7 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
     for (let z = b.minZ; z <= b.maxZ; z++) {
       for (let x = b.minX; x <= b.maxX; x++) {
         const cell = grid.get(coordKey(x, y, z));
-        if (cell && !isPassableOrAir(cell.name) && !TERRAIN_DEBRIS_BLOCKS.has(cell.name)) {
+        if (cell && !isPassableOrAir(cell.name) && !isTerrainDebris(cell.name)) {
           archOnLayer += 1;
         }
       }
@@ -608,7 +624,7 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
           for (let x = b.minX + 1; x <= b.maxX - 1; x++) {
             interiorTotal += 1;
             const c = grid.get(coordKey(x, b.minY, z));
-            if (c && !isPassableOrAir(c.name) && !TERRAIN_DEBRIS_BLOCKS.has(c.name)) interiorSolid += 1;
+            if (c && !isPassableOrAir(c.name) && !isTerrainDebris(c.name)) interiorSolid += 1;
           }
         }
         return interiorTotal > 0 && interiorSolid / interiorTotal >= 0.55;
@@ -632,6 +648,8 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
     let perimeterFilled = 0;
     let totalCells = 0;
     let archSolidCells = 0;
+    let interiorTotalCells = 0;
+    let interiorArchCells = 0;
 
     for (let z = b.minZ; z <= b.maxZ; z++) {
       let rowStr = '';
@@ -642,7 +660,7 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
 
         let ch = '.';
         if (!isPassableOrAir(name)) {
-          if (TERRAIN_DEBRIS_BLOCKS.has(name)) {
+          if (isTerrainDebris(name)) {
             ch = '#';
           } else {
             ch = symbolByBlock.get(name) || '+';
@@ -652,9 +670,15 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
         rowStr += ch;
 
         const onBorder = x === b.minX || x === b.maxX || z === b.minZ || z === b.maxZ;
+        if (!onBorder && isBoxWideEnough) {
+          interiorTotalCells += 1;
+          if (!isPassableOrAir(name) && !isTerrainDebris(name)) {
+            interiorArchCells += 1;
+          }
+        }
         if (onBorder && isBoxWideEnough) {
           perimeterTotal += 1;
-          const isValidWallBlock = !isPassableOrAir(name) && !TERRAIN_DEBRIS_BLOCKS.has(name);
+          const isValidWallBlock = !isPassableOrAir(name) && !isTerrainDebris(name);
           const isDoorColumnOpenHead = doorColumns.has(`${x},${z}`) && y <= firstWallY + 1;
           if (isValidWallBlock || isDoorColumnOpenHead) {
             perimeterFilled += 1;
@@ -672,7 +696,7 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
         }
 
         // Flag natural dirt/grass/stone inside wall levels (floor+1 / floor+2 interior)
-        if (!onBorder && isBoxWideEnough && y >= firstWallY && y <= firstWallY + 1 && TERRAIN_DEBRIS_BLOCKS.has(name)) {
+        if (!onBorder && isBoxWideEnough && y >= firstWallY && y <= firstWallY + 1 && isTerrainDebris(name)) {
           if (interiorOrDoorwayDebris.length < 25) {
             interiorOrDoorwayDebris.push({
               name,
@@ -689,6 +713,8 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
 
     const solidPct = Math.round((archSolidCells / Math.max(1, totalCells)) * 100);
     const perimeterPct = perimeterTotal > 0 ? Math.round((perimeterFilled / perimeterTotal) * 100) : 100;
+    const interiorSolidPct = interiorTotalCells > 0 ? Math.round((interiorArchCells / interiorTotalCells) * 100) : 0;
+    layerInteriorStats.set(y, { y, interiorTotalCells, interiorArchCells, interiorSolidPct });
 
     let role = 'wall';
     if (y === b.minY && hasSeparateFloor) role = 'floor';
@@ -725,7 +751,7 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
       const cell = grid.get(coordKey(x, topLayerY, z));
       const covered = cell && !isUtilityOrStationBlock(cell.name) &&
         (cell.boundingBox === 'block' || /_(stairs|slab)$/.test(cell.name)) &&
-        !isPassableOrAir(cell.name) && !TERRAIN_DEBRIS_BLOCKS.has(cell.name);
+        !isPassableOrAir(cell.name) && !isTerrainDebris(cell.name);
       if (covered) {
         roofCovered += 1;
       } else if (isBoxWideEnough) {
@@ -775,6 +801,86 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
     }
   }
 
+  // Check multi-floor vertical connectivity (upper interior slabs need connecting stairs/ladders + opening)
+  const unlinkedFloors = [];
+  if (isBoxWideEnough && b.height >= 5) {
+    const isStairOrLadder = (name) => Boolean(name && (name.endsWith('_stairs') || name === 'ladder'));
+    const isSolidSupport = (cell) =>
+      Boolean(cell && !isPassableOrAir(cell.name) && !isTerrainDebris(cell.name) && (cell.boundingBox === 'block' || cell.name.endsWith('_stairs') || cell.name.endsWith('_slab')));
+
+    for (let fy = firstWallY + 2; fy <= topLayerY - 2; fy++) {
+      const stats = layerInteriorStats.get(fy);
+      if (!stats || stats.interiorTotalCells === 0 || stats.interiorSolidPct < 60) continue;
+
+      let hasAccessLink = false;
+      for (let z = b.minZ + 1; z <= b.maxZ - 1 && !hasAccessLink; z++) {
+        for (let x = b.minX + 1; x <= b.maxX - 1 && !hasAccessLink; x++) {
+          const floorCell = grid.get(coordKey(x, fy, z));
+          const floorOpen = !floorCell || isPassableOrAir(floorCell.name) || floorCell.name === 'ladder' || floorCell.name.endsWith('_stairs');
+          if (!floorOpen) continue;
+
+          // 1) Ladder or stair block inside or rising immediately under/into the slab opening
+          for (let dy = -2; dy <= 0 && !hasAccessLink; dy++) {
+            for (const [ox, oz] of [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]]) {
+              const c = grid.get(coordKey(x + ox, fy + dy, z + oz));
+              if (c && isStairOrLadder(c.name)) {
+                hasAccessLink = true;
+                break;
+              }
+            }
+          }
+
+          // 2) Stepped solid-block staircase descending from the opening in a cardinal run
+          if (!hasAccessLink) {
+            for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+              const s1 = grid.get(coordKey(x + dx, fy - 1, z + dz));
+              const s1Head = grid.get(coordKey(x + dx, fy, z + dz));
+              const s2 = grid.get(coordKey(x + dx * 2, fy - 2, z + dz * 2));
+              const s2Head = grid.get(coordKey(x + dx * 2, fy - 1, z + dz * 2));
+              if (
+                isSolidSupport(s1) &&
+                (!s1Head || isPassableOrAir(s1Head.name)) &&
+                isSolidSupport(s2) &&
+                (!s2Head || isPassableOrAir(s2Head.name))
+              ) {
+                hasAccessLink = true;
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (!hasAccessLink) {
+        unlinkedFloors.push({ y: fy, interiorSolidPct: stats.interiorSolidPct });
+      }
+    }
+  }
+
+  // Check upper-story perimeter doors for sheer exterior mid-air drops (no balcony/landing/stairs)
+  const floatingExteriorDoors = [];
+  for (const door of doorPositions) {
+    if (door.y < firstWallY + 2) continue;
+    const belowDoor = grid.get(coordKey(door.x, door.y - 1, door.z));
+    if (belowDoor && isDoorBlock(belowDoor.name)) continue; // Only evaluate lower half of 2-high door
+    const outDirs = [];
+    if (door.x === b.minX) outDirs.push([-1, 0]);
+    if (door.x === b.maxX) outDirs.push([1, 0]);
+    if (door.z === b.minZ) outDirs.push([0, -1]);
+    if (door.z === b.maxZ) outDirs.push([0, 1]);
+    for (const [dx, dz] of outDirs) {
+      const b1 = bot.blockAt(new Vec3(door.x + dx, door.y - 1, door.z + dz));
+      const b2 = bot.blockAt(new Vec3(door.x + dx, door.y - 2, door.z + dz));
+      if (!b1 || !b2) continue;
+      const n1 = normalizeMinecraftName(b1.name);
+      const n2 = normalizeMinecraftName(b2.name);
+      if (isPassableOrAir(n1) && isPassableOrAir(n2) && !n1.includes('water') && !n2.includes('water')) {
+        floatingExteriorDoors.push({ x: door.x, y: door.y, z: door.z });
+        break;
+      }
+    }
+  }
+
   // Also flag single-block architectural/cobblestone protrusions or low wall check
   const paletteEntries = Object.entries(archCounts)
     .filter(([name]) => !isUtilityOrStationBlock(name))
@@ -803,6 +909,16 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
   if (interiorOrDoorwayDebris.length > 0) {
     issues.push(
       `${interiorOrDoorwayDebris.length} debris/obstruction block(s) found inside footprint or blocking doorway.`
+    );
+  }
+  for (const uf of unlinkedFloors) {
+    issues.push(
+      `Upper floor at y=${uf.y} (${uf.interiorSolidPct}% solid) has no connecting staircase/ladder or stairwell opening from below.`
+    );
+  }
+  for (const fd of floatingExteriorDoors) {
+    issues.push(
+      `Upper-floor door at (${fd.x}, ${fd.y}, ${fd.z}) opens directly onto open air with no landing or stairs outside.`
     );
   }
   if (isBoxWideEnough && doorPositions.length === 0) {
@@ -846,6 +962,8 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
       roofCoveragePct,
       totalMissingRoof,
       debrisCount: interiorOrDoorwayDebris.length,
+      ...(unlinkedFloors.length ? { unlinkedFloors } : {}),
+      ...(floatingExteriorDoors.length ? { floatingExteriorDoors } : {}),
       issues,
       missingPerimeterCoordinates: missingPerimeterSamples.slice(0, 8).map((sample) => {
         const [x, y, z, side] = sample.split(',');
@@ -865,7 +983,7 @@ function scanStructureRegion(bot, rawBounds, { maxLayers = 10 } = {}) {
 /**
  * Compute required placement list and clear targets from high-level edit operations.
  */
-function expandEditOperations(bot, operations) {
+function expandEditOperations(bot, operations, options = {}) {
   const clearMap = new Map();
   const placeMap = new Map();
   const warnings = [];
@@ -891,23 +1009,23 @@ function expandEditOperations(bot, operations) {
         warnings.push('Skipped clear op missing valid coordinates.');
         continue;
       }
+      const clearVolume = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+      if (!Number.isSafeInteger(clearVolume) || clearVolume > Math.max(1500, options.maxOpBlocks ?? 2500)) {
+        warnings.push('Skipped clear op: region exceeds the edit safety cap. Use clear_area with bounded batches for a large region.');
+        continue;
+      }
 
       const onlySet = Array.isArray(opSpec.onlyBlocks) && opSpec.onlyBlocks.length > 0
         ? new Set(opSpec.onlyBlocks.map(normalizeMinecraftName))
         : null;
-      const isPointClear = Number.isInteger(opSpec.x) && opSpec.minX === undefined;
 
       for (let y = minY; y <= maxY; y++) {
         for (let z = minZ; z <= maxZ; z++) {
           for (let x = minX; x <= maxX; x++) {
             const blk = bot.blockAt(new Vec3(x, y, z));
-            if (!blk) continue;
-            const name = normalizeMinecraftName(blk.name);
-            if (!name || ['air', 'cave_air', 'void_air', 'water', 'flowing_water', 'lava', 'flowing_lava'].includes(name)) continue;
-            if (!onlySet && !isPointClear && isPassableOrAir(name)) continue;
-            if (onlySet && !onlySet.has(name)) continue;
-            if (!onlySet && isUtilityOrStationBlock(name)) continue;
-            clearMap.set(coordKey(x, y, z), { x, y, z, expectedName: name });
+            const name = blk ? normalizeMinecraftName(blk.name) : null;
+            if (onlySet && name && !onlySet.has(name)) continue;
+            clearMap.set(coordKey(x, y, z), { x, y, z, expectedName: name, ...(onlySet ? { onlyBlocks: [...onlySet] } : {}) });
           }
         }
       }
@@ -1018,8 +1136,16 @@ function expandEditOperations(bot, operations) {
       continue;
     }
 
-    if ((maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1) > 1500) {
-      warnings.push(`Skipped "${op}" op: region exceeds 1500 blocks safety cap.`);
+    const dxSpan = maxX - minX + 1;
+    const dySpan = maxY - minY + 1;
+    const dzSpan = maxZ - minZ + 1;
+    const volume = dxSpan * dySpan * dzSpan;
+    const opCellCount = op === 'walls'
+      ? (dxSpan <= 2 || dzSpan <= 2 ? volume : 2 * (dxSpan + dzSpan - 2) * dySpan)
+      : volume;
+    const maxOpBlocks = Math.max(1500, options.maxOpBlocks ?? 2500);
+    if (opCellCount > maxOpBlocks) {
+      warnings.push(`Skipped "${op}" op: ${op === 'walls' ? 'wall shell' : 'region'} (${opCellCount} blocks) exceeds ${maxOpBlocks} blocks safety cap.`);
       continue;
     }
 
@@ -1063,6 +1189,11 @@ function expandEditOperations(bot, operations) {
               continue;
             }
             const isCorner = isEdgeX && isEdgeZ;
+            const existing = bot.blockAt(new Vec3(x, y, z));
+            if (!opSpec.replaceExisting && existing && (isStrongArchitecturalBlock(existing.name) || isLogBlock(existing.name))) {
+              placeMap.set(cellKey, { x, y, z, block: normalizeMinecraftName(existing.name), preserved: true });
+              continue;
+            }
             placeMap.set(cellKey, {
               x,
               y,
@@ -1072,6 +1203,23 @@ function expandEditOperations(bot, operations) {
               _fromSpanFill: true,
             });
           } else {
+            // Preserve 2-block headroom above pre-existing stairs/ladders when separate floor/roof ops run later
+            if ((op === 'floor' || op === 'roof') && opSpec.preserveStairHeadroom !== false && typeof bot?.blockAt === 'function') {
+              let hasStairBelow = false;
+              for (const dy of [1, 2]) {
+                const below = bot.blockAt(new Vec3(x, y - dy, z));
+                const bName = normalizeMinecraftName(below?.name);
+                if (bName && (bName.endsWith('_stairs') || bName === 'ladder')) {
+                  hasStairBelow = true;
+                  break;
+                }
+              }
+              if (hasStairBelow) {
+                reservedStairAir.add(cellKey);
+                blockedStairCellSkipped = true;
+                continue;
+              }
+            }
             // roof, floor, or fill_air
             placeMap.set(cellKey, {
               x,
@@ -1134,6 +1282,7 @@ function findSolidReference(bot, pos, half = null) {
       ];
   for (const dir of offsets) {
     const neighbor = bot.blockAt(pos.plus(dir));
+    if ((half === 'top' && dir.y === -1) || (half === 'bottom' && dir.y === 1)) continue;
     if (neighbor && neighbor.boundingBox === 'block') {
       return { referenceBlock: neighbor, faceVector: dir.scaled(-1) };
     }
@@ -1200,9 +1349,11 @@ function verifyStairFlightsAccessibility(bot, stairFlights) {
 async function executeStructureEdits(
   bot,
   { operations, authorizedStructureBreak = false },
-  { config, memoryManager, logger, abortSignal } = {}
+  { config, memoryManager, logger, abortSignal, allowedProtectionNames = [], expandedPlan = null } = {}
 ) {
-  const { clearTargets, placeTargets, stairFlights, warnings } = expandEditOperations(bot, operations);
+  const maxOpBlocks = Math.max(1500, config?.safety?.maxBuildBlocks || 2500);
+  const { clearTargets, placeTargets, stairFlights, warnings } = expandedPlan || expandEditOperations(bot, operations, { maxOpBlocks });
+  if ((clearTargets.length || placeTargets.length) && warnings.some(w => /^Skipped /i.test(w))) return { ok: false, complete: false, errorCode: 'INVALID_STRUCTURE_EDITS', error: warnings.filter(w => /^Skipped /i.test(w)).join(' '), warnings };
   if (clearTargets.length === 0 && placeTargets.length === 0) {
     return {
       ok: false,
@@ -1221,14 +1372,15 @@ async function executeStructureEdits(
     const sweep = await clearCreativeTargets(bot, clearTargets, {
       config, memoryManager, logger, abortSignal, maxBlocks: 512,
       durationMs: config?.safety?.creativeClearBatchDurationMs || 120000,
-      authorizedStructureBreak: block => authorizedStructureBreak || TERRAIN_DEBRIS_BLOCKS.has(block.name) || PASSABLE_REPLACEABLE.has(block.name),
+      authorizedStructureBreak, allowedProtectionNames,
       canBreak: block => isUtilityOrStationBlock(block.name) && !authorizedStructureBreak
         ? { allowed: false, reason: `Protected station ${block.name}` } : { allowed: true },
       exposeTarget: async (targetBot, targetPos) => {
         for (const n of listExposedNeighbors(targetBot, targetPos)) {
-          if (!TERRAIN_DEBRIS_BLOCKS.has(n.block.name) && !PASSABLE_REPLACEABLE.has(n.block.name)) continue;
+          if (!clearTargets.some(p => p.x === n.pos.x && p.y === n.pos.y && p.z === n.pos.z)) continue;
+          if (!isTerrainDebris(n.block.name) && !PASSABLE_REPLACEABLE.has(n.block.name)) continue;
           if (isUtilityOrStationBlock(n.block.name)) continue;
-          const perm = checkBlockBreakPermission(targetBot, n.block, config, memoryManager);
+          const perm = checkBlockBreakPermission(targetBot, n.block, config, memoryManager, { allowedProtectionNames });
           if (!perm.allowed) continue;
           try {
             await reachBuildTarget(targetBot, n.pos, { config, abortSignal });
@@ -1267,9 +1419,8 @@ async function executeStructureEdits(
       continue;
     }
 
-    const isNaturalDebris = TERRAIN_DEBRIS_BLOCKS.has(blkName) || PASSABLE_REPLACEABLE.has(blkName);
     const perm = checkBlockBreakPermission(bot, blk, config, memoryManager, {
-      authorizedStructureBreak: authorizedStructureBreak || isNaturalDebris,
+      authorizedStructureBreak, allowedProtectionNames,
     });
     if (!perm.allowed) {
       clearFailed.push({ x: target.x, y: target.y, z: target.z, reason: perm.reason });
@@ -1308,6 +1459,7 @@ async function executeStructureEdits(
 
   // 2. Filter placement queue & compute needed materials upfront
   const pendingPlacements = [];
+  const placeFailed = [];
   let alreadyCorrect = 0;
   let occupiedSkipped = 0;
   const neededCounts = {};
@@ -1315,9 +1467,12 @@ async function executeStructureEdits(
   for (const target of placeTargets) {
     const pos = new Vec3(target.x, target.y, target.z);
     const existing = bot.blockAt(pos);
-    const existingName = existing ? normalizeMinecraftName(existing.name) : 'air';
+    if (!existing) { placeFailed.push({ ...target, reason: 'Chunk not loaded; target cannot be verified.' }); continue; }
+    const existingName = normalizeMinecraftName(existing.name);
+    const support = checkFixtureSupport(bot, pos, target.block);
+    if (!support.ok && matchesEditTarget(existing, target, bot)) { placeFailed.push({ ...target, reason: support.reason }); continue; }
 
-    if (existingName === target.block) {
+    if (matchesEditTarget(existing, target, bot)) {
       alreadyCorrect += 1;
       continue;
     }
@@ -1325,11 +1480,12 @@ async function executeStructureEdits(
     const isAirLike = isPassableOrAir(existingName);
     const canReplace =
       isAirLike ||
-      (target.onlyReplaceTerrain && TERRAIN_DEBRIS_BLOCKS.has(existingName)) ||
+      (target.onlyReplaceTerrain && isTerrainDebris(existingName)) ||
       (target.replaceExisting && !isUtilityOrStationBlock(existingName));
 
     if (!canReplace) {
       occupiedSkipped += 1;
+      placeFailed.push({ ...target, reason: `Target is occupied by ${existingName}; requested ${target.block} was not placed.` });
       continue;
     }
 
@@ -1361,176 +1517,276 @@ async function executeStructureEdits(
     };
   }
 
-  // Group bottom-to-top by Y, then iteratively bridge inward from supported solid neighbors
+  // Group bottom-to-top by Y, clustering reachable blocks around each hover station before moving.
   pendingPlacements.sort((a, b) => a.y - b.y || a.x - b.x || a.z - b.z);
 
-  let remaining = [...pendingPlacements];
+  const pending = [...pendingPlacements];
   let placedCount = 0;
-  const placeFailed = [];
-  const maxPasses = 8;
+  const maxBatchPlacements = config?.safety?.projectBatchPlacements || 512;
+  const batchDurationMs = config?.safety?.editBatchDurationMs || 120000;
+  const deadline = Date.now() + batchDurationMs;
+  let lastActionAt = 0;
+  let batchPaused = false;
 
-  for (let pass = 0; pass < maxPasses && remaining.length > 0; pass++) {
-    const nextRemaining = [];
-    let progressInPass = false;
+  const chooseNextEditIndex = () => {
+    if (pending.length === 0) return -1;
+    const minY = pending.reduce((m, s) => Math.min(m, s.y), Infinity);
+    const botPos = bot.entity?.position;
+    let reachableIdx = -1;
+    let reachableScore = Infinity;
+    let nearestSupportedIdx = -1;
+    let nearestSupportedDistSq = Infinity;
 
-    for (const step of remaining) {
-      if (abortSignal?.aborted) {
-        stopPathfinder(bot);
-        return {
-          ok: false,
-          errorCode: 'CANCELLED',
-          error: 'Structure edit cancelled.',
-          clearedCount,
-          placedCount,
-        };
-      }
-
-      const targetPos = new Vec3(step.x, step.y, step.z);
-      let item;
-      try {
-        item = await ensureBuildItem(bot, step.block, { abortSignal });
-        if (isCreative(bot)) await reachBuildTarget(bot, targetPos, { abortSignal, config });
-      } catch (err) { placeFailed.push({ ...step, reason: err.message }); continue; }
-      if (!item) {
-        placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: `Out of ${step.block}` });
-        continue;
-      }
-
-      if (step.needsDigFirst) {
-        const blk = bot.blockAt(targetPos);
-        if (blk && !isPassableOrAir(blk.name)) {
-          const perm = checkBlockBreakPermission(bot, blk, config, memoryManager, {
-            authorizedStructureBreak: authorizedStructureBreak || TERRAIN_DEBRIS_BLOCKS.has(normalizeMinecraftName(blk.name)),
-          });
-          if (!perm.allowed) {
-            placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: perm.reason });
-            continue;
+    for (const sameLayerOnly of [true, false]) {
+      for (let i = 0; i < pending.length; i++) {
+        const step = pending[i];
+        if (sameLayerOnly && step.y !== minY) continue;
+        const pos = new Vec3(step.x, step.y, step.z);
+        const ref = findSolidReference(bot, pos, step.half);
+        if (!ref) continue;
+        const distSq = botPos ? botPos.distanceSquared(pos.offset(0.5, 0.5, 0.5)) : i;
+        const blockHeight = isDoorBlock(step.block) ? 2 : 1;
+        if (isCreative(bot) && canReachPlacement(bot, pos, { ...ref, blockHeight, config })) {
+          // Place outer cells first when hovering above horizontal layers to avoid blocking LOS rays.
+          const score = botPos && pos.y < Math.floor(botPos.y) ? -distSq : distSq;
+          if (score < reachableScore) {
+            reachableScore = score;
+            reachableIdx = i;
           }
-          try {
-            await equipBestToolForBlock(bot, blk);
-            await bot.dig(blk);
-            if (isCreative(bot) && (!bot.blockAt(targetPos) || bot.blockAt(targetPos).name === blk.name)) throw new Error('Server did not confirm creative block removal.');
-          } catch (digErr) {
-            placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: digErr.message });
-            continue;
-          }
+        } else if (distSq < nearestSupportedDistSq) {
+          nearestSupportedDistSq = distSq;
+          nearestSupportedIdx = i;
         }
       }
+      if (reachableIdx >= 0) return reachableIdx;
+      if (nearestSupportedIdx >= 0) return nearestSupportedIdx;
+    }
+    return -1;
+  };
 
-      const ref = findSolidReference(bot, targetPos, step.half);
-      if (!ref) {
-        nextRemaining.push(step);
-        continue;
-      }
+  while (pending.length > 0) {
+    if (abortSignal?.aborted) {
+      stopPathfinder(bot);
+      return {
+        ok: false,
+        errorCode: 'CANCELLED',
+        error: 'Structure edit cancelled.',
+        clearedCount,
+        placedCount,
+      };
+    }
+    if (placedCount >= maxBatchPlacements || Date.now() >= deadline) {
+      batchPaused = true;
+      break;
+    }
 
-      const dist = bot.entity.position.distanceTo(targetPos);
-      if (isCreative(bot)) {
-        try { await reachBuildTarget(bot, targetPos, { ...ref, abortSignal, config }); }
-        catch (err) { placeFailed.push({ ...step, reason: err.message }); continue; }
-      } else if (dist > 4.2 || dist < 1.3) {
-        let navTimer = null;
-        try {
-          await Promise.race([
-            bot.pathfinder.goto(new goals.GoalNear(step.x, step.y, step.z, 3)),
-            new Promise((_, reject) => {
-              navTimer = setTimeout(() => reject(new Error('Nav timed out')), 4500);
-            }),
-          ]);
-        } catch (_err) {
-          stopPathfinder(bot);
-        } finally {
-          if (navTimer) clearTimeout(navTimer);
-        }
-      }
+    const idx = chooseNextEditIndex();
+    if (idx < 0) break;
+    const [step] = pending.splice(idx, 1);
 
-      const botFeet = bot.entity.position.floored();
-      if (botFeet.x === step.x && (botFeet.y === step.y || botFeet.y + 1 === step.y) && botFeet.z === step.z) {
-        let outTimer = null;
-        try {
-          await Promise.race([
-            bot.pathfinder.goto(new goals.GoalNear(step.x + 2, step.y, step.z + 2, 1)),
-            new Promise((_, reject) => {
-              outTimer = setTimeout(() => reject(new Error('Step-out timed out')), 3000);
-            }),
-          ]);
-        } catch (_err) {
-          stopPathfinder(bot);
-        } finally {
-          if (outTimer) clearTimeout(outTimer);
-        }
-      }
+    const targetPos = new Vec3(step.x, step.y, step.z);
+    let item;
+    try {
+      item = await ensureBuildItem(bot, step.block, { abortSignal });
+    } catch (err) {
+      placeFailed.push({ ...step, reason: err.message });
+      continue;
+    }
+    if (!item) {
+      placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: `Out of ${step.block}` });
+      continue;
+    }
 
-      try {
-        if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', clearedCount, placedCount };
-        await bot.equip(item, 'hand');
-        const effectiveFacing = step.facing || (isHorizontalDirectionalBlock(step.block) ? inferDefaultFacing(bot, targetPos, step.block) : null);
-        const effectiveHalf = step.half || null;
-        if (effectiveFacing || effectiveHalf) {
-          await placeWithState(
-            bot,
-            ref.referenceBlock,
-            ref.faceVector,
-            step,
-            { ...(effectiveFacing ? { facing: effectiveFacing } : {}), ...(effectiveHalf ? { half: effectiveHalf } : {}) },
-            { abortSignal }
-          );
-        } else if (typeof bot.placeBlock === 'function') {
-          await bot.placeBlock(ref.referenceBlock, ref.faceVector);
-        } else if (typeof bot._placeBlockWithOptions === 'function') {
-          await bot._placeBlockWithOptions(ref.referenceBlock, ref.faceVector, { swingArm: 'right' });
-        } else {
-          throw new Error('No block placement API available on bot');
-        }
-        const actual = bot.blockAt(targetPos);
-        const actualProps = actual?.getProperties?.() || {};
-        const facingMismatch = effectiveFacing && step.facing && actualProps.facing && String(actualProps.facing) !== String(step.facing);
-        if (!actual || normalizeMinecraftName(actual.name) !== normalizeMinecraftName(step.block) || facingMismatch) {
-          placeFailed.push({
-            x: step.x,
-            y: step.y,
-            z: step.z,
-            block: step.block,
-            reason: facingMismatch
-              ? `Placed ${step.block} facing ${actualProps.facing}, expected ${step.facing}.`
-              : 'Placement was not verified in the world.',
-          });
+    if (step.needsDigFirst) {
+      const blk = bot.blockAt(targetPos);
+      if (blk && !isPassableOrAir(blk.name)) {
+        const perm = checkBlockBreakPermission(bot, blk, config, memoryManager, {
+          authorizedStructureBreak, allowedProtectionNames,
+        });
+        if (!perm.allowed) {
+          placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: perm.reason });
           continue;
         }
-        placedCount += 1;
-        progressInPass = true;
-      } catch (placeErr) {
-        placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: placeErr.message });
+        try {
+          if (isCreative(bot)) await reachBuildTarget(bot, targetPos, { abortSignal, config });
+          await equipBestToolForBlock(bot, blk);
+          lastActionAt = await throttleCreativeAction(bot, config, lastActionAt, abortSignal);
+          await bot.dig(blk);
+          if (isCreative(bot) && (!bot.blockAt(targetPos) || bot.blockAt(targetPos).name === blk.name)) {
+            throw new Error('Server did not confirm creative block removal.');
+          }
+        } catch (digErr) {
+          placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: digErr.message });
+          continue;
+        }
       }
     }
 
-    remaining = nextRemaining;
-    if (!progressInPass) break;
+    const doorCheck = checkDoorPlacement(bot, targetPos, step.block);
+    if (!doorCheck.ok) {
+      placeFailed.push({
+        x: step.x,
+        y: step.y,
+        z: step.z,
+        block: step.block,
+        errorCode: doorCheck.errorCode,
+        reason: doorCheck.reason,
+      });
+      continue;
+    }
+
+    const ref = findSolidReference(bot, targetPos, step.half);
+    if (!ref) {
+      placeFailed.push({
+        x: step.x,
+        y: step.y,
+        z: step.z,
+        block: step.block,
+        reason: 'No adjacent solid reference block available',
+      });
+      continue;
+    }
+
+    const dist = bot.entity.position.distanceTo(targetPos);
+    const blockHeight = isDoorBlock(step.block) ? 2 : 1;
+    if (isCreative(bot)) {
+      const remainingMs = Math.max(1000, deadline - Date.now());
+      try {
+        await reachBuildTarget(bot, targetPos, {
+          ...ref,
+          blockHeight,
+          abortSignal,
+          config,
+          timeoutMs: Math.min(config?.safety?.toolExecutionTimeoutMs || 15000, remainingMs),
+        });
+      } catch (err) {
+        placeFailed.push({ ...step, reason: err.message });
+        continue;
+      }
+    } else if (dist > 3.9 || dist < 1.3 || !clickWithinReach(bot, ref.referenceBlock, ref.faceVector, 3.9)) {
+      let navTimer = null;
+      try {
+        await Promise.race([
+          bot.pathfinder.goto(new goals.GoalNear(step.x, step.y, step.z, 3)),
+          new Promise((_, reject) => {
+            navTimer = setTimeout(() => reject(new Error('Nav timed out')), 4500);
+          }),
+        ]);
+      } catch (_err) {
+        stopPathfinder(bot);
+      } finally {
+        if (navTimer) clearTimeout(navTimer);
+      }
+    }
+
+    const botFeet = bot.entity.position.floored();
+    if (botFeet.x === step.x && (botFeet.y === step.y || botFeet.y + 1 === step.y) && botFeet.z === step.z) {
+      let outTimer = null;
+      try {
+        await Promise.race([
+          bot.pathfinder.goto(new goals.GoalNear(step.x + 2, step.y, step.z + 2, 1)),
+          new Promise((_, reject) => {
+            outTimer = setTimeout(() => reject(new Error('Step-out timed out')), 3000);
+          }),
+        ]);
+      } catch (_err) {
+        stopPathfinder(bot);
+      } finally {
+        if (outTimer) clearTimeout(outTimer);
+      }
+    }
+
+    try {
+      if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', clearedCount, placedCount };
+      await bot.equip(item, 'hand');
+      lastActionAt = await throttleCreativeAction(bot, config, lastActionAt, abortSignal);
+      const effectiveFacing = step.facing || (isHorizontalDirectionalBlock(step.block) ? inferDefaultFacing(bot, targetPos, step.block) : null);
+      const effectiveHalf = step.half || null;
+      await placeWithState(
+          bot,
+          ref.referenceBlock,
+          ref.faceVector,
+          step,
+          { ...(effectiveFacing ? { facing: effectiveFacing } : {}), ...(effectiveHalf ? { half: effectiveHalf } : {}) },
+          { abortSignal }
+        );
+      let actual = bot.blockAt(targetPos);
+      if (step.block.endsWith('_door') && !matchesEditTarget(actual, step, bot)) {
+        await new Promise(resolve => setTimeout(resolve, 80));
+        actual = bot.blockAt(targetPos);
+      }
+      const actualProps = actual?.getProperties?.() || {};
+      const facingMismatch = step.facing && String(actualProps.facing) !== String(step.facing);
+      if (!matchesEditTarget(actual, step, bot)) {
+        placeFailed.push({
+          x: step.x,
+          y: step.y,
+          z: step.z,
+          block: step.block,
+          reason: facingMismatch
+            ? `Placed ${step.block} facing ${actualProps.facing}, expected ${step.facing}.`
+            : `Placement or half/orientation was not verified in the world (expected ${JSON.stringify({ block: step.block, half: step.half })}, got ${JSON.stringify({ block: actual?.name, properties: actualProps })}).`,
+        });
+        continue;
+      }
+      placedCount += 1;
+    } catch (placeErr) {
+      placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: placeErr.message });
+    }
   }
 
-  for (const unattached of remaining) {
-    placeFailed.push({
-      x: unattached.x,
-      y: unattached.y,
-      z: unattached.z,
-      block: unattached.block,
-      reason: 'No adjacent solid reference block available',
-    });
+  if (!batchPaused) {
+    for (const unattached of pending) {
+      placeFailed.push({
+        x: unattached.x,
+        y: unattached.y,
+        z: unattached.z,
+        block: unattached.block,
+        reason: 'No adjacent solid reference block available',
+      });
+    }
   }
 
   if (logger && (placedCount > 0 || clearedCount > 0)) {
-    logger.info(`Structure edits complete: cleared=${clearedCount}, placed=${placedCount}, failed=${placeFailed.length + clearFailed.length}`);
+    logger.info(`Structure edits complete: cleared=${clearedCount}, placed=${placedCount}, failed=${placeFailed.length + clearFailed.length}${batchPaused ? `, remaining=${pending.length}` : ''}`);
   }
 
-  const stairVerification = (placeFailed.length === 0 && clearFailed.length === 0)
+  const stairVerification = (!batchPaused && placeFailed.length === 0 && clearFailed.length === 0)
     ? verifyStairFlightsAccessibility(bot, stairFlights)
-    : { checked: false, ok: false, blockedCells: [] };
+    : { checked: false, ok: !batchPaused, blockedCells: [] };
 
-  const editOk = placeFailed.length === 0 && clearFailed.length === 0 && stairVerification.ok;
+  const desired = new Map(placeTargets.map(p => [coordKey(p.x, p.y, p.z), p]));
+  let remainingBlocks = 0;
+  for (const target of placeTargets) {
+    if (!matchesEditTarget(bot.blockAt(new Vec3(target.x, target.y, target.z)), target, bot)) {
+      remainingBlocks++;
+      if (!batchPaused && !placeFailed.some(p => p.x === target.x && p.y === target.y && p.z === target.z)) placeFailed.push({ ...target, reason: 'Final world recheck did not match the requested block/state.' });
+    }
+  }
+  for (const target of clearTargets) {
+    if (desired.has(coordKey(target.x, target.y, target.z))) continue;
+    const actual = bot.blockAt(new Vec3(target.x, target.y, target.z));
+    if (!actual || (!['air', 'cave_air', 'void_air'].includes(actual.name) && (!target.onlyBlocks?.length || target.onlyBlocks.includes(actual.name)))) {
+      remainingBlocks++;
+      if (!batchPaused && !clearFailed.some(p => p.x === target.x && p.y === target.y && p.z === target.z)) clearFailed.push({ ...target, reason: 'Final world recheck did not confirm the requested opening.' });
+    }
+  }
+  const hasFailures = placeFailed.length > 0 || clearFailed.length > 0;
+  const complete = remainingBlocks === 0 && !batchPaused && !hasFailures && stairVerification.ok;
+  const inProgress = batchPaused && !hasFailures;
+  const editOk = complete || inProgress;
+  const firstFail = clearFailed[0] || placeFailed[0];
   return {
     ok: editOk,
-    ...((placeFailed.length || clearFailed.length)
-      ? { errorCode: 'STRUCTURE_EDIT_INCOMPLETE' }
-      : !stairVerification.ok
+    complete,
+    status: complete ? 'complete' : inProgress ? 'in_progress' : 'blocked',
+    ...(inProgress ? { pauseReason: 'BATCH_LIMIT' } : {}),
+    ...(hasFailures
+      ? {
+          errorCode: 'STRUCTURE_EDIT_INCOMPLETE',
+          error: `Structure edit incomplete: ${placedCount} placed, ${clearFailed.length + placeFailed.length} failed (${firstFail?.reason || firstFail?.block || 'unknown'}).`,
+        }
+      : !complete && !inProgress && !stairVerification.ok
         ? {
             errorCode: 'STAIR_HEADROOM_BLOCKED',
             error: `Placed stairs cannot be climbed cleanly: ${stairVerification.blockedCells.map((c) => `${c.reason} at (${c.x},${c.y},${c.z})`).join('; ')}`,
@@ -1541,6 +1797,8 @@ async function executeStructureEdits(
     placedCount,
     alreadyCorrect,
     occupiedSkipped,
+    verifiedCount: placeTargets.length + clearTargets.filter(p => !desired.has(coordKey(p.x, p.y, p.z))).length - remainingBlocks,
+    remainingBlocks,
     failedCount: clearFailed.length + placeFailed.length,
     missingMaterials,
     failedSample: [...clearFailed, ...placeFailed].slice(0, 6),

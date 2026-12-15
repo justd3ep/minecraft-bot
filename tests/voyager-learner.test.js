@@ -277,3 +277,53 @@ test('TaskExecutor invokes Voyager Critic to retry partial resource shortage aut
     s.cleanup();
   }
 });
+
+test('VoyagerLearner strips projectId, rejects bare continue_project chains, and AutoLearner keeps sanitized construction errors', () => {
+  const { AutoLearner } = require('../src/memory/auto-learner');
+  const s = createTempVoyagerBrain();
+  try {
+    // 1. Bare continue_project completion must not pollute voyager_skills with project-specific UUID chains
+    const outcome = s.brain.voyager.recordTaskOutcome({
+      id: 'proj-run-1',
+      instruction: 'build a castle',
+      status: 'completed',
+      _startSnapshot: { health: 20, dimension: 'overworld', inventoryCounts: {} },
+      _endSnapshot: { health: 20, dimension: 'overworld', inventoryCounts: {} },
+      _toolHistory: [
+        { name: 'continue_project', ok: true, args: { projectId: '7bc4b2dc-359c-43b0-8e14-bf7aebef0dac' }, summary: { placed: 50 } },
+      ],
+    }, { reward: 5 });
+    assert.equal(outcome.skill, null);
+    assert.equal(s.brain.voyager.listSkills().length, 0);
+
+    // 2. Stale pre-existing continue_project-only skills are ignored by retrieveSkills()
+    s.memoryManager.db.prepare(`
+      INSERT INTO voyager_skills (scope, skill_name, version, description, keywords, preconditions_json, steps_json, expected_deltas_json, updated_at)
+      VALUES (?, 'build_build', 1, 'old uuid chain', 'build house', '{}', ?, '{}', ?)
+    `).run(s.brain.voyager.scope, JSON.stringify([{ tool: 'continue_project', args: { projectId: 'old-uuid' } }]), new Date().toISOString());
+    s.memoryManager.db.prepare('INSERT INTO voyager_skill_tokens (scope, token, skill_name) VALUES (?, ?, ?)').run(s.brain.voyager.scope, 'build', 'build_build');
+    assert.equal(s.brain.voyager.retrieveSkills('build house', 4).length, 0);
+
+    // 3. AutoLearner records NO_PROGRESS failure when concrete tool error occurred and keeps it coordinate-portable
+    const mdPath = path.join(s.dir, 'learnings.md');
+    const learner = new AutoLearner(mdPath, { llmReflectEnabled: false });
+    const learned = learner.observeTaskFailure({
+      status: 'failed',
+      instruction: 'make door in house',
+      errorCode: 'NO_PROGRESS',
+      _toolHistory: [
+        {
+          name: 'place_block',
+          ok: false,
+          errorCode: 'DOOR_SUPPORT_INVALID',
+          error: 'Server refused to place spruce_door at (96, 73, 160): cobblestone_stairs below',
+        },
+      ],
+    });
+    assert.ok(learned);
+    assert.doesNotMatch(learned.text, /96/);
+    assert.ok(learner.getRelevantLearnings('make door', 5).some((l) => l.includes('DOOR_SUPPORT_INVALID')));
+  } finally {
+    s.cleanup();
+  }
+});

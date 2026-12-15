@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { Vec3 } = require('vec3');
-const { scanStructureRegion, executeStructureEdits } = require('../src/planning/structure-inspector');
+const { scanStructureRegion, executeStructureEdits, expandEditOperations } = require('../src/planning/structure-inspector');
 const { SkillLoader } = require('../src/skills/skill-loader');
 const { Planner } = require('../src/ai/planner');
 const { createPerceptionTools } = require('../src/tools/perception');
@@ -139,4 +139,63 @@ test('repair completion requires a successful scan after the last edit across cy
   assert.equal((await run()).status, 'budget_exhausted');
   events = [];
   assert.equal((await run()).status, 'blocked');
+});
+
+test('expandEditOperations preserves headroom over existing stairs across separate calls and scan_structure rejects unlinked floors or floating upper doors', () => {
+  const world = new Map();
+  const bot = {
+    blockAt(p) {
+      const name = world.get(`${p.x},${p.y},${p.z}`) || 'air';
+      return { name, position: p, boundingBox: ['air', 'oak_door'].includes(name) ? 'empty' : 'block' };
+    },
+  };
+
+  // Existing staircase treads at y=73 and y=74 -> separate floor op at y=75 must skip cells above them
+  world.set('2,73,2', 'oak_stairs');
+  world.set('3,74,2', 'oak_stairs');
+  const expanded = expandEditOperations(bot, [
+    { op: 'floor', block: 'oak_planks', minX: 1, maxX: 5, minY: 75, maxY: 75, minZ: 1, maxZ: 5 },
+  ]);
+  assert.equal(expanded.placeTargets.some((t) => t.x === 2 && t.y === 75 && t.z === 2), false);
+  assert.equal(expanded.placeTargets.some((t) => t.x === 3 && t.y === 75 && t.z === 2), false);
+  assert.equal(expanded.placeTargets.some((t) => t.x === 4 && t.y === 75 && t.z === 2), true);
+  assert.ok(expanded.warnings.some((w) => /Preserved stair headroom/i.test(w)));
+
+  // Two-story 7x7 house (y=70..80) with unlinked upper slab at y=75
+  world.clear();
+  for (let y = 70; y <= 80; y++) {
+    for (let x = 0; x <= 6; x++) {
+      for (let z = 0; z <= 6; z++) {
+        const border = x === 0 || x === 6 || z === 0 || z === 6;
+        if (y === 70 || y === 75 || y === 80 || border) {
+          world.set(`${x},${y},${z}`, 'oak_planks');
+        }
+      }
+    }
+  }
+  world.set('3,71,0', 'oak_door');
+  world.set('3,72,0', 'oak_door');
+
+  const unlinkedScan = scanStructureRegion(bot, { minX: 0, maxX: 6, minY: 70, maxY: 80, minZ: 0, maxZ: 6 });
+  assert.equal(unlinkedScan.damageReport.isIntact, false);
+  assert.equal(unlinkedScan.damageReport.overallVerdict, 'DAMAGED_OR_INCOMPLETE');
+  assert.equal(unlinkedScan.damageReport.unlinkedFloors.length, 1);
+
+  // Add connected staircase + stairwell opening at y=75 -> now intact!
+  world.set('1,71,2', 'oak_stairs');
+  world.set('2,72,2', 'oak_stairs');
+  world.set('3,73,2', 'oak_stairs');
+  world.set('4,74,2', 'oak_stairs');
+  world.delete('3,75,2');
+  world.delete('4,75,2');
+  const linkedScan = scanStructureRegion(bot, { minX: 0, maxX: 6, minY: 70, maxY: 80, minZ: 0, maxZ: 6 });
+  assert.equal(linkedScan.damageReport.unlinkedFloors?.length || 0, 0);
+  assert.equal(linkedScan.damageReport.isIntact, true);
+
+  // Floating 2nd-floor exterior door with sheer drop outside must fail scan verification
+  world.set('3,76,6', 'oak_door');
+  world.set('3,77,6', 'oak_door');
+  const floatingDoorScan = scanStructureRegion(bot, { minX: 0, maxX: 6, minY: 70, maxY: 80, minZ: 0, maxZ: 6 });
+  assert.equal(floatingDoorScan.damageReport.isIntact, false);
+  assert.equal(floatingDoorScan.damageReport.floatingExteriorDoors.length, 1);
 });

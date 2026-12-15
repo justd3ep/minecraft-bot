@@ -7,7 +7,8 @@ const { stopPathfinder } = require('../bot/plugins');
 const { SKILL_GENERATOR_NAMES, generateSkillBlueprint } = require('../builder/skill-adapter');
 const { matchesBlock, parseProperties } = require('../builder/schematic-library');
 const { orderBuildBlocks, sleep: buildSleep, placeWithState, snapshotBlock, clickWithinReach, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
-const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak } = require('../bot/creative');
+const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak, throttleCreativeAction } = require('../bot/creative');
+const { checkBlockBreakPermission, isNaturalTerrainBlock } = require('../utils/safety');
 
 const REPLACEABLE_FOLIAGE = new Set([
   'short_grass',
@@ -440,6 +441,7 @@ class BlueprintEngine {
     // Place supported cells first, revisiting overhangs once their neighbours exist.
     const pending = [...ordered];
     const deferredReach = new Set();
+    const deferredPlacement = new Set();
     while (pending.length) {
       if (placed >= maxPlacements || Date.now() >= deadline) { pauseReason = 'BATCH_LIMIT'; break; }
       const readyIndex = chooseNextPendingIndex(bot, start, pending, plannedKeys, survivalBestEffort);
@@ -465,11 +467,17 @@ class BlueprintEngine {
       }
       if (!existing) { failed.push({ pos: targetPos, block: step.block, reason: 'Chunk not loaded' }); pauseReason = 'CHUNK_NOT_LOADED'; break; }
 
-      // Skip replacing non-air solid blocks if they are already blocking (unless replaceable foliage/snow/water/air)
+      // Skip replacing non-air solid blocks unless replaceable ground cover or unprotected natural terrain in Creative.
+      const clearableTerrain =
+        existing &&
+        isCreative(bot) &&
+        isNaturalTerrainBlock(existing.name) &&
+        checkBlockBreakPermission(bot, existing, config, memoryManager).allowed;
       if (
         existing &&
         existing.boundingBox !== 'empty' &&
         !isReplaceableGroundCover(existing) &&
+        !clearableTerrain &&
         !['water', 'air', 'cave_air', 'void_air'].includes(existing.name)
       ) {
         failed.push({ pos: targetPos, block: step.block, reason: `Occupied by ${existing.name}` });
@@ -546,7 +554,7 @@ class BlueprintEngine {
       }
 
       try {
-        const withinPreReach = preRef ? clickWithinReach(bot, preRef.referenceBlock, preRef.faceVector) : false;
+        const withinPreReach = preRef ? clickWithinReach(bot, preRef.referenceBlock, preRef.faceVector, 3.9) : false;
 
         // Move within placement range (and eye-to-click reach) with bounded timeout
         const dist = bot.entity.position.distanceTo(targetPos);
@@ -564,7 +572,7 @@ class BlueprintEngine {
             failed.push({ pos: targetPos, block: step.block, reason: err.message });
             pauseReason = err.code || 'BUILD_UNREACHABLE'; break;
           }
-        } else if (bot.pathfinder?.goto && (dist > 4.2 || dist < 1.3 || !withinPreReach)) {
+        } else if (bot.pathfinder?.goto && (dist > 3.9 || dist < 1.3 || !withinPreReach)) {
           let navTimer = null;
           try {
             await Promise.race([
@@ -620,16 +628,22 @@ class BlueprintEngine {
           }
           await buildSleep(Math.max(0, lastPlacementAt + delayMs - Date.now()), abortSignal);
           if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', placed, alreadyCorrect, changes };
-          // Live servers reject block placement onto non-replaceable plants/flowers or tall grass; clear foliage first.
+          // Live servers reject block placement onto non-replaceable plants/flowers or tall grass; clear foliage/terrain first.
           const currentExisting = bot.blockAt(targetPos);
+          const clearCurrentTerrain =
+            currentExisting &&
+            isCreative(bot) &&
+            isNaturalTerrainBlock(currentExisting.name) &&
+            checkBlockBreakPermission(bot, currentExisting, config, memoryManager).allowed;
           if (
             currentExisting &&
-            isReplaceableGroundCover(currentExisting) &&
+            (isReplaceableGroundCover(currentExisting) || clearCurrentTerrain) &&
             typeof bot.dig === 'function' &&
             config?.safety?.allowBlockBreaking !== false
           ) {
             try {
               await prepareCreativeBreak(bot);
+              lastPlacementAt = await throttleCreativeAction(bot, config, lastPlacementAt, abortSignal);
               await bot.dig(currentExisting);
             } catch (_digErr) {
               // Continue; placeBlock may still overwrite thin snow/short grass
@@ -646,6 +660,9 @@ class BlueprintEngine {
               const inferred = step.preferredFacing || (isHorizontalDirectionalBlock(step.block) ? inferDefaultFacing(bot, targetPos, step.block) : null);
               if (inferred) effectiveProperties.facing = inferred;
             }
+            if (isCreative(bot)) {
+              lastPlacementAt = await throttleCreativeAction(bot, config, lastPlacementAt, abortSignal);
+            }
             try { await placeWithState(bot, ref.referenceBlock, ref.faceVector, step, effectiveProperties, { abortSignal }); }
             catch (err) { placementError = err; }
             lastPlacementAt = Date.now();
@@ -657,8 +674,17 @@ class BlueprintEngine {
             await buildSleep(Math.max(delayMs, 100), abortSignal);
           }
         } catch (err) {
-          failed.push({ pos: targetPos, block: step.block, expected: { ...properties }, actual: snapshotBlock(bot.blockAt(targetPos)), reason: err.message });
-          pauseReason = 'PLACEMENT_NOT_VERIFIED'; break;
+          const actualAfterErr = snapshotBlock(bot.blockAt(targetPos));
+          const stillAir = !actualAfterErr || ['air', 'cave_air', 'void_air'].includes(actualAfterErr.name);
+          if (stillAir && !abortSignal?.aborted && !deferredPlacement.has(stepKey) && pending.length > 0 && failed.length < 4) {
+            deferredPlacement.add(stepKey);
+            pending.push(step);
+            continue;
+          }
+          failed.push({ pos: targetPos, block: step.block, expected: { ...properties }, actual: actualAfterErr, reason: err.message });
+          pauseReason = 'PLACEMENT_NOT_VERIFIED';
+          if (!stillAir || failed.length >= 5 || pending.length === 0) break;
+          continue;
         }
       } finally {
         if (placedScaffoldPos) await removeTempScaffold(bot, placedScaffoldPos);
@@ -893,6 +919,7 @@ function findReferenceBlock(bot, targetPos, properties = null) {
 
   for (const dir of offsets) {
     const neighborPos = targetPos.plus(dir);
+    if ((preferTop && dir.y === -1) || ((properties?.half === 'bottom' || properties?.type === 'bottom') && dir.y === 1)) continue;
     const neighbor = bot.blockAt(neighborPos);
     if (neighbor && neighbor.boundingBox === 'block') {
       return {

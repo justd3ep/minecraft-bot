@@ -3,6 +3,7 @@
 const { buildCompactPromptState } = require('../bot/events');
 const { getStructureCompletionIssue, getTaskStructureObjective } = require('../ai/objective');
 const { verifyAdditions } = require('./addition-verifier');
+const { refreshProjectVerification, verificationSummary } = require('./construction-verifier');
 const { assertTaskContext, liveContext } = require('../bot/runtime-context');
 
 function summarizeToolResult(result) {
@@ -287,7 +288,20 @@ class TaskExecutor {
           continue;
         }
 
-        assertTaskContext(task, getBot(), this.config);
+        if (cycleResult.status === 'cancelled' || abortSignal.aborted) {
+          task.status = task._pauseRequested ? 'paused' : 'cancelled';
+          task.errorMessage = task._pauseReason || 'Cancelled.';
+          emitState();
+          return task;
+        }
+        const liveBot = getBot();
+        if (!liveBot || !liveBot.entity) {
+          task.status = 'paused';
+          task.errorMessage = 'Bot disconnected while executing task; waiting to resume on reconnect.';
+          emitState();
+          return task;
+        }
+        assertTaskContext(task, liveBot, this.config);
         if (cycleResult.localContinuation) {
           cycleCount--;
           task.progress ||= {}; task.progress.localBatchCount = (task.progress.localBatchCount || 0) + 1;
@@ -302,13 +316,6 @@ class TaskExecutor {
           cycleCount,
           conversationHistory,
         });
-
-        if (cycleResult.status === 'cancelled' || abortSignal.aborted) {
-          task.status = task._pauseRequested ? 'paused' : 'cancelled';
-          task.errorMessage = task._pauseReason || 'Cancelled.';
-          emitState();
-          return task;
-        }
 
         if (cycleResult.status === 'blocked') {
           task.status = 'failed';
@@ -351,6 +358,7 @@ class TaskExecutor {
 
         // LLM completed reasoning with no more tool calls
         if (cycleResult.status === 'completed' && !anyFailed) {
+          const projectVerification = refreshProjectVerification(task, getBot(), this.memoryManager);
           if (getTaskStructureObjective(task) === 'modify') {
             task.progress ||= {};
             verifyAdditions(task, getBot());
@@ -378,7 +386,9 @@ class TaskExecutor {
           task.plan = (task.plan || []).map((step) => ({ ...step, status: 'done' }));
           task.currentStep = Math.max(0, task.plan.length - 1);
           task.status = 'completed';
-          task.resultSummary = cycleResult.finalText || 'Objective completed.';
+          task.resultSummary = projectVerification?.complete
+            ? verificationSummary(projectVerification)
+            : cycleResult.finalText || 'Objective completed.';
           task.completedAt = new Date().toISOString();
           if (this.memoryManager?.saveCachedPromptPlan && !task.progress?.cacheAttempted) {
             const history = task._toolHistory || [];

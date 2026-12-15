@@ -174,6 +174,8 @@ function buildConfig(overrides = {}) {
       projectBatchPlacements: parseNumber(env.PROJECT_BATCH_PLACEMENTS, 512, { min: 1, max: 2048 }),
       maxClearVolume: parseNumber(env.MAX_CLEAR_VOLUME, 32768, { min: 1, max: 131072 }),
       creativeClearBatchDurationMs: parseNumber(env.CREATIVE_CLEAR_BATCH_DURATION_MS, 120000, { min: 1000, max: 150000 }),
+      editBatchDurationMs: parseNumber(env.EDIT_BATCH_DURATION_MS, 120000, { min: 1000, max: 150000 }),
+      creativeActionDelayMs: parseNumber(env.CREATIVE_ACTION_DELAY_MS, 25, { min: 0, max: 500 }),
       toolExecutionTimeoutMs: parseNumber(env.TOOL_EXECUTION_TIMEOUT_MS, 45000, { min: 2000, max: 300000 }),
       allowBlockBreaking: parseBool(env.ALLOW_BLOCK_BREAKING, true),
       allowPlayerStructureBreaking: parseBool(env.ALLOW_PLAYER_STRUCTURE_BREAKING, false),

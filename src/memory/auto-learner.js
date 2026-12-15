@@ -57,6 +57,14 @@ const RECOVERY_COMPATIBLE_FIXES = {
   NO_REFERENCE_BLOCK: new Set(['place_block', 'edit_structure', 'move_to']),
   POSITION_OCCUPIED: new Set(['place_block', 'edit_structure', 'move_to']),
   POSITION_OCCUPIED_BY_BOT: new Set(['place_block', 'move_to']),
+  CLEARING_BLOCKED: new Set(['edit_structure', 'mine_block', 'clear_area']),
+  DOOR_SUPPORT_INVALID: new Set(['edit_structure', 'place_block']),
+  DOOR_HEADROOM_BLOCKED: new Set(['edit_structure', 'place_block', 'mine_block']),
+  PROJECT_BLOCK_CONFLICT: new Set(['clear_area', 'edit_structure', 'mine_block', 'continue_project']),
+  PROJECT_DESIGN_LOCKED: new Set(['continue_project', 'edit_structure']),
+  STRUCTURE_EDIT_INCOMPLETE: new Set(['edit_structure', 'place_block', 'mine_block', 'move_to']),
+  BUILD_INCOMPLETE: new Set(['continue_project', 'edit_structure', 'place_block', 'mine_block']),
+  NO_PATH: new Set(['move_to', 'follow_player']),
 };
 
 function isCompatibleRecoveryFix(failedEntry, fixEntry) {
@@ -80,7 +88,7 @@ function isStaleOrNoisyLesson(category, text) {
   }
   if (
     category === 'failures' &&
-    /^when\s+"(?:collect_blocks|explore_area|mine_block|find_nearest_block)"\s+failed.*fixed it by running\s+(?:mine_block|move_to|scan_structure|craft_item)\([^)]*"x"\s*:/i.test(s)
+    /^when\s+"(?:collect_blocks|explore_area|mine_block|find_nearest_block|run_checklist)"\s+failed.*fixed it by running\s+(?:mine_block|move_to|scan_structure|craft_item)\([^)]*"x"\s*:/i.test(s)
   ) {
     return true;
   }
@@ -257,6 +265,9 @@ class AutoLearner extends EventEmitter {
 
         // Old versions learned navigation/inspection as successful repairs, or obsolete pre-merge errors.
         if (currentCategory === 'failures' && /(?:EXACT_BUILD_PLAN_REQUIRED|REPAIR_NEEDS_DESIGN|Box fills and bulk clearing are disabled)/i.test(text)) {
+          continue;
+        }
+        if (isStaleOrNoisyLesson(currentCategory, text)) {
           continue;
         }
         const shortcut = text.match(/^For "([^"]+)": fastest path was (.*)$/i);
@@ -646,7 +657,6 @@ class AutoLearner extends EventEmitter {
       'HTTP_ERROR',
       'CANCELLED',
       'TASK_REQUEST_LIMIT',
-      'NO_PROGRESS',
       'MODEL_OUTPUT_LIMIT',
     ]);
     if (task.errorCode && ignoredCodes.has(task.errorCode)) return null;
@@ -660,15 +670,25 @@ class AutoLearner extends EventEmitter {
 
     const history = Array.isArray(task._toolHistory) ? task._toolHistory : [];
     const lastFailed = [...history].reverse().find((t) => t.ok === false);
+    if (task.errorCode === 'NO_PROGRESS' && (!lastFailed || ignoredCodes.has(lastFailed.errorCode))) {
+      return null;
+    }
     const goalPattern = normalizeEntryKey(task.instruction).replace(/\b\d+\b/g, '<n>').slice(0, 50);
 
+    const sanitizeErrorDetail = (msg) =>
+      String(msg || '')
+        .replace(/\bat\s*\(\s*-?\d+\s*,\s*-?\d+\s*,\s*-?\d+\s*\)/gi, 'at <pos>')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 140);
+
     const detail = lastFailed
-      ? `${lastFailed.name} failed (${lastFailed.errorCode || lastFailed.error || 'error'})`
-      : task.errorMessage || 'execution failed';
+      ? `${lastFailed.name} failed (${lastFailed.errorCode || 'error'})${lastFailed.error ? `: ${sanitizeErrorDetail(lastFailed.error)}` : ''}`
+      : sanitizeErrorDetail(task.errorMessage) || 'execution failed';
 
     return this.recordLesson({
       category: 'failures',
-      key: `task fail ${goalPattern} ${task.errorCode || lastFailed?.errorCode || 'err'}`,
+      key: `task fail ${lastFailed ? `${lastFailed.name} ${lastFailed.errorCode || 'err'}` : `${goalPattern} ${task.errorCode || 'err'}`}`,
       text: `Task "${task.instruction}" failed: ${detail} — check prerequisites/location before retrying.`,
     });
   }
@@ -971,13 +991,17 @@ class AutoLearner extends EventEmitter {
           }
         }
         const isDeathNote = /^died near\b/i.test(entry.text);
+        const includeFailureFallback =
+          cat === 'failures' &&
+          (entry.count >= 2 || stateSnapshot?.gameMode === 'creative' || stateSnapshot?.gameMode === 1);
         const baseScore =
           (categoryWeights[cat] || 1) +
           Math.min(4, entry.count - 1) +
           (cat === 'survival' || cat === 'notes' ? 2 : 0) -
+          (cat === 'failures' && matchScore === 0 ? 2 : 0) -
           (isDeathNote && !mentionsDeath ? 2 : 0);
 
-        if (matchScore > 0 || cat === 'survival' || cat === 'notes') {
+        if (matchScore > 0 || cat === 'survival' || cat === 'notes' || includeFailureFallback) {
           scored.push({
             category: cat,
             isDeathNote,

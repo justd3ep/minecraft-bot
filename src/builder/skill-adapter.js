@@ -186,9 +186,10 @@ async function generateSkillBlueprint(generatorName, spec = {}, version = '1.21.
   const lintReport = lint.lintStructure(struct, { fix: true, version });
   const bounds = struct.bounds();
   const blocks = [];
+  const air = [];
 
   struct.forEach((x, y, z, rawState) => {
-    if (blockstate.isAir(rawState)) return;
+    if (blockstate.isAir(rawState)) { air.push({ dx: x, dy: y, dz: z, block: 'air' }); return; }
     const parsed = blockstate.parseBlock(rawState);
     const { item, skipPlacement } = blockStateToSurvivalItem(parsed.name, parsed.props);
     const phase = blockinfo.placementPhase(rawState);
@@ -220,6 +221,7 @@ async function generateSkillBlueprint(generatorName, spec = {}, version = '1.21.
       errors: lintReport.errors?.length || 0,
     },
     blocks,
+    air,
   };
 }
 

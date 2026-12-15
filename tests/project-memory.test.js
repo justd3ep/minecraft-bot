@@ -30,7 +30,8 @@ function fixture(t) {
     async dig(block) { dug.push(block.position); world.set(block.position.toString(), 'air'); },
     pathfinder: { setGoal() {}, async goto(goal) { bot.entity.position = new Vec3(goal.x + 2, goal.y, goal.z + 2); } },
   };
-  const task = { id: 'original', instruction: 'build a custom house', requestedBy: 'terminal', status: 'running', plan: [{ title: 'Build house', type: 'build' }], progress: { scope: scopeFor(config) }, currentStep: 0 };
+  // This three-block fixture tests geometry persistence, not a complete house.
+  const task = { id: 'original', instruction: 'build a custom structure', requestedBy: 'terminal', status: 'running', plan: [{ title: 'Build structure', type: 'build' }], progress: { scope: scopeFor(config) }, currentStep: 0 };
   const spec = { template: 'custom', name: 'saved_house', originX: 1, originY: 65, originZ: 0,
     blocks: [0, 1, 2].map(dx => ({ dx, dy: 0, dz: 0, block: 'stone' })) };
   t.after(() => { if (memory.db.open) memory.close(); fs.rmSync(folder, { recursive: true, force: true }); });
@@ -49,7 +50,7 @@ test('resume after restart uses the exact original project and only remaining ma
   f.task.status = 'failed'; f.task.progress.cycleCount = 25; f.task.progress.efficiency = { requests: 40 };
   f.task.errorCode = 'MAX_PLANNING_CYCLES'; f.memory.saveTask(f.task); f.restart();
   const resumed = f.manager().enqueueTask({ instruction: 'resume building', requestedBy: 'terminal' });
-  assert.equal(resumed.instruction, 'build a custom house'); assert.equal(resumed.progress.projectId, first.projectId);
+  assert.equal(resumed.instruction, f.task.instruction); assert.equal(resumed.progress.projectId, first.projectId);
   assert.equal(resumed.progress.cycleCount, 0); assert.deepEqual(resumed.progress.efficiency, {});
   f.bot.entity.position = new Vec3(80, 65, 80);
   let decisions = 0;
@@ -384,4 +385,164 @@ test('first build caches plan into SQLite and repeat prompt replays locally with
   assert.equal(task2.status, 'completed', task2.errorMessage);
   assert.equal(requests, reqBeforeRepeat, 'Repeat prompt should execute from SQLite cache with 0 LLM calls');
   assert.ok(f.placed.length >= 4);
+});
+
+test('oversized blueprint fails before locking project, supersedes unbuildable components, and clear runs before blueprint on resume', async t => {
+  const f = fixture(t), registry = f.registry();
+  f.config.safety.maxBuildBlocks = 5;
+  f.bot.game.gameMode = 'creative';
+  f.bot.creative = { async setInventorySlot(slot, item) { f.bot.inventory.slots[slot] = item; }, startFlying() {}, stopFlying() {} };
+  f.bot.inventory.slots = Array(46).fill(null);
+  f.bot.registry = require('minecraft-data')('1.21.11');
+  f.task.instruction = 'build a house';
+
+  const big = await registry.executeTool('build_blueprint', {
+    template: 'custom', originX: 1, originY: 65, originZ: 0,
+    blocks: Array.from({ length: 10 }, (_, dx) => ({ dx, dy: 0, dz: 0, block: 'stone' })),
+  }, { bot: f.bot, task: f.task });
+  assert.equal(big.errorCode, 'BLUEPRINT_TOO_LARGE');
+  assert.equal(f.task.progress.projectId, undefined, 'Oversized blueprint must not save a dead project');
+
+  // Even if legacy unbuildable BLUEPRINT_TOO_LARGE component exists, replacement design supersedes it instead of PROJECT_DESIGN_LOCKED
+  const store = projectsFor(f.memory, f.config);
+  const dead = store.register(f.task, f.bot, 'blueprint', {
+    origin: { x: 1, y: 65, z: 0 },
+    blueprint: { name: 'dead_huge', template: 'house', blocks: Array.from({ length: 10 }, (_, dx) => ({ dx, dy: 0, dz: 0, block: 'stone' })) },
+  });
+  store.update(dead.project.id, dead.component.id, { ok: false, errorCode: 'BLUEPRINT_TOO_LARGE', error: 'too large' }, f.task);
+  f.config.safety.projectBatchPlacements = 10;
+  f.task.progress.resumeExistingProject = true;
+  const replacement = await registry.executeTool('build_blueprint', f.spec, { bot: f.bot, task: f.task });
+  assert.equal(replacement.complete, true, JSON.stringify(replacement));
+  assert.equal(store.get(dead.project.id).components[0].supersededBy !== undefined, true);
+
+  // Pending clear runs before pending blueprint when continuing a mixed project
+  f.world.set(new Vec3(1, 65, 2).toString(), 'stone_bricks');
+  const mixedTask = { id: 'mixed', instruction: 'build custom room', progress: {} };
+  const bp = store.register(mixedTask, f.bot, 'blueprint', {
+    origin: { x: 1, y: 65, z: 2 },
+    blueprint: { name: 'room', template: 'custom', blocks: [{ dx: 0, dy: 0, dz: 0, block: 'oak_planks' }] },
+  });
+  store.register(mixedTask, f.bot, 'clear', { bounds: { minX: 1, maxX: 1, minY: 65, maxY: 65, minZ: 2, maxZ: 2 }, authorizedStructureBreak: true });
+  const step1 = await registry.executeTool('continue_project', { projectId: bp.project.id }, { bot: f.bot, task: mixedTask });
+  assert.equal(step1.clearedCount, 1, 'Pending clear component must run first before blueprint check');
+  const step2 = await registry.executeTool('continue_project', { projectId: bp.project.id }, { bot: f.bot, task: mixedTask });
+  assert.equal(step2.complete, true, JSON.stringify(step2));
+});
+
+test('continue_project resumes active edit over stale unbuildable blueprints, supersedes cross-kind dead components, and skips saving NO_VALID_EDITS', async t => {
+  const f = fixture(t), registry = f.registry();
+  f.config.safety.maxBuildBlocks = 5;
+  f.config.safety.projectBatchPlacements = 2;
+  f.bot.game.gameMode = 'creative';
+  f.bot.creative = { async setInventorySlot(slot, item) { f.bot.inventory.slots[slot] = item; }, startFlying() {}, stopFlying() {} };
+  f.bot.inventory.slots = Array(46).fill(null);
+  f.bot.registry = require('minecraft-data')('1.21.11');
+  f.task.instruction = 'make a 100x100 exotic house';
+
+  // Legacy dead components: oversized blueprint + oversized schematic + NO_VALID_EDITS
+  const store = projectsFor(f.memory, f.config);
+  const deadBp = store.register(f.task, f.bot, 'blueprint', {
+    origin: { x: 1, y: 65, z: 0 },
+    blueprint: { name: 'giant', template: 'house', blocks: Array.from({ length: 12 }, (_, dx) => ({ dx, dy: 0, dz: 0, block: 'stone' })) },
+  });
+  store.update(deadBp.project.id, deadBp.component.id, { ok: false, errorCode: 'BLUEPRINT_TOO_LARGE', error: 'too large' }, f.task);
+
+  // Oversized edit_structure (> maxBuildBlocks cap) fails NO_VALID_EDITS without creating a dead project component
+  const badEdit = await registry.executeTool('edit_structure', {
+    operations: [{ op: 'floor', block: 'stone_bricks', minX: 1, maxX: 60, minY: 65, maxY: 65, minZ: 0, maxZ: 59 }],
+  }, { bot: f.bot, task: f.task });
+  assert.equal(badEdit.errorCode, 'NO_VALID_EDITS');
+
+  // Switch to valid edit_structure batched across 2 calls -> continues the edit, not deadBp!
+  const editRes = await registry.executeTool('edit_structure', {
+    operations: [{ op: 'floor', block: 'stone_bricks', minX: 1, maxX: 4, minY: 65, maxY: 65, minZ: 0, maxZ: 0 }],
+  }, { bot: f.bot, task: f.task });
+  assert.equal(editRes.ok, true, JSON.stringify(editRes));
+  assert.equal(editRes.status, 'in_progress');
+  assert.equal(f.task.progress.localProjectPending, true);
+
+  const projAfterReg = store.get(editRes.projectId);
+  assert.ok(projAfterReg.components.find(c => c.id === deadBp.component.id).supersededBy, 'Cross-kind valid edit must supersede dead BLUEPRINT_TOO_LARGE blueprint');
+  assert.equal(projAfterReg.components.some(c => c.result?.errorCode === 'NO_VALID_EDITS'), false);
+
+  const contRes = await registry.executeTool('continue_project', { projectId: editRes.projectId }, { bot: f.bot, task: f.task });
+  assert.equal(contRes.errorCode, 'PROJECT_NOT_VERIFIED', 'Four floor cells cannot fulfill a 100x100 house request');
+  assert.equal(contRes.complete, false);
+  assert.equal(f.bot.blockAt(new Vec3(4, 65, 0)).name, 'stone_bricks');
+});
+
+test('occupied edit targets remain blockers and a flat undersized floor cannot verify a whole house', async t => {
+  const { getStructureCompletionIssue } = require('../src/ai/objective');
+  const f = fixture(t), registry = f.registry(), store = projectsFor(f.memory, f.config);
+  f.config.safety.projectBatchPlacements = 2;
+  f.bot.game.gameMode = 'creative';
+  f.bot.creative = { async setInventorySlot(slot, item) { f.bot.inventory.slots[slot] = item; }, startFlying() {}, stopFlying() {} };
+  f.bot.inventory.slots = Array(46).fill(null);
+  f.bot.registry = require('minecraft-data')('1.21.11');
+  f.task.instruction = 'make a 100x100 exotic house';
+
+  // Cell (1, 65, 0) is already occupied by cobblestone while replaceExisting=false
+  f.world.set(new Vec3(1, 65, 0).toString(), 'cobblestone');
+  const editRes = await registry.executeTool('edit_structure', {
+    operations: [{ op: 'floor', block: 'stone_bricks', minX: 1, maxX: 4, minY: 65, maxY: 65, minZ: 0, maxZ: 0 }],
+  }, { bot: f.bot, task: f.task });
+  assert.equal(editRes.status, 'blocked');
+  const contRes = await registry.executeTool('continue_project', { projectId: editRes.projectId }, { bot: f.bot, task: f.task });
+  assert.equal(contRes.ok, false, JSON.stringify(contRes));
+  assert.equal(contRes.complete, false, 'An unplaced requested floor block is an unresolved blocker');
+  assert.equal(contRes.remainingBlocks, 1);
+  f.world.set(new Vec3(1, 65, 0).toString(), 'stone_bricks');
+  const undersized = await registry.executeTool('continue_project', { projectId: editRes.projectId }, { bot: f.bot, task: f.task });
+  assert.equal(undersized.errorCode, 'PROJECT_NOT_VERIFIED');
+  assert.match(undersized.error, /100x100/);
+  assert.equal(f.task.progress.buildVerification, null, 'Flat 1-layer floor alone must not certify a house');
+  assert.ok(getStructureCompletionIssue(f.task), 'Whole-house objective must still require walls and roof');
+
+  const savedFirst = store.get(editRes.projectId);
+  savedFirst.status = 'completed';
+  store.save(savedFirst);
+
+  const unfinishedTask = { id: 'unfinished', instruction: 'build wooden house', progress: {} };
+  const unfinished = store.register(unfinishedTask, f.bot, 'blueprint', f.spec);
+  store.update(unfinished.project.id, unfinished.component.id, { ok: false, placed: 1, remainingBlocks: 2 }, unfinishedTask);
+  assert.equal(f.manager().enqueueTask({ instruction: 'go on and make the full' }).progress.projectId, unfinished.project.id);
+});
+
+test('reconcileProject supersedes failed BUILD_INCOMPLETE blueprints behind overlapping custom walls/roof, but not a 1-layer flat floor alone', t => {
+  const f = fixture(t), store = projectsFor(f.memory, f.config);
+  const task = { id: 'custom-override', instruction: 'build wooden house', progress: {} };
+  const bp = store.register(task, f.bot, 'blueprint', {
+    origin: { x: 0, y: 65, z: 0 },
+    blueprint: {
+      name: 'house',
+      template: 'house',
+      dimensions: { width: 5, length: 5, height: 4 },
+      blocks: Array.from({ length: 25 }, (_, idx) => ({ dx: idx % 5, dy: idx < 5 ? 0 : 1, dz: Math.floor(idx / 5), block: 'oak_planks' })),
+    },
+  });
+  store.update(bp.project.id, bp.component.id, { ok: false, errorCode: 'BUILD_INCOMPLETE', placed: 4, remainingBlocks: 21 }, task);
+
+  // A 1-layer floor alone must not supersede the failed house blueprint
+  const flatFloor = store.register(task, f.bot, 'edit', {
+    bounds: { minX: 0, maxX: 4, minY: 65, maxY: 65, minZ: 0, maxZ: 4 },
+    placeTargets: Array.from({ length: 25 }, (_, i) => ({ x: i % 5, y: 65, z: Math.floor(i / 5), block: 'oak_planks' })),
+  });
+  assert.equal(store.get(bp.project.id).components.find(c => c.id === bp.component.id).supersededBy, undefined);
+  assert.ok(flatFloor);
+
+  // Overlapping structural walls/roof (height span >= 2, >= 20 blocks) must supersede the failed blueprint
+  const wallsTargets = [];
+  for (let y = 66; y <= 68; y++) {
+    for (let x = 0; x <= 4; x++) {
+      for (let z = 0; z <= 4; z++) {
+        if (x === 0 || x === 4 || z === 0 || z === 4) wallsTargets.push({ x, y, z, block: 'oak_planks' });
+      }
+    }
+  }
+  const wallsEdit = store.register(task, f.bot, 'edit', {
+    bounds: { minX: 0, maxX: 4, minY: 66, maxY: 68, minZ: 0, maxZ: 4 },
+    placeTargets: wallsTargets,
+  });
+  assert.equal(store.get(bp.project.id).components.find(c => c.id === bp.component.id).supersededBy, wallsEdit.component.id);
 });

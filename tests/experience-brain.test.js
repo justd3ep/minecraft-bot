@@ -291,3 +291,34 @@ test('application wiring learns locally and feeds experience back into real plan
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 });
+
+test('brain persists concrete error reasons, migrates legacy DBs, and surfaces cautions on vague prompts', async () => {
+  const s = setup();
+  try {
+    s.registry.register({
+      name: 'place_block',
+      category: 'building',
+      parameters: { type: 'object', properties: { blockType: { type: 'string' }, x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } } },
+      execute: async () => ({
+        ok: false,
+        errorCode: 'DOOR_SUPPORT_INVALID',
+        error: 'Cannot place spruce_door: block below is cobblestone_stairs instead of full solid block.',
+      }),
+    });
+
+    await s.registry.executeTool('place_block', { blockType: 'spruce_door', x: 96, y: 73, z: 160 }, { bot: s.bot, task: s.task });
+    s.task.status = 'failed';
+    s.task.errorCode = 'NO_PROGRESS';
+    s.brain.recordTaskOutcome(s.task);
+
+    // Even when the follow-up prompt is vague ("make this"), concrete failure cautions surface with lastError
+    const ctx = s.brain.getRelevantContext({ query: 'make this', position: new Vec3(8, 64, 8) });
+    assert.ok(ctx.lessons.some(l => l.lastError && /DOOR_SUPPORT_INVALID/.test(l.lastError) && /DOOR_SUPPORT_INVALID/.test(l.recommendation)));
+    assert.ok(ctx.lessons.some(l => l.tool === 'workflow' && l.lastError && /DOOR_SUPPORT_INVALID/.test(l.lastError)));
+
+    const valueRow = s.memory.db.prepare("SELECT last_error FROM brain_action_values WHERE tool_name='place_block'").get();
+    assert.match(valueRow.last_error, /DOOR_SUPPORT_INVALID/);
+  } finally {
+    s.close();
+  }
+});

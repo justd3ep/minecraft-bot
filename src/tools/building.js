@@ -3,7 +3,7 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
-const { placeWithState, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
+const { placeWithState, checkDoorPlacement, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
 const { BlueprintEngine } = require('../planning/blueprint-engine');
 const { executeStructureEdits, expandEditOperations } = require('../planning/structure-inspector');
 const { projectsFor } = require('../memory/build-projects');
@@ -40,11 +40,22 @@ function resolveOrigin(bot, originX, originY, originZ) {
 function createBuildingTools({ config, memoryManager, logger }) {
   const projects = projectsFor(memoryManager, config);
   const applySavedEdits = async (bot, args, { task, abortSignal }) => {
-    const expanded = expandEditOperations(bot, args.operations);
-    const saved = projects?.register(task, bot, 'edit', { ...args, clearTargets: expanded.clearTargets, placeTargets: expanded.placeTargets,
+    const maxOpBlocks = Math.max(1500, config?.safety?.maxBuildBlocks || 2500);
+    const expanded = expandEditOperations(bot, args.operations, { maxOpBlocks });
+    if ((expanded.clearTargets.length || expanded.placeTargets.length) && expanded.warnings.some(w => /^Skipped /i.test(w))) return { ok: false, complete: false, errorCode: 'INVALID_STRUCTURE_EDITS', error: expanded.warnings.filter(w => /^Skipped /i.test(w)).join(' '), warnings: expanded.warnings };
+    if (expanded.clearTargets.length === 0 && expanded.placeTargets.length === 0) {
+      return {
+        ok: false,
+        errorCode: 'NO_VALID_EDITS',
+        error: expanded.warnings[0] || 'No valid clear or placement operations specified.',
+        warnings: expanded.warnings,
+      };
+    }
+    const saved = projects?.register(task, bot, 'edit', { ...args, clearTargets: expanded.clearTargets, placeTargets: expanded.placeTargets, stairFlights: expanded.stairFlights,
       identity: { operations: args.operations, authorizedStructureBreak: args.authorizedStructureBreak } });
-    const result = await executeStructureEdits(bot, args, { config, memoryManager, logger, abortSignal });
-    const complete = result.ok && !result.remainingBlocks;
+    const allowedProtectionNames = saved?.project.components.filter(c => c.data.blueprint && c.data.origin).map(c => ownedZone(c.data)) || [];
+    const result = await executeStructureEdits(bot, args, { config, memoryManager, logger, abortSignal, allowedProtectionNames, expandedPlan: expanded });
+    const complete = result.complete === true;
     if (saved) projects.update(saved.project.id, saved.component.id, { ...result, complete }, task);
     return { ...result, complete, ...(saved ? { projectId: saved.project.id } : {}) };
   };
@@ -130,14 +141,69 @@ function createBuildingTools({ config, memoryManager, logger }) {
             error: `Position (${x}, ${y}, ${z}) is already occupied by ${existing.name}.`,
           };
         }
+        const doorCheck = checkDoorPlacement(bot, targetPos, targetName);
+        if (!doorCheck.ok) {
+          return {
+            ok: false,
+            errorCode: doorCheck.errorCode,
+            error: doorCheck.reason,
+          };
+        }
 
+        const isDoor = targetName.endsWith('_door') || targetName === 'iron_door';
         const isInsideBotHitbox = () => {
           const feet = bot.entity?.position?.floored?.();
           if (!feet) return false;
-          return feet.x === x && feet.z === z && (y === feet.y || y === feet.y + 1);
+          return feet.x === x && feet.z === z && (y === feet.y || y === feet.y + 1 || (isDoor && y + 1 === feet.y));
         };
 
-        if (isCreative(bot)) await reachBuildTarget(bot, targetPos, { abortSignal, config });
+        const offsets = half === 'top'
+          ? [
+              new Vec3(0, 1, 0),
+              new Vec3(1, 0, 0),
+              new Vec3(-1, 0, 0),
+              new Vec3(0, 0, 1),
+              new Vec3(0, 0, -1),
+              new Vec3(0, -1, 0),
+            ]
+          : [
+              new Vec3(0, -1, 0),
+              new Vec3(1, 0, 0),
+              new Vec3(-1, 0, 0),
+              new Vec3(0, 0, 1),
+              new Vec3(0, 0, -1),
+              new Vec3(0, 1, 0),
+            ];
+
+        let refBlock = null;
+        let faceVec = null;
+        for (const dir of offsets) {
+          if ((half === 'top' && dir.y === -1) || (half === 'bottom' && dir.y === 1)) continue;
+          const neighbor = bot.blockAt(targetPos.plus(dir));
+          if (neighbor && neighbor.boundingBox === 'block') {
+            refBlock = neighbor;
+            faceVec = dir.scaled(-1);
+            break;
+          }
+        }
+
+        if (!refBlock) {
+          return {
+            ok: false,
+            errorCode: 'NO_REFERENCE_BLOCK',
+            error: `Cannot place block in mid-air at (${x}, ${y}, ${z}) with no adjacent solid block.`,
+          };
+        }
+
+        if (isCreative(bot)) {
+          await reachBuildTarget(bot, targetPos, {
+            referenceBlock: refBlock,
+            faceVector: faceVec,
+            abortSignal,
+            config,
+            blockHeight: isDoor ? 2 : 1,
+          });
+        }
 
         if (!isCreative(bot) && isInsideBotHitbox() && typeof bot.pathfinder?.goto === 'function') {
           for (const stepDir of [new Vec3(1, 0, 0), new Vec3(-1, 0, 0), new Vec3(0, 0, 1), new Vec3(0, 0, -1)]) {
@@ -177,11 +243,11 @@ function createBuildingTools({ config, memoryManager, logger }) {
           };
         }
 
-        if (!isCreative(bot) && bot.entity.position.distanceTo(targetPos) > 4.2) {
+        if (!isCreative(bot) && (bot.entity.position.distanceTo(targetPos) > 3.9 || (bot.entity.position.y - targetPos.y) > 2)) {
           let moveTimer = null;
           try {
             await Promise.race([
-              bot.pathfinder.goto(new goals.GoalNear(x, y, z, 3)),
+              bot.pathfinder.goto(new goals.GoalNear(x, y, z, 2)),
               new Promise((_, reject) => {
                 moveTimer = setTimeout(() => reject(new Error('Navigation timed out')), 5000);
               }),
@@ -189,43 +255,6 @@ function createBuildingTools({ config, memoryManager, logger }) {
           } finally {
             if (moveTimer) clearTimeout(moveTimer);
           }
-        }
-
-        const offsets = half === 'top'
-          ? [
-              new Vec3(0, 1, 0),
-              new Vec3(1, 0, 0),
-              new Vec3(-1, 0, 0),
-              new Vec3(0, 0, 1),
-              new Vec3(0, 0, -1),
-              new Vec3(0, -1, 0),
-            ]
-          : [
-              new Vec3(0, -1, 0),
-              new Vec3(1, 0, 0),
-              new Vec3(-1, 0, 0),
-              new Vec3(0, 0, 1),
-              new Vec3(0, 0, -1),
-              new Vec3(0, 1, 0),
-            ];
-
-        let refBlock = null;
-        let faceVec = null;
-        for (const dir of offsets) {
-          const neighbor = bot.blockAt(targetPos.plus(dir));
-          if (neighbor && neighbor.boundingBox === 'block') {
-            refBlock = neighbor;
-            faceVec = dir.scaled(-1);
-            break;
-          }
-        }
-
-        if (!refBlock) {
-          return {
-            ok: false,
-            errorCode: 'NO_REFERENCE_BLOCK',
-            error: `Cannot place block in mid-air at (${x}, ${y}, ${z}) with no adjacent solid block.`,
-          };
         }
 
         await bot.equip(item, 'hand');
@@ -240,10 +269,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
             { abortSignal }
           );
         } else {
-          if (typeof bot.lookAt === 'function') {
-            await bot.lookAt(refBlock.position.offset(0.5, 0.5, 0.5).plus(faceVec.scaled(0.5)), true);
-          }
-          await bot.placeBlock(refBlock, faceVec);
+          await placeWithState(bot, refBlock, faceVec, { block: targetName }, {}, { abortSignal });
         }
 
         let placed = bot.blockAt(targetPos);
@@ -251,16 +277,22 @@ function createBuildingTools({ config, memoryManager, logger }) {
           await new Promise((r) => setTimeout(r, 80));
           placed = bot.blockAt(targetPos);
         }
+        if (isDoor && bot.blockAt(targetPos.offset(0, 1, 0))?.name !== targetName) {
+          await new Promise(r => setTimeout(r, 80));
+          placed = bot.blockAt(targetPos);
+        }
         const actualProps = placed?.getProperties?.() || {};
-        const facingOk = !facing || !actualProps.facing || String(actualProps.facing) === facing;
-        const verified = placed?.name === targetName && facingOk;
+        const facingOk = !facing || String(actualProps.facing) === facing;
+        const halfOk = !half || String(actualProps.half || actualProps.type) === half;
+        const doorComplete = !isDoor || bot.blockAt(targetPos.offset(0, 1, 0))?.name === targetName;
+        const verified = placed?.name === targetName && facingOk && halfOk && doorComplete;
         return {
           ...(verified
             ? { placedBlock: placed.name, ...(actualProps.facing ? { facing: actualProps.facing } : {}) }
             : {
-                errorCode: placed?.name === targetName ? 'BLOCK_FACING_MISMATCH' : 'PLACEMENT_NOT_VERIFIED',
-                error: placed?.name === targetName
-                  ? `Placed ${targetName} at (${x}, ${y}, ${z}) facing ${actualProps.facing}, expected ${facing}.`
+                errorCode: !doorComplete ? 'DOOR_NOT_VERIFIED' : placed?.name === targetName ? 'BLOCK_FACING_MISMATCH' : 'PLACEMENT_NOT_VERIFIED',
+                error: !doorComplete ? `The upper half of ${targetName} at (${x}, ${y + 1}, ${z}) was not verified.` : placed?.name === targetName
+                  ? `Placed state at (${x}, ${y}, ${z}) does not match requested facing=${facing || 'any'}, half=${half || 'any'}; got ${JSON.stringify(actualProps)}.`
                   : `Expected ${targetName} at (${x}, ${y}, ${z}); placement was not verified.`,
               }),
           ok: verified,
@@ -514,9 +546,20 @@ function createBuildingTools({ config, memoryManager, logger }) {
         additionalProperties: false,
       },
       async execute(args, { bot, abortSignal, task }) {
+        const originValues = [args.originX, args.originY, args.originZ];
+        if (originValues.some(v => v !== undefined) && !originValues.every(Number.isInteger)) return { ok: false, complete: false, errorCode: 'INVALID_BUILD_ORIGIN', error: 'Supply all three origin coordinates or select a ground site automatically; partial coordinates cannot be used.' };
         const blueprint = await BlueprintEngine.resolveBlueprint(args, bot.version || '1.21.11');
         const requested = requestedTemplates(task?.instruction);
         if (requested.length && !requested.includes(blueprint.template) && !['custom', 'schematic'].includes(blueprint.template)) return { ok: false, complete: false, errorCode: 'BUILD_DESIGN_MISMATCH', error: `Requested ${requested.join(' / ')} but the tool selected ${blueprint.template}. Choose the requested generator or an explicit custom design; no project or blocks were changed.` };
+        const maxBuildBlocks = config?.safety?.maxBuildBlocks || 400;
+        if ((blueprint.blocks || []).length > maxBuildBlocks) {
+          return {
+            ok: false,
+            complete: false,
+            errorCode: 'BLUEPRINT_TOO_LARGE',
+            error: `Blueprint "${blueprint.name}" requires ${blueprint.blocks.length} blocks, exceeding MAX_BUILD_BLOCKS (${maxBuildBlocks}). Use smaller dimensions or split into smaller components.`,
+          };
+        }
         let origin = resolveOrigin(bot, args.originX, args.originY, args.originZ);
         const wantsAutoSite = (args.autoSite === true || (args.originX === undefined && args.originZ === undefined)) &&
           !task?.progress?.resumeExistingProject &&
@@ -535,9 +578,10 @@ function createBuildingTools({ config, memoryManager, logger }) {
             memoryManager,
             abortSignal,
           });
+          if (!report.ok || !report.sites?.length) return { ok: false, complete: false, errorCode: report.errorCode || 'NO_FLAT_SITE_FOUND', error: report.error || 'No loaded ground site was found. No build started; the current flight height is not a foundation.' };
           if (report.ok && report.sites?.length) {
             const eligible = report.sites.filter(s => !s.requiresTerraforming);
-            const chosen = eligible[0] || (isCreative(bot) ? report.sites[0] : null);
+            const chosen = eligible[0];
             if (!chosen) {
               return {
                 ok: false,
@@ -571,11 +615,11 @@ function createBuildingTools({ config, memoryManager, logger }) {
               }))
             : [];
         }
-        const data = { origin: { x: origin.x, y: origin.y, z: origin.z }, blueprint, allowPartial: args.allowPartial === true,
+        const data = { origin: { x: origin.x, y: origin.y, z: origin.z }, blueprint, allowPartial: args.allowPartial === true, allowFloating: /\b(?:floating|airborne|sky)\b/i.test(task?.instruction || ''),
           identity: { origin, blocks: blueprint.blocks, air: blueprint.air || [] } };
         const saved = projects?.register(task, bot, 'blueprint', data);
         const allowedProtectionNames = saved?.project.components.filter(c => c.data.blueprint && c.data.origin).map(c => ownedZone(c.data)) || [];
-        const result = await runBlueprint(bot, saved?.component.data || data, { config, memoryManager, logger, abortSignal, allowedProtectionNames });
+        const result = await runBlueprint(bot, saved?.component.data || data, { config, memoryManager, logger, abortSignal, allowedProtectionNames, project: saved?.project });
         result.origin ||= data.origin;
         if (saved) { projects.update(saved.project.id, saved.component.id, result, task); result.projectId = saved.project.id; }
 

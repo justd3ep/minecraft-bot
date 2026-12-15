@@ -175,11 +175,23 @@ class ToolRegistry {
 
     const validation = validateWithSchema(tool.parameters, parsed.value);
     if (!validation.valid) {
+      const emptyRequired =
+        parsed.value &&
+        typeof parsed.value === 'object' &&
+        Object.keys(parsed.value).length === 0 &&
+        Array.isArray(tool.parameters?.required) &&
+        tool.parameters.required.length > 0;
+      const hint = emptyRequired
+        ? (name === 'run_checklist'
+            ? 'No arguments were generated for run_checklist. Call a single smaller tool directly (e.g. edit_structure, build_blueprint, or continue_project) instead of an empty checklist.'
+            : `No arguments were supplied for "${name}" (required: ${tool.parameters.required.join(', ')}). Reissue with compact valid JSON arguments.`)
+        : undefined;
       return {
         ok: false,
         tool: name,
         errorCode: 'INVALID_ARGUMENTS',
-        error: validation.message,
+        error: emptyRequired ? `${validation.message} (model sent empty "{}")` : validation.message,
+        ...(hint ? { hint } : {}),
         validationErrors: validation.errors,
         elapsedMs: Date.now() - startTime,
       };

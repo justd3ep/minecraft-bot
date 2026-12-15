@@ -8,6 +8,68 @@ const { stopPathfinder } = require('../bot/plugins');
 const { isCreative, flyNear } = require('../bot/creative');
 
 const botExploreMemory = new WeakMap();
+const botFollowCleanup = new WeakMap();
+
+function stopFollowMonitor(bot) {
+  const cleanup = botFollowCleanup.get(bot);
+  if (typeof cleanup === 'function') {
+    botFollowCleanup.delete(bot);
+    cleanup();
+  }
+}
+
+function attachFollowMonitor(bot, player, distance, config) {
+  stopFollowMonitor(bot);
+  if (!bot || typeof bot.on !== 'function') return;
+
+  const activatedDoors = new Set();
+  let lastNoPathAt = 0;
+  let flyingFallback = false;
+
+  const tryRecoverContinuousFollow = async (reason) => {
+    if (!player?.entity?.position || !bot.entity?.position) return;
+    await tryOpenAdjacentClosedDoor(bot, activatedDoors);
+    if (reason !== 'noPath' || !isCreative(bot) || flyingFallback) return;
+    const now = Date.now();
+    if (now - lastNoPathAt < 3500) return;
+    if (bot.entity.position.distanceTo(player.entity.position) <= Math.max(distance + 1.5, 3)) return;
+    lastNoPathAt = now;
+    flyingFallback = true;
+    try {
+      await flyNear(bot, player.entity.position, {
+        range: Math.max(distance, 2),
+        timeoutMs: Math.min(12000, config.safety.toolExecutionTimeoutMs),
+        maxDistance: config.safety.maxNavigationDistance,
+      });
+    } catch (_err) {
+      // Pathfinder remains active if flight cannot land cleanly
+    } finally {
+      flyingFallback = false;
+    }
+  };
+
+  const onPathUpdate = (res) => {
+    if (res?.status === 'noPath' || res?.status === 'partial') {
+      void tryRecoverContinuousFollow(res.status);
+    }
+  };
+  const onStop = () => stopFollowMonitor(bot);
+
+  const doorCheckTimer = setInterval(() => {
+    void tryOpenAdjacentClosedDoor(bot, activatedDoors);
+  }, 1200);
+  if (typeof doorCheckTimer.unref === 'function') doorCheckTimer.unref();
+
+  bot.on('path_update', onPathUpdate);
+  bot.once?.('end', onStop);
+  botFollowCleanup.set(bot, () => {
+    clearInterval(doorCheckTimer);
+    if (typeof bot.removeListener === 'function') {
+      bot.removeListener('path_update', onPathUpdate);
+      bot.removeListener('end', onStop);
+    }
+  });
+}
 
 function getExploreState(bot) {
   if (!bot || typeof bot !== 'object') {
@@ -125,7 +187,8 @@ async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal 
       if (finished || !bot.entity) return;
       const moved = bot.entity.position.distanceTo(lastPos);
       lastPos = bot.entity.position.clone();
-      if (moved < 0.35 && bot.pathfinder.isMoving()) {
+      const isMoving = typeof bot.pathfinder?.isMoving === 'function' ? bot.pathfinder.isMoving() : false;
+      if (moved < 0.35 && isMoving) {
         stuckChecks += 1;
         if (stuckChecks === 1) {
           void tryOpenAdjacentClosedDoor(bot, activatedDoors);
@@ -246,16 +309,31 @@ function createMovementTools({ config, memoryManager }) {
         }
 
         if (comeOnce) {
-          const goal = new goals.GoalNear(
-            player.entity.position.x,
-            player.entity.position.y,
-            player.entity.position.z,
-            distance
-          );
-          await navigateWithRecovery(bot, goal, {
-            timeoutMs: config.safety.toolExecutionTimeoutMs,
-            abortSignal,
-          });
+          stopFollowMonitor(bot);
+          const target = player.entity.position;
+          const goal = new goals.GoalNear(target.x, target.y, target.z, distance);
+          await tryOpenAdjacentClosedDoor(bot, new Set());
+          try {
+            await navigateWithRecovery(bot, goal, {
+              timeoutMs: config.safety.toolExecutionTimeoutMs,
+              abortSignal,
+            });
+          } catch (navErr) {
+            if (!isCreative(bot) || abortSignal?.aborted || navErr?.code === 'CANCELLED') {
+              throw navErr;
+            }
+            await tryOpenAdjacentClosedDoor(bot, new Set());
+            try {
+              await flyNear(bot, target, {
+                range: Math.max(distance, 2),
+                timeoutMs: config.safety.toolExecutionTimeoutMs,
+                abortSignal,
+                maxDistance: config.safety.maxNavigationDistance,
+              });
+            } catch (_flightErr) {
+              throw navErr;
+            }
+          }
           return {
             ok: true,
             mode: 'arrived',
@@ -263,7 +341,9 @@ function createMovementTools({ config, memoryManager }) {
           };
         }
 
+        await tryOpenAdjacentClosedDoor(bot, new Set());
         bot.pathfinder.setGoal(new goals.GoalFollow(player.entity, distance), true);
+        attachFollowMonitor(bot, player, distance, config);
         return {
           ok: true,
           mode: 'following',
@@ -282,6 +362,7 @@ function createMovementTools({ config, memoryManager }) {
         additionalProperties: false,
       },
       async execute(_args, { bot }) {
+        stopFollowMonitor(bot);
         stopPathfinder(bot);
         return {
           ok: true,

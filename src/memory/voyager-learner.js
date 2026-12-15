@@ -17,6 +17,7 @@ const VOLATILE_ARG_KEYS = new Set([
   'originX', 'originY', 'originZ',
   'centerX', 'centerY', 'centerZ',
   'planId',
+  'projectId', 'componentId',
 ]);
 
 const READ_ONLY_TOOLS = new Set([
@@ -461,9 +462,12 @@ class VoyagerLearner extends EventEmitter {
     // 1. Update Curriculum state
     this._updateCurriculum(task, strictVerdict, isVerifiedSuccess);
 
-    // 2. Only Critic-verified, safe runs with constructive steps enter the executable Skill Library
+    // 2. Only Critic-verified, safe runs with constructive, portable steps enter the executable Skill Library
     let savedSkill = null;
-    if (isVerifiedSuccess && strictVerdict.verifiedSteps.length > 0) {
+    const isPortableWorkflow =
+      strictVerdict.verifiedSteps.length > 0 &&
+      !strictVerdict.verifiedSteps.every((s) => s.tool === 'continue_project' && Object.keys(s.args || {}).length === 0);
+    if (isVerifiedSuccess && isPortableWorkflow) {
       savedSkill = this._upsertSkill(task, strictVerdict, { reward, durationMs });
     } else if (!strictVerdict.success && strictVerdict.goalSpec?.kind && strictVerdict.goalSpec?.target) {
       // Increment fail_count if an existing skill ran and failed
@@ -680,6 +684,11 @@ class VoyagerLearner extends EventEmitter {
       .all(this.scope, ...queryTokens);
 
     const scored = candidates.map((row) => {
+      const steps = JSON.parse(row.steps_json || '[]');
+      // Filter stale non-portable single-project continue_project chains saved before projectId stripping
+      if (steps.length > 0 && steps.every((s) => s.tool === 'continue_project')) {
+        return { row, score: -Infinity };
+      }
       const text = `${row.skill_name} ${row.description} ${row.keywords}`.toLowerCase();
       let overlap = 0;
       for (const tok of queryTokens) {
@@ -691,6 +700,7 @@ class VoyagerLearner extends EventEmitter {
     });
 
     return scored
+      .filter((item) => item.score > -Infinity)
       .sort((a, b) => b.score - a.score)
       .slice(0, limit)
       .map(({ row }) => ({

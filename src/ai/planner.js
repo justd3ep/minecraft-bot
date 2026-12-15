@@ -3,6 +3,7 @@
 const { buildSystemPrompt, buildContextPrompt, buildDecompositionPrompt } = require('./prompts');
 const { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue, isVerifiedBlueprint, isVerifiedSchematic } = require('./objective');
 const { recordAdditionTargets, verifyAdditions } = require('../planning/addition-verifier');
+const { refreshProjectVerification, scanCoversProject, claimsCompletion } = require('../planning/construction-verifier');
 
 /**
  * High-level LLM planner: decomposes natural-language instructions into
@@ -272,10 +273,11 @@ class Planner {
             task.progress.inferredConstruction = 'modify';
           }
         }
-        if (['edit_structure', 'add_upper_floor', 'build_blueprint', 'build_schematic', 'place_block', 'mine_block', 'excavate_pattern', 'clear_area'].includes(event.toolCall.name)) {
+        if (['edit_structure', 'add_upper_floor', 'build_blueprint', 'build_schematic', 'place_block', 'mine_block', 'excavate_pattern', 'clear_area', 'continue_project'].includes(event.toolCall.name)) {
           task.progress.structureVerification = null;
           task.progress.buildVerification = null;
           task.progress.additionVerification = null;
+          task.progress.projectWorldVerification = null;
         }
         if (getTaskStructureObjective(task) === 'modify') {
           recordAdditionTargets(task, event.toolCall, event.result, bot);
@@ -309,6 +311,10 @@ class Planner {
           task.progress.structureEditCount = (task.progress.structureEditCount || 0) + 1;
         }
         if (event.toolCall.name === 'scan_structure') {
+          const project = this.memoryManager?.projects?.get(task.progress.projectId);
+          if (project && !scanCoversProject(event.result, project) && event.result.damageReport) {
+            event.result.damageReport = { ...event.result.damageReport, enclosureIntact: event.result.damageReport.isIntact, isIntact: false, overallVerdict: 'PARTIAL_SCAN', issues: [...(event.result.damageReport.issues || []), 'This scan omits part of the saved project and cannot certify the entire build.'] };
+          }
           if (event.result.ok && task.progress.additionBaseY === undefined) {
             task.progress.additionBaseY = event.result.bounds?.min?.y;
           }
@@ -317,6 +323,7 @@ class Planner {
             task.progress.buildVerification = { scannedIntact: true, bounds: event.result.bounds };
           }
         }
+        if (event.toolCall.name === 'continue_project') refreshProjectVerification(task, bot, this.memoryManager);
         if (onToolResult) await onToolResult(event);
 
     };
@@ -413,6 +420,7 @@ class Planner {
       task.progress ||= {};
       verifyAdditions(task, bot);
     }
+    if (cycleResult.status === 'completed') refreshProjectVerification(task, bot, this.memoryManager);
     const completionIssue = getStructureCompletionIssue(task);
     if (completionIssue && cycleResult.status === 'completed') {
       task.progress ||= {};
@@ -420,7 +428,7 @@ class Planner {
       if (!cycleResult.executedTools?.length) {
         cycleResult.status = 'blocked';
         cycleResult.errorCode = 'NO_PROGRESS';
-        cycleResult.finalText = `${completionIssue} ${cycleResult.finalText || 'No construction result was returned.'}`;
+        cycleResult.finalText = completionIssue + (!claimsCompletion(cycleResult.finalText) && cycleResult.finalText ? ` ${cycleResult.finalText}` : '');
       } else {
         task.progress.unverifiedStructureAnswers = task.progress.lastUnverifiedEditCount === editCount
           ? (task.progress.unverifiedStructureAnswers || 0) + 1

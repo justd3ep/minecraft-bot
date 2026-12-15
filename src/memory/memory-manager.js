@@ -37,7 +37,7 @@ const CACHEABLE_CHECKLIST_TOOLS = new Set([
 function normalizePromptCacheKey(instruction) {
   const raw = String(instruction || '').trim().toLowerCase();
   if (!raw || raw.length > 160) return null;
-  if (/\b(resume|continue|restart|finish|again|repair|fix|patch|scan|remodel|clear_area)\b/i.test(raw)) return null;
+  if (/\b(resume|continue|restart|finish|complete|again|repair|fix|patch|scan|remodel|clear_area)\b/i.test(raw)) return null;
   if (/\b\d+\s*,\s*-?\d+/.test(raw)) return null; // Explicit world coordinates should not be cached globally
   const cleaned = raw
     .replace(/\b(please|pls|hey|heya|hi|bro|can you|could you|would you|for me|right here|right now|here|now)\b/gi, ' ')

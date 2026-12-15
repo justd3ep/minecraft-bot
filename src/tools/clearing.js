@@ -22,7 +22,7 @@ function createClearingTools({ config, memoryManager, logger }) {
         ...Object.fromEntries(AXES.map(axis => [axis, { type: 'integer' }])),
         planId: { type: 'string', description: 'Resume the immutable bounds/filter of a previous clear_area call; omit bounds when resuming.' },
         maxBlocks: { type: 'integer', minimum: 1, maximum: 512, default: 512, description: 'Verified removals per batch. Large areas continue under the same planId.' },
-        onlyBlocks: { type: 'array', maxItems: 30, items: { type: 'string' }, description: 'Optional fixed block-type filter; all other blocks remain untouched.' },
+        onlyBlocks: { type: 'array', maxItems: 30, items: { type: 'string' }, description: 'Use only for an explicit user-requested material filter. Omit for full area clearing, including ores; all unlisted blocks remain untouched.' },
         authorizedStructureBreak: { type: 'boolean', default: false, description: 'Only true when the user explicitly authorizes clearing structures/stations in this exact region.' },
       },
       anyOf: [{ required: ['planId'] }, { required: AXES }], additionalProperties: false,
@@ -66,7 +66,7 @@ function createClearingTools({ config, memoryManager, logger }) {
         task.progress.clearAreaPlans[plan.id] = { bounds: plan.bounds, complete: result.complete, remainingBlocks: result.remainingBlocks };
       }
       return { ...result, ...(saved ? { projectId: saved.project.id } : {}), planId: plan.id, bounds: plan.bounds, totalCleared: plan.totalCleared,
-        hint: result.complete ? 'All requested cells verified clear.' : result.status === 'in_progress' ? 'Continue clear_area with this same planId; do not select a new site or repeat per-block mine calls.' : 'Resolve the failed coordinates before resuming this plan.' };
+        hint: result.complete ? result.excludedBlocks > 0 ? `${result.excludedBlocks} other blocks remain inside the bounds because of onlyBlocks. This filtered result does not certify a completely empty area.` : 'All requested cells verified clear.' : result.status === 'in_progress' ? 'Continue clear_area with this same planId; do not select a new site or repeat per-block mine calls.' : 'Resolve the failed coordinates before resuming this plan.' };
     },
   }];
 }

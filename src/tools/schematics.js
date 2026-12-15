@@ -8,11 +8,15 @@ const { BlueprintEngine, isReplaceableGroundCover } = require('../planning/bluep
 const { summarizeInventory } = require('./inventory');
 const { isCreative } = require('../bot/creative');
 const { projectsFor } = require('../memory/build-projects');
+const { clearCreativeTargets } = require('../planning/creative-clear');
+const { checkBlockBreakPermission, isNaturalTerrainBlock } = require('../utils/safety');
 
-function inspectPlan(bot, plan, memoryManager) {
+function inspectPlan(bot, plan, memoryManager, config = null) {
   const missing = [];
   const conflicts = [];
+  const terrainConflicts = [];
   const ignoreProperties = plan.mode === 'survival_best_effort';
+  const creativeAutoClear = plan.mode === 'creative' && isCreative(bot);
   const ownZonePrefix = `build_${plan.blueprint.name}_${plan.origin.x}_${plan.origin.y}_${plan.origin.z}`;
   for (const cell of [...plan.blueprint.blocks, ...plan.blueprint.air]) {
     const pos = plan.origin.offset(cell.dx, cell.dy, cell.dz);
@@ -25,6 +29,11 @@ function inspectPlan(bot, plan, memoryManager) {
       continue;
     }
     if (!AIR.has(actual.name) && !isReplaceableGroundCover(actual)) {
+      if (creativeAutoClear && isNaturalTerrainBlock(actual.name) && checkBlockBreakPermission(bot, actual, config, memoryManager).allowed) {
+        terrainConflicts.push(pos);
+        if (!cell.skipPlacement) missing.push(cell);
+        continue;
+      }
       conflicts.push({ ...pos, actual: actual.name, reason: `Occupied by ${actual.name}, expected ${cell.block}` });
       continue;
     }
@@ -32,7 +41,7 @@ function inspectPlan(bot, plan, memoryManager) {
   }
   const area = BlueprintEngine.inspectBuildArea(bot, plan.origin, plan.blueprint, { memoryManager });
   const materials = BlueprintEngine.checkInventoryMaterials({ blocks: missing }, summarizeInventory(bot).counts, bot);
-  return { missing, conflicts, area, materials };
+  return { missing, conflicts, terrainConflicts, area, materials };
 }
 
 function createSchematicTools({ config, memoryManager, logger }) {
@@ -47,13 +56,17 @@ function createSchematicTools({ config, memoryManager, logger }) {
         const files = (await fs.readdir(LIBRARY)).filter((f) => f.endsWith('.schem'));
         const summaries = [];
         const version = context?.bot?.version || '1.21.11';
+        const maxBuildBlocks = config?.safety?.maxBuildBlocks || 4000;
         for (const filename of files) {
           try {
             const loaded = await loadSchematic(filename, version);
+            const activeBlockCount = (loaded.blocks || []).filter((b) => !b.skipPlacement).length;
             summaries.push({
               filename,
               dimensions: loaded.dimensions,
-              blockCount: loaded.blocks.length,
+              blockCount: activeBlockCount,
+              maxBuildBlocks,
+              exceedsMaxBuildBlocks: activeBlockCount > maxBuildBlocks,
               recommendedMode: loaded.unsupported.length > 0 ? 'survival_best_effort' : 'strict',
             });
           } catch (_err) {
@@ -85,12 +98,21 @@ function createSchematicTools({ config, memoryManager, logger }) {
         const mode = !args.mode || args.mode === 'auto' ? (isCreative(bot) ? 'creative' : 'strict') : args.mode;
         if (mode === 'creative' && !isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'Creative schematic mode requires creative game mode.' };
         const blueprint = await loadSchematic(args.filename, bot.version);
+        const maxBuildBlocks = config?.safety?.maxBuildBlocks || 4000;
+        const activeBlockCount = (blueprint.blocks || []).filter((b) => !b.skipPlacement).length;
+        if (activeBlockCount > maxBuildBlocks) {
+          return {
+            ok: false,
+            errorCode: 'BLUEPRINT_TOO_LARGE',
+            error: `Schematic "${args.filename}" requires ${activeBlockCount} blocks, exceeding MAX_BUILD_BLOCKS (${maxBuildBlocks}).`,
+          };
+        }
         const plan = { blueprint, origin: new Vec3(args.originX, args.originY, args.originZ), dimension: bot.game?.dimension, version: bot.version, mode };
         const saved = projects?.register(task, bot, 'schematic', { origin: plan.origin, blueprint, mode, filename: args.filename, identity: { origin: plan.origin, blueprint } });
         const planId = saved ? `${saved.project.id}:${saved.component.id}` : crypto.randomUUID();
         if (plans.size >= 20) plans.delete(plans.keys().next().value);
         plans.set(planId, plan);
-        const report = inspectPlan(bot, plan, memoryManager);
+        const report = inspectPlan(bot, plan, memoryManager, config);
         const footprint = Math.max(1, blueprint.dimensions.width * blueprint.dimensions.length);
         const severeAirGap = !isCreative(bot) && report.area.airBelowCount > Math.floor(footprint * 0.15);
         const strictBuildable = !blueprint.unsupported.length && !report.conflicts.length && (isCreative(bot) || report.area.airBelowCount === 0) && report.materials.hasAllMaterials;
@@ -145,7 +167,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
         const isBestEffort = plan.mode === 'survival_best_effort';
         const creativePlan = plan.mode === 'creative';
         if (creativePlan && !isCreative(bot)) return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'Creative mode ended; re-inspect the plan using survival constraints.' };
-        const report = inspectPlan(bot, plan, memoryManager);
+        const report = inspectPlan(bot, plan, memoryManager, config);
         const footprint = Math.max(1, plan.blueprint.dimensions.width * plan.blueprint.dimensions.length);
         const severeAirGap = !isCreative(bot) && (report.area.airBelowCount > Math.floor(footprint * 0.15) || report.area.solidGroundCount === 0);
         const missingMaterialsNow = !report.materials.hasAllMaterials && !(isBestEffort && allowPartial);
@@ -186,6 +208,41 @@ function createSchematicTools({ config, memoryManager, logger }) {
             area: report.area,
           };
         }
+        if (report.terrainConflicts?.length > 0 && creativePlan) {
+          const sweep = await clearCreativeTargets(bot, report.terrainConflicts, {
+            config,
+            memoryManager,
+            logger,
+            abortSignal,
+            maxBlocks: config?.safety?.projectBatchPlacements || 512,
+            durationMs: config?.safety?.creativeClearBatchDurationMs || 120000,
+          });
+          if (!sweep.complete) {
+            if (sweep.status === 'in_progress') {
+              const outcome = {
+                ok: true,
+                complete: false,
+                status: 'in_progress',
+                pauseReason: 'BATCH_LIMIT',
+                clearedCount: sweep.clearedCount,
+                placed: 0,
+                verifiedCount: 0,
+                mode: plan.mode,
+                planId,
+                remainingBlocks: report.missing.length,
+              };
+              if (component) { projects.update(project.id, component.id, outcome, task); outcome.projectId = project.id; }
+              return outcome;
+            }
+            return {
+              ok: false,
+              errorCode: sweep.errorCode || 'SCHEMATIC_PREFLIGHT_FAILED',
+              error: sweep.failedSample?.[0] ? `Schematic terrain clearing blocked at (${sweep.failedSample[0].x},${sweep.failedSample[0].y},${sweep.failedSample[0].z}): ${sweep.failedSample[0].reason}` : sweep.error || 'Could not clear natural terrain obstructions.',
+              mode: plan.mode,
+              planId,
+            };
+          }
+        }
         let targetBlocks = report.missing;
         if (isBestEffort && allowPartial && !report.materials.hasAllMaterials) {
           const inv = summarizeInventory(bot).counts;
@@ -200,7 +257,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
           { ...plan.blueprint, blocks: targetBlocks },
           { config, memoryManager, logger, abortSignal, survivalBestEffort: isBestEffort }
         );
-        const after = inspectPlan(bot, plan, memoryManager);
+        const after = inspectPlan(bot, plan, memoryManager, config);
         const partialOk = isBestEffort && allowPartial && result.placed > 0 && after.conflicts.length === 0;
         const complete = result.ok && !after.missing.length && !after.conflicts.length;
         const inProgress = result.ok && result.status === 'in_progress' && !after.conflicts.length;

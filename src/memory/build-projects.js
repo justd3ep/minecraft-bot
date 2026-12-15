@@ -5,25 +5,25 @@ const { Vec3 } = require('vec3');
 const { getStructureObjective } = require('../ai/objective');
 
 const { scopeFor } = require('../bot/runtime-context');
-const { activeComponents, pendingComponents, componentBounds, reconcileProject, intentScore, requestedTemplates } = require('./project-state');
+const { activeComponents, pendingComponents, componentBounds, reconcileProject, intentScore, requestedTemplates, isUnbuildableComponent } = require('./project-state');
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex').slice(0, 24);
 const explicitNew = text => /\b(?:new|another|different|second)\s+(?:\w+\s+){0,3}(?:house|home|building|build|project|structure|site|tower|castle|bridge)|\bnew\s+one\b|\bsomewhere\s+else\b|\bstart\s+(?:over|from scratch)\b/i.test(text);
-const resumeRequest = text => !explicitNew(text) && !(/\b(?:mining|farming|hunting|following)\b/i.test(text) && !/\b(?:build|building|house|project)\b/i.test(text)) && /\b(?:resume|continue|restart|finish|carry\s+on|keep\s+building|(?:build|building)\b[^.!?]{0,100}\bagain)\b/i.test(text);
+const resumeRequest = text => !explicitNew(text) && !(/\b(?:mining|farming|hunting|following)\b/i.test(text) && !/\b(?:build|building|house|project)\b/i.test(text)) && /\b(?:resume|continue|restart|finish|complete|carry\s+on|go\s+on|keep\s+building|(?:make|build|finish|complete)\s+the\s+(?:rest|full)|(?:build|building)\b[^.!?]{0,100}\bagain)\b/i.test(text);
 
 class BuildProjects {
-  constructor(memory, config) { this.memory = memory; this.db = memory.db; this.scope = scopeFor(config); }
+  constructor(memory, config) { this.memory = memory; this.db = memory.db; this.scope = scopeFor(config); this.maxBuildBlocks = config?.safety?.maxBuildBlocks || 4000; }
   get(id) {
     if (!id) return null;
     const row = this.db.prepare('SELECT * FROM build_projects WHERE id=? AND scope=?').get(id, this.scope);
     return row ? reconcileProject({ ...JSON.parse(row.data_json), id: row.id, scope: row.scope, instruction: row.instruction,
-      taskId: row.task_id, dimension: row.dimension, version: row.version, status: row.status, updatedAt: row.updated_at }) : null;
+      taskId: row.task_id, dimension: row.dimension, version: row.version, status: row.status, updatedAt: row.updated_at }, { maxBuildBlocks: this.maxBuildBlocks }) : null;
   }
   recent(limit = 20) {
     return this.db.prepare('SELECT id FROM build_projects WHERE scope=? ORDER BY updated_at DESC, rowid DESC LIMIT ?').all(this.scope, limit).map(row => this.get(row.id));
   }
   save(project) {
-    reconcileProject(project);
+    reconcileProject(project, { maxBuildBlocks: this.maxBuildBlocks });
     const now = new Date().toISOString();
     this.db.prepare(`INSERT INTO build_projects(id,scope,instruction,task_id,dimension,version,status,data_json,created_at,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET task_id=excluded.task_id,status=excluded.status,data_json=excluded.data_json,updated_at=excluded.updated_at`)
@@ -38,7 +38,9 @@ class BuildProjects {
   }
   findResume(instruction, { dimension, version } = {}) {
     if (explicitNew(instruction)) return null;
-    const unfinished = this.recent(20).filter(p => p.status !== 'completed' && (!dimension || p.dimension === dimension) && (!version || p.version === version) && Number.isFinite(intentScore(p, instruction)));
+    const candidates = this.recent(20).filter(p => (!dimension || p.dimension === dimension) && (!version || p.version === version) && Number.isFinite(intentScore(p, instruction)));
+    let unfinished = candidates.filter(p => p.status !== 'completed');
+    if (!unfinished.length && resumeRequest(instruction)) unfinished = candidates;
     if (resumeRequest(instruction)) {
       const words = instruction.toLowerCase().match(/[a-z_]{3,}/g)?.filter(w => !['resume', 'continue', 'restart', 'building', 'build', 'again', 'please', 'start', 'finish', 'the', 'that', 'this', 'project', 'working', 'work'].includes(w)) || [];
       return [...unfinished].sort((a, b) => (intentScore(b, instruction) + words.filter(w => b.instruction.toLowerCase().includes(w)).length * 3) - (intentScore(a, instruction) + words.filter(w => a.instruction.toLowerCase().includes(w)).length * 3))[0] || null;
@@ -69,16 +71,24 @@ class BuildProjects {
       component = activeComponents(project).find(c => c.kind === kind && geometry(c.data) === wanted);
     }
     if (component && kind === 'schematic' && data.mode) component.data.mode = data.mode;
+    const isUnbuildableDesign = c => isUnbuildableComponent(c, this.maxBuildBlocks);
     if (!component && task?.progress?.resumeExistingProject) {
-      if (['blueprint', 'schematic'].includes(kind) && pendingComponents(project).some(c => c.kind === kind)) throw Object.assign(new Error('The saved design is unfinished. Use continue_project instead of generating a different design.'), { code: 'PROJECT_DESIGN_LOCKED' });
+      if (['blueprint', 'schematic'].includes(kind) && pendingComponents(project).some(c => c.kind === kind && !isUnbuildableDesign(c))) {
+        throw Object.assign(new Error('The saved design is unfinished. Use continue_project instead of generating a different design.'), { code: 'PROJECT_DESIGN_LOCKED' });
+      }
       const bounds = this.bounds(project);
       const points = data.origin && data.blueprint ? data.blueprint.blocks.map(b => ({ x: data.origin.x + b.dx, z: data.origin.z + b.dz }))
         : data.placeTargets?.length ? data.placeTargets : data.bounds ? [{ x: data.bounds.minX, z: data.bounds.minZ }, { x: data.bounds.maxX, z: data.bounds.maxZ }] : [];
       if (bounds && points.some(p => p.x < bounds.minX || p.x > bounds.maxX || p.z < bounds.minZ || p.z > bounds.maxZ)) throw Object.assign(new Error('Resume is locked to the saved project footprint. Request a new project or an explicit expansion to build elsewhere.'), { code: 'PROJECT_SITE_LOCKED' });
     }
-    if (!component) { const stored = { ...data }; delete stored.identity; component = { id, kind, data: stored, complete: false }; project.components.push(component); }
+    if (!component) {
+      for (const c of pendingComponents(project)) {
+        if (isUnbuildableDesign(c)) c.supersededBy = id;
+      }
+      const stored = { ...data }; delete stored.identity; component = { id, kind, data: stored, complete: false }; project.components.push(component);
+    }
     project.taskId = task?.id || project.taskId; project.status = 'unfinished'; this.save(project);
-    if (task) { task.progress ||= {}; task.progress.projectId = project.id;
+    if (task) { task.progress ||= {}; task.progress.projectId = project.id; task.progress.activeComponentId = id;
       task.progress.projectPendingComponents = pendingComponents(project).length; if (task.id && task.status) this.memory.saveTask(task); }
     return { project, component };
   }
@@ -89,6 +99,7 @@ class BuildProjects {
     component.result = Object.fromEntries(['ok', 'complete', 'status', 'remainingBlocks', 'verifiedCount', 'placed', 'placedCount', 'clearedCount', 'failedCount', 'errorCode', 'error', 'pauseReason'].filter(k => result[k] !== undefined).map(k => [k, result[k]]));
     project.status = task ? 'unfinished' : pendingComponents(project).length === 0 ? 'completed' : 'unfinished'; this.save(project);
     if (task) { task.progress ||= {}; task.progress.projectId = project.id;
+      task.progress.activeComponentId = component.complete ? null : componentId;
       task.progress.projectPendingComponents = pendingComponents(project).length;
       task.progress.localProjectPending = result.ok === true && result.complete === false && result.status === 'in_progress';
       if (task.id && task.status) this.memory.saveTask(task); }

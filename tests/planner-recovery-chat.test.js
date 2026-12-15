@@ -555,3 +555,103 @@ test('run_checklist executes an entire checklist in one API round, handles skip/
     ['done', 'failed', 'pending']
   );
 });
+
+test('run_checklist pauses on BATCH_LIMIT in_progress step instead of marking done, and repeated empty run_checklist stops', async () => {
+  const { createSystemTools } = require('../src/tools/system');
+  const { createProjectTools } = require('../src/tools/projects');
+  const { createBuildingTools } = require('../src/tools/building');
+  const cfg = buildConfig({ MAX_BUILD_BLOCKS: '2500', PROJECT_BATCH_PLACEMENTS: '2', AI_DECISION_INTERVAL_MS: '0' });
+  const mem = new MemoryManager(':memory:');
+  const world = new Map();
+  const slots = Array(46).fill(null);
+  const bot = {
+    version: '1.21.11',
+    registry: require('minecraft-data')('1.21.11'),
+    username: 'Builder',
+    game: { gameMode: 'creative', dimension: 'overworld' },
+    entity: { position: new Vec3(0.5, 65, 2.5), velocity: new Vec3(0, 0, 0) },
+    inventory: { slots, items: () => slots.filter(Boolean) },
+    creative: { async setInventorySlot(s, item) { slots[s] = item; }, startFlying() {}, stopFlying() {} },
+    blockAt(p) {
+      const pos = p.floored();
+      const name = world.get(pos.toString()) || (pos.y <= 64 ? 'stone' : 'air');
+      return { name, position: pos, boundingBox: name === 'air' ? 'empty' : 'block', getProperties: () => ({}) };
+    },
+    async equip(item) { bot.heldItem = item; },
+    async lookAt() {},
+    async placeBlock(ref, face) { world.set(ref.position.plus(face).toString(), bot.heldItem.name); },
+    pathfinder: { setGoal() {} },
+  };
+
+  const registry = new ToolRegistry({ config: cfg, memoryManager: mem });
+  let wallCalls = 0;
+  registry.registerMany(createBuildingTools({ config: cfg, memoryManager: mem }));
+  registry.registerMany(createProjectTools({ config: cfg, memoryManager: mem }));
+  registry.registerMany(createSystemTools({ config: cfg, memoryManager: mem, getRegistry: () => registry }));
+  registry.register({
+    name: 'step_walls_sentinel',
+    description: 'Should not run while step 1 is still in_progress',
+    category: 'building',
+    requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    async execute() {
+      wallCalls += 1;
+      return { ok: true };
+    },
+  });
+
+  const task = { id: 'chk_batch', instruction: 'build floor and walls', status: 'running', plan: [], currentStep: 0, progress: {} };
+  const chkRes = await registry.executeTool(
+    'run_checklist',
+    {
+      goal: 'Floor then walls',
+      steps: [
+        { title: 'Build floor', tool: 'edit_structure', args: { operations: [{ op: 'floor', block: 'stone_bricks', minX: 0, maxX: 3, minY: 65, maxY: 65, minZ: 0, maxZ: 0 }] } },
+        { title: 'Build walls', tool: 'step_walls_sentinel', args: {} },
+      ],
+    },
+    { bot, task, executeTool: (name, args, ctx) => registry.executeTool(name, args, ctx) }
+  );
+
+  assert.equal(chkRes.ok, true);
+  assert.equal(chkRes.status, 'in_progress');
+  assert.equal(chkRes.pausedAtStep, 1);
+  assert.equal(wallCalls, 0, 'Step 2 must not execute while Step 1 is still BATCH_LIMIT in_progress');
+  assert.deepEqual(task.plan.map(p => p.status), ['in_progress', 'pending']);
+
+  const cont = await registry.executeTool('continue_project', { projectId: chkRes.projectId }, { bot, task });
+  assert.equal(cont.complete, true, JSON.stringify(cont));
+  assert.deepEqual(task.plan.map(p => p.status), ['done', 'pending']);
+
+  // Repeated empty run_checklist({}) receives helpful hint and trips 3x identical failure guard
+  let emptyCalls = 0;
+  const emptyCaller = new ToolCaller({
+    config: cfg,
+    registry,
+    openrouter: {
+      async chatCompletion() {
+        emptyCalls += 1;
+        return {
+          content: '',
+          toolCalls: [{ id: `empty_${emptyCalls}`, name: 'run_checklist', arguments: {} }],
+          rawAssistantMessage: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: `empty_${emptyCalls}`, type: 'function', function: { name: 'run_checklist', arguments: '{}' } }],
+          },
+        };
+      },
+    },
+  });
+  const emptyRes = await emptyCaller.runCycle({
+    systemPrompt: 'sys',
+    messages: [{ role: 'user', content: 'build house' }],
+    toolContext: { bot, task: { id: 't_empty', instruction: 'build house', progress: {} } },
+    maxToolCalls: 10,
+  });
+  assert.equal(emptyRes.status, 'blocked');
+  assert.equal(emptyRes.errorCode, 'NO_PROGRESS');
+  assert.equal(emptyCalls, 3);
+  assert.match(emptyRes.executedTools[0].result.hint || '', /edit_structure|continue_project/i);
+  mem.close();
+});

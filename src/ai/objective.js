@@ -10,7 +10,7 @@ function getStructureObjective(instruction) {
   const wholeTarget = /\b(house|home|building|structure|shelter|cottage|bridge|tower|castle|schematics?)\b/i;
   const addonTarget = /\b(roofs?|walls?|floors?|stairs?|staircase|storeys?|stories|ceiling|balcony|doors?|windows?|porch|ladder|rooms?|wings?|extensions?)\b/i;
   const structureTarget = wholeTarget.test(text) || addonTarget.test(text);
-  const repairVerb = /\b(fix(?:es|ed|ing)?|repair(?:s|ed|ing)?|patch(?:es|ed|ing)?|finish(?:es|ed|ing)?|restor(?:e[sd]?|ing)|remodel(?:s|ed|ing)?)\b/i;
+  const repairVerb = /\b(complete|completing|fix(?:es|ed|ing)?|repair(?:s|ed|ing)?|patch(?:es|ed|ing)?|finish(?:es|ed|ing)?|restor(?:e[sd]?|ing)|remodel(?:s|ed|ing)?)\b/i;
   if (repairVerb.test(text) && (structureTarget || /\b(?:fix(?:ing)?|repair(?:ing)?|patch(?:ing)?|restor(?:e|ing))\s+(this|that|it)\b/i.test(text))) return 'repair';
   if (/^(check|inspect|scan)\b/i.test(text) && !actionClause) return null;
   const modifyOnlyVerb = /\b(add(?:ing)?|install(?:ing)?|extend(?:ing)?|expand(?:ing)?|upgrad(?:e|ing)|put(?:ting)?|plac(?:e|ing))\b/i;
@@ -39,6 +39,7 @@ function isGameplayObjective(instruction) {
 }
 
 function getStructureCompletionIssue(task) {
+  if (task?.progress?.projectWorldVerification?.complete === false) return task.progress.projectWorldVerification.issue || 'The live project targets have not been verified.';
   if (task?.progress?.projectPendingComponents > 0) return 'The saved project still has unfinished components. Continue the same project and coordinates; do not start a new building.';
   if (Object.values(task?.progress?.clearAreaPlans || {}).some(plan => !plan.complete)) return 'Requested clearing is incomplete. Resume the same clear_area planId until every requested cell is verified clear, or report its exact blocker.';
   const objective = getTaskStructureObjective(task);

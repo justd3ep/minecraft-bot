@@ -2,6 +2,8 @@
 
 const { stopPathfinder } = require('../bot/plugins');
 const { redactSecrets } = require('../utils/logger');
+const { getTaskStructureObjective, getStructureCompletionIssue } = require('../ai/objective');
+const { refreshProjectVerification, claimsCompletion, verificationSummary } = require('../planning/construction-verifier');
 
 function compactStepResult(res) {
   if (!res || typeof res !== 'object') return res;
@@ -253,9 +255,18 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
         required: ['message'],
         additionalProperties: false,
       },
-      async execute({ message }, { bot }) {
+      async execute({ message }, { bot, task }) {
+        let approvedMessage = message;
+        if (task && claimsCompletion(message) && (getTaskStructureObjective(task) || task.progress?.projectId)) {
+          const verification = refreshProjectVerification(task, bot, memoryManager);
+          const issue = getStructureCompletionIssue(task);
+          if (issue) return { ok: false, errorCode: 'UNVERIFIED_COMPLETION_CLAIM', error: `Completion message withheld: ${issue}` };
+          approvedMessage = verification?.complete
+            ? verificationSummary(verification, { compact: true })
+            : 'The scanned structure passed the recorded verification. Further features require their own block checks.';
+        }
         const clean = redactSecrets(
-          String(message || ''),
+          String(approvedMessage || ''),
           [config?.openrouter?.apiKey, config?.nous?.apiKey].filter(Boolean)
         )
           .replace(/[\r\n]+/g, ' ')
@@ -359,6 +370,7 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
         const stepResults = [];
         let completedCount = 0;
         let failedStep = null;
+        let pausedStep = null;
 
         for (let i = 0; i < steps.length; i++) {
           if (context?.abortSignal?.aborted) {
@@ -428,6 +440,22 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
               failedStep = stepResults[stepResults.length - 1];
               break;
             }
+          } else if (subResult && (subResult.status === 'in_progress' || (subResult.complete === false && subResult.pauseReason === 'BATCH_LIMIT'))) {
+            planItems[i].status = 'in_progress';
+            pausedStep = {
+              step: i + 1,
+              pauseReason: subResult.pauseReason || 'BATCH_LIMIT',
+              projectId: subResult.projectId,
+              remainingBlocks: subResult.remainingBlocks,
+            };
+            if (task) {
+              task.plan = planItems.map((p) => ({ ...p }));
+              task.currentStep = i;
+              if (typeof context?.onChecklistUpdate === 'function') {
+                context.onChecklistUpdate(task);
+              }
+            }
+            break;
           } else {
             planItems[i].status = 'done';
             completedCount += 1;
@@ -447,6 +475,24 @@ function createSystemTools({ config, memoryManager, autoLearner, getTaskManager,
           if (typeof context?.onChecklistUpdate === 'function') {
             context.onChecklistUpdate(task);
           }
+        }
+
+        if (pausedStep) {
+          return {
+            ok: true,
+            complete: false,
+            status: 'in_progress',
+            pauseReason: pausedStep.pauseReason,
+            pausedAtStep: pausedStep.step,
+            ...(pausedStep.projectId ? { projectId: pausedStep.projectId } : {}),
+            ...(pausedStep.remainingBlocks !== undefined ? { remainingBlocks: pausedStep.remainingBlocks } : {}),
+            goal: goal || null,
+            checklistCompleted: false,
+            completedCount,
+            totalSteps: steps.length,
+            checklist: planItems.map((p) => `${p.index + 1}. [${p.status}] ${p.title}`),
+            stepResults,
+          };
         }
 
         const allDone = !failedStep;

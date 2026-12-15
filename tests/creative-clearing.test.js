@@ -156,3 +156,15 @@ test('planner continues the same clearing plan across premature completion answe
   assert.equal((await planner.runReasoningCycle({ task, bot: f.bot })).status, 'completed');
   assert.equal(calls, 5); assert.equal(f.digs.length, 9);
 });
+
+test('creative clearing paces packet bursts when connected to a server socket', async () => {
+  const f = setup(4, 1);
+  f.bot._client = { write() {} };
+  f.config.safety.creativeActionDelayMs = 20;
+  const started = Date.now();
+  const res = await clearCreativeTargets(f.bot, f.targets, f);
+  const elapsed = Date.now() - started;
+  assert.equal(res.complete, true);
+  assert.equal(res.clearedCount, 4);
+  assert.ok(elapsed >= 50, `Expected paced clearing delay >= 50ms for 4 blocks, got ${elapsed}ms`);
+});

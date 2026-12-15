@@ -21,6 +21,7 @@ const ONE_SHOT_SETUP_TOOLS = new Set([
   'list_build_generators',
   'plan_crafting_dependencies',
   'list_schematics',
+  'inspect_schematic',
   'find_flat_build_site',
 ]);
 
@@ -86,8 +87,8 @@ class ToolCaller {
     const isObservation = (name) => OBSERVATION_TOOLS.has(name) ||
       this.registry.get?.(name)?.category === 'perception';
     const trackResult = (name, args, result) => {
-      if (name === 'run_checklist') return; // Substeps are counted individually.
-      if (['build_blueprint', 'build_schematic', 'continue_project', 'edit_structure', 'add_upper_floor'].includes(name)) {
+      if (name === 'run_checklist' && Array.isArray(result?.stepResults)) return; // Executed checklists count their substeps individually.
+      if (['build_blueprint', 'build_schematic', 'continue_project', 'edit_structure', 'add_upper_floor', 'place_block'].includes(name)) {
         const state = efficiency.construction ||= { failures: {}, verified: {} };
         const project = result?.projectId || progress.projectId || 'active-build';
         const verified = Number(result?.verifiedCount);
@@ -97,7 +98,8 @@ class ToolCaller {
         }
         if (result?.ok === false) {
           const target = result.failedSample?.[0];
-          const pos = target?.pos || result.area?.protectedConflict?.pos || result.origin || { x: args?.originX, y: args?.originY, z: args?.originZ };
+          const targetPos = target?.pos || (Number.isFinite(target?.x) ? { x: target.x, y: target.y, z: target.z } : null);
+          const pos = targetPos || result.area?.protectedConflict?.pos || result.origin || (Number.isFinite(args?.x) ? { x: args.x, y: args.y, z: args.z } : { x: args?.originX, y: args?.originY, z: args?.originZ });
           const key = JSON.stringify([project, pos?.x, pos?.y, pos?.z, target?.block || '', result.pauseReason || result.errorCode]);
           state.failures[key] = (state.failures[key] || 0) + 1;
           if (state.failures[key] >= 3) blockedReason = `Stopped repeated construction failure at ${JSON.stringify(pos)} without additional verified build progress. Movement or mining between retries does not resolve this blocker. ${result.error || ''}`;
@@ -184,7 +186,7 @@ class ToolCaller {
         reasoningTokens: completion.usage?.reasoningTokens || 0,
       };
 
-      const rawThought = String(completion.reasoning || completion.content || '').trim();
+      const rawThought = String(completion.reasoning || (completion.toolCalls?.length ? completion.content : '') || '').trim();
       if (typeof onThought === 'function') {
         if (rawThought) {
           await onThought({

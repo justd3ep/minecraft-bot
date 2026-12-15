@@ -184,6 +184,7 @@ function initializeSchema(db) {
       q_value REAL NOT NULL DEFAULT 0,
       instruction TEXT NOT NULL DEFAULT '',
       args_json TEXT NOT NULL DEFAULT '{}',
+      last_error TEXT NOT NULL DEFAULT '',
       skill_path TEXT,
       last_seen_at TEXT NOT NULL,
       PRIMARY KEY(scope, context_key, action_key)
@@ -275,6 +276,11 @@ function initializeSchema(db) {
     );
     CREATE INDEX IF NOT EXISTS idx_prompt_plan_cache ON prompt_plan_cache(scope, prompt_key, game_mode, dimension);
   `);
+
+  const actionValueCols = db.prepare('PRAGMA table_info(brain_action_values)').all().map((c) => c.name);
+  if (!actionValueCols.includes('last_error')) {
+    db.exec("ALTER TABLE brain_action_values ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
+  }
 }
 
 module.exports = {

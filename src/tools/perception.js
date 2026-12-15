@@ -6,6 +6,7 @@ const { normalizeMinecraftName } = require('../utils/validation');
 const { detectStructureBounds, scanStructureRegion } = require('../planning/structure-inspector');
 const { getEquippedSlots } = require('./inventory');
 const { capabilities } = require('../bot/creative');
+const { scanCoversProject } = require('../planning/construction-verifier');
 
 function createPerceptionTools({ config, memoryManager }) {
   return [
@@ -229,7 +230,7 @@ function createPerceptionTools({ config, memoryManager }) {
         },
         additionalProperties: false,
       },
-      async execute(args, { bot }) {
+      async execute(args, { bot, task }) {
         let bounds = null;
         const hasExplicitBounds =
           args.minX !== undefined &&
@@ -276,6 +277,8 @@ function createPerceptionTools({ config, memoryManager }) {
           }
         }
         const result = scanStructureRegion(bot, bounds, { maxLayers: args.maxLayers ?? 12 });
+        const project = memoryManager?.projects?.get(task?.progress?.projectId);
+        if (project && result.damageReport && !scanCoversProject(result, project)) result.damageReport = { ...result.damageReport, enclosureIntact: result.damageReport.isIntact, isIntact: false, overallVerdict: 'PARTIAL_SCAN', issues: [...result.damageReport.issues, 'Scan bounds cover only part of the saved build. Use the full project bounds for completion verification.'] };
         return {
           ...result,
           boundsSource: hasExplicitBounds ? 'explicit' : Object.keys(args).some((key) => /^(min|max)[XYZ]$/.test(key)) ? 'mixed' : 'detected',

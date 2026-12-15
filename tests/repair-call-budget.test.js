@@ -78,3 +78,135 @@ test('reconnect does not restart repairs awaiting a design', () => {
   assert.deepEqual(TaskManager.prototype.resumePersistedTasks.call(manager), []);
   assert.deepEqual(manager.queue, []);
 });
+
+test('one-shot inspect_schematic does not trip observation limit before build_schematic runs', async () => {
+  const { buildConfig } = require('../src/utils/config');
+  const config = buildConfig({
+    OPENROUTER_API_KEY: 'test',
+    OPENROUTER_MODEL: 'test',
+    AI_MAX_OBSERVATION_CALLS: '2'
+  });
+  const registry = new ToolRegistry({ config });
+  const executed = [];
+
+  registry.register({
+    name: 'get_inventory',
+    description: 'Inspect inventory',
+    category: 'perception',
+    requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    execute: async () => {
+      executed.push('get_inventory');
+      return { ok: true, items: [] };
+    }
+  });
+  registry.register({
+    name: 'list_schematics',
+    description: 'List schematics',
+    category: 'building',
+    requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    execute: async () => {
+      executed.push('list_schematics');
+      return { ok: true, schematics: [{ filename: 'tropica-3.schem' }] };
+    }
+  });
+  registry.register({
+    name: 'inspect_schematic',
+    description: 'Inspect schematic',
+    category: 'building',
+    requiresBot: false,
+    parameters: { type: 'object', properties: { filename: { type: 'string' } } },
+    execute: async ({ filename }) => {
+      executed.push(`inspect_schematic:${filename}`);
+      return { ok: true, planId: 'plan-1', filename };
+    }
+  });
+  registry.register({
+    name: 'build_schematic',
+    description: 'Build schematic',
+    category: 'building',
+    requiresBot: false,
+    parameters: { type: 'object', properties: { planId: { type: 'string' } } },
+    execute: async ({ planId }) => {
+      executed.push(`build_schematic:${planId}`);
+      return { ok: true, complete: true, planId };
+    }
+  });
+
+  const turns = [
+    { content: '', toolCalls: [{ id: 'c1', name: 'get_inventory', arguments: {} }] },
+    { content: '', toolCalls: [{ id: 'c2', name: 'list_schematics', arguments: {} }] },
+    { content: '', toolCalls: [{ id: 'c3', name: 'inspect_schematic', arguments: { filename: 'tropica-3.schem' } }] },
+    { content: '', toolCalls: [{ id: 'c4', name: 'build_schematic', arguments: { planId: 'plan-1' } }] },
+    { content: 'Started schematic build.', toolCalls: [] }
+  ];
+  let turnIndex = 0;
+
+  const caller = new ToolCaller({
+    config,
+    registry,
+    openrouter: {
+      async chatCompletion() {
+        return turns[turnIndex++] || { content: 'Done.', toolCalls: [] };
+      }
+    }
+  });
+
+  const result = await caller.runCycle({
+    systemPrompt: 'test',
+    messages: [{ role: 'user', content: 'build tropica schematic' }],
+    toolContext: { bot: null },
+    maxToolCalls: 8
+  });
+
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(executed, [
+    'get_inventory',
+    'list_schematics',
+    'inspect_schematic:tropica-3.schem',
+    'build_schematic:plan-1'
+  ]);
+});
+
+test('construction repeat tracker extracts exact edit_structure failedSample coordinates instead of {}', async () => {
+  const { buildConfig } = require('../src/utils/config');
+  const config = buildConfig({ OPENROUTER_API_KEY: 'test', OPENROUTER_MODEL: 'test' });
+  const registry = new ToolRegistry({ config });
+  registry.register({
+    name: 'edit_structure',
+    description: 'Mock failing edit',
+    category: 'building',
+    requiresBot: false,
+    parameters: { type: 'object', properties: {} },
+    async execute() {
+      return {
+        ok: false,
+        errorCode: 'STRUCTURE_EDIT_INCOMPLETE',
+        error: 'Cannot place spruce_door on cobblestone_stairs',
+        failedSample: [{ x: 96, y: 73, z: 160, block: 'spruce_door', errorCode: 'DOOR_SUPPORT_INVALID', reason: 'cobblestone_stairs below' }],
+      };
+    }
+  });
+  let turns = 0;
+  const caller = new ToolCaller({
+    config,
+    registry,
+    openrouter: {
+      async chatCompletion() {
+        turns += 1;
+        return { content: '', toolCalls: [{ id: `e${turns}`, name: 'edit_structure', arguments: { attempt: turns } }] };
+      }
+    }
+  });
+  const res = await caller.runCycle({
+    systemPrompt: 'test',
+    messages: [{ role: 'user', content: 'place door' }],
+    toolContext: { bot: null, task: { id: 't_door', instruction: 'build door', progress: {} } },
+    maxToolCalls: 10
+  });
+  assert.equal(res.status, 'blocked');
+  assert.equal(res.errorCode, 'NO_PROGRESS');
+  assert.match(res.finalText, /"x":96,"y":73,"z":160/);
+  assert.doesNotMatch(res.finalText, /failure at \{\}/);
+});
