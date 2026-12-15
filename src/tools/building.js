@@ -3,7 +3,7 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
-const { placeWithState } = require('../builder/autobuild-policy');
+const { placeWithState, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
 const { BlueprintEngine } = require('../planning/blueprint-engine');
 const { executeStructureEdits, expandEditOperations } = require('../planning/structure-inspector');
 const { projectsFor } = require('../memory/build-projects');
@@ -44,7 +44,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
     const saved = projects?.register(task, bot, 'edit', { ...args, clearTargets: expanded.clearTargets, placeTargets: expanded.placeTargets,
       identity: { operations: args.operations, authorizedStructureBreak: args.authorizedStructureBreak } });
     const result = await executeStructureEdits(bot, args, { config, memoryManager, logger, abortSignal });
-    const complete = result.ok && !result.remainingBlocks && !result.occupiedSkipped;
+    const complete = result.ok && !result.remainingBlocks;
     if (saved) projects.update(saved.project.id, saved.component.id, { ...result, complete }, task);
     return { ...result, complete, ...(saved ? { projectId: saved.project.id } : {}) };
   };
@@ -229,13 +229,14 @@ function createBuildingTools({ config, memoryManager, logger }) {
         }
 
         await bot.equip(item, 'hand');
-        if (facing || half) {
+        const effectiveFacing = facing || (isHorizontalDirectionalBlock(targetName) ? inferDefaultFacing(bot, targetPos, targetName) : null);
+        if (effectiveFacing || half) {
           await placeWithState(
             bot,
             refBlock,
             faceVec,
             { block: targetName },
-            { ...(facing ? { facing } : {}), ...(half ? { half } : {}) },
+            { ...(effectiveFacing ? { facing: effectiveFacing } : {}), ...(half ? { half } : {}) },
             { abortSignal }
           );
         } else {
@@ -250,14 +251,19 @@ function createBuildingTools({ config, memoryManager, logger }) {
           await new Promise((r) => setTimeout(r, 80));
           placed = bot.blockAt(targetPos);
         }
+        const actualProps = placed?.getProperties?.() || {};
+        const facingOk = !facing || !actualProps.facing || String(actualProps.facing) === facing;
+        const verified = placed?.name === targetName && facingOk;
         return {
-          ...(placed?.name === targetName
-            ? { placedBlock: placed.name }
+          ...(verified
+            ? { placedBlock: placed.name, ...(actualProps.facing ? { facing: actualProps.facing } : {}) }
             : {
-                errorCode: 'PLACEMENT_NOT_VERIFIED',
-                error: `Expected ${targetName} at (${x}, ${y}, ${z}); placement was not verified.`,
+                errorCode: placed?.name === targetName ? 'BLOCK_FACING_MISMATCH' : 'PLACEMENT_NOT_VERIFIED',
+                error: placed?.name === targetName
+                  ? `Placed ${targetName} at (${x}, ${y}, ${z}) facing ${actualProps.facing}, expected ${facing}.`
+                  : `Expected ${targetName} at (${x}, ${y}, ${z}); placement was not verified.`,
               }),
-          ok: placed?.name === targetName,
+          ok: verified,
           position: { x, y, z },
         };
       },
@@ -301,8 +307,11 @@ function createBuildingTools({ config, memoryManager, logger }) {
                 x: { type: 'integer' },
                 y: { type: 'integer' },
                 z: { type: 'integer' },
-                steps: { type: 'integer', minimum: 2, maximum: 16, description: 'For stairs: number of ascending solid-block steps.' },
+                steps: { type: 'integer', minimum: 2, maximum: 16, description: 'For stairs: number of ascending steps.' },
                 direction: { type: 'string', enum: ['north', 'south', 'east', 'west'], description: 'For stairs: direction of ascent from x/y/z.' },
+                supportBlock: { type: 'string', description: 'For stairs when block ends in "_stairs": optional solid base block under each tread.' },
+                facing: { type: 'string', enum: ['north', 'south', 'east', 'west'], description: 'Optional block facing for op="place" (chests, furnaces, doors, stairs).' },
+                half: { type: 'string', enum: ['top', 'bottom'], description: 'Optional slab/stair half orientation.' },
                 onlyBlocks: {
                   type: 'array',
                   items: { type: 'string' },

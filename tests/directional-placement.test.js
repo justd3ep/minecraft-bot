@@ -107,3 +107,84 @@ test('construction retries stop even with successful mine/move calls between fai
   const result = await caller.runCycle({ systemPrompt: 'Build', messages: [], toolContext: { task }, maxToolCalls: 20 });
   assert.equal(result.status, 'blocked'); assert.equal(result.errorCode, 'NO_PROGRESS'); assert.equal(builds, 3); assert.equal(requests, 7);
 });
+
+test('edit_structure aligns adjacent chests/furnaces outward, builds stone_brick_stairs with support, and preserves stairwell opening through upper floor', async () => {
+  const { createBuildingTools } = require('../src/tools/building');
+  const f = fixture();
+  f.bot.entity.position = new Vec3(3.5, 65, 2.5);
+  f.bot.creative.startFlying = () => {};
+  f.bot.creative.stopFlying = () => {};
+  // Backing stone wall at z=5 (south wall), open walkway at z=3 (north side)
+  for (let x = 0; x <= 6; x++) {
+    f.world.set(new Vec3(x, 65, 5).toString(), { name: 'stone_bricks', properties: {} });
+  }
+  // Override _placeBlockWithOptions to derive vanilla chest/stair facing properly from serverYaw
+  f.bot._placeBlockWithOptions = async (ref, face, options) => {
+    const pos = ref.position.plus(face);
+    const quarter = ((Math.round(toNotchianYaw(f.bot.entity.yaw) / 90) % 4) + 4) % 4;
+    const lookDir = ['south', 'west', 'north', 'east'][quarter];
+    const flip = { north: 'south', south: 'north', east: 'west', west: 'east' };
+    const name = f.bot.heldItem.name;
+    const same = /_(stairs|door|fence_gate)$/.test(name);
+    const facing = same ? lookDir : flip[lookDir];
+    f.world.set(pos.toString(), { name, properties: { facing, half: options.half || 'bottom' } });
+  };
+  f.bot.look = async (yaw) => { f.bot.entity.yaw = yaw; };
+  f.bot.waitForTicks = async () => {};
+
+  const editTool = createBuildingTools({ config: f.config }).find(t => t.name === 'edit_structure');
+
+  // 1. Placing two side-by-side chests & furnace against z=5 wall faces them all north (into open walkway), never sideways
+  const furnRes = await editTool.execute({
+    operations: [
+      { op: 'place', block: 'chest', x: 2, y: 65, z: 4 },
+      { op: 'place', block: 'chest', x: 3, y: 65, z: 4 },
+      { op: 'place', block: 'furnace', x: 4, y: 65, z: 4 },
+    ],
+  }, { bot: f.bot });
+  assert.equal(furnRes.ok, true, JSON.stringify(furnRes));
+  assert.equal(f.bot.blockAt(new Vec3(2, 65, 4)).getProperties().facing, 'north');
+  assert.equal(f.bot.blockAt(new Vec3(3, 65, 4)).getProperties().facing, 'north');
+  assert.equal(f.bot.blockAt(new Vec3(4, 65, 4)).getProperties().facing, 'north');
+
+  // 2. Supporting wall pillar at (0,65..69,6) + stairs from Y=65..69 heading south + upper floor at Y=70 preserves stairwell opening
+  for (let y = 65; y <= 69; y++) {
+    f.world.set(new Vec3(0, y, 6).toString(), { name: 'stone_bricks', properties: {} });
+  }
+  const stairRes = await editTool.execute({
+    operations: [
+      { op: 'stairs', block: 'stone_brick_stairs', x: 1, y: 65, z: 1, steps: 5, direction: 'south' },
+      { op: 'floor', block: 'stone_bricks', minX: 0, maxX: 5, minY: 70, maxY: 70, minZ: 1, maxZ: 7 },
+    ],
+  }, { bot: f.bot });
+  assert.equal(stairRes.ok, true, JSON.stringify(stairRes));
+  assert.equal(stairRes.stairVerification.ok, true);
+  assert.equal(f.bot.blockAt(new Vec3(1, 69, 5)).name, 'stone_brick_stairs');
+  assert.equal(f.bot.blockAt(new Vec3(1, 69, 5)).getProperties().facing, 'south');
+  assert.equal(f.bot.blockAt(new Vec3(1, 68, 5)).name, 'stone_bricks', 'Support under stairs must be solid stone_bricks');
+  assert.equal(f.bot.blockAt(new Vec3(1, 70, 4)).name, 'air', 'Stairwell opening above upper step must stay open');
+  assert.equal(f.bot.blockAt(new Vec3(1, 70, 5)).name, 'air', 'Stairwell opening above top step must stay open');
+  assert.equal(f.bot.blockAt(new Vec3(1, 70, 6)).name, 'stone_bricks', 'Upper floor landing at top exit must be solid');
+});
+
+test('edit_structure keeps component complete when replaceExisting=false skips already-built blocks', async () => {
+  const { MemoryManager } = require('../src/memory/memory-manager');
+  const { createBuildingTools } = require('../src/tools/building');
+  const f = fixture();
+  f.bot.placeBlock = async (ref, face) => {
+    const pos = ref.position.plus(face);
+    f.world.set(pos.toString(), { name: f.bot.heldItem.name, properties: {} });
+  };
+  f.world.set(new Vec3(1, 65, 1).toString(), { name: 'cobblestone', properties: {} });
+  const mem = new MemoryManager(':memory:');
+  const editTool = createBuildingTools({ config: f.config, memoryManager: mem }).find(t => t.name === 'edit_structure');
+  const task = { id: 'edit-complete', instruction: 'fix castle floor', progress: {} };
+  const res = await editTool.execute({
+    operations: [{ op: 'floor', block: 'stone_bricks', minX: 1, maxX: 2, minY: 65, maxY: 65, minZ: 1, maxZ: 1 }],
+  }, { bot: f.bot, task });
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.occupiedSkipped, 1);
+  assert.equal(res.complete, true);
+  assert.equal(task.progress.projectPendingComponents, 0);
+  mem.close();
+});

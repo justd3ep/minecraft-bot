@@ -315,6 +315,41 @@ class CompanionChatResponder {
     return this.conversationMemory.hasActiveDialogue({ speaker, channel, now });
   }
 
+  _scanNearbyAccessFeatures(bot, query) {
+    if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return [];
+    if (!/\b(stair|stairs|staircase|floor|top|upstairs|way\s+up|climb|roof|chest|furnace|door|entrance|exit|bridge|ladder)\b/i.test(String(query || ''))) {
+      return [];
+    }
+    const { Vec3 } = require('vec3');
+    const center = bot.entity.position.floored();
+    const hits = [];
+    for (let dy = -12; dy <= 4; dy++) {
+      for (let dx = -8; dx <= 8; dx++) {
+        for (let dz = -8; dz <= 8; dz++) {
+          const pos = new Vec3(center.x + dx, center.y + dy, center.z + dz);
+          const blk = bot.blockAt(pos);
+          const name = blk?.name || '';
+          if (!/(?:_stairs$|_door$|^ladder$|^chest$|^trapped_chest$|^furnace$|^blast_furnace$|^smoker$)/.test(name)) continue;
+          const props = blk.getProperties?.() || {};
+          let headroomNote = '';
+          if (name.endsWith('_stairs') || name === 'ladder') {
+            const a1 = bot.blockAt(pos.offset(0, 1, 0));
+            const a2 = bot.blockAt(pos.offset(0, 2, 0));
+            const blockedAbove = [a1, a2].find((a) => a && a.boundingBox === 'block' && !/(?:_stairs$|^ladder$)/.test(a.name || ''));
+            if (blockedAbove) headroomNote = ` [blocked_above:${blockedAbove.name}@${blockedAbove.position.y}]`;
+          }
+          const facingNote = props.facing ? `[facing=${props.facing}]` : '';
+          hits.push({
+            dist: center.distanceTo(pos),
+            label: `${name}${facingNote}@(${pos.x},${pos.y},${pos.z})${headroomNote}`,
+          });
+        }
+      }
+    }
+    hits.sort((a, b) => a.dist - b.dist);
+    return hits.slice(0, 10).map((h) => h.label);
+  }
+
   _buildWorldAwarenessContext(query, speaker) {
     const bot = this.connectionManager?.getBot?.();
     const lines = [];
@@ -359,6 +394,10 @@ class CompanionChatResponder {
               .join(', ')}`
           );
         }
+        const nearbyAccess = this._scanNearbyAccessFeatures(bot, query);
+        if (nearbyAccess.length > 0) {
+          lines.push(`NEARBY_ACCESS_AND_FIXTURES: ${nearbyAccess.join(', ')}`);
+        }
       }
     } else {
       const connStatus = this.connectionManager?.getStatus?.()?.status || 'disconnected';
@@ -386,6 +425,20 @@ class CompanionChatResponder {
     } else {
       lines.push('ACTIVE_TASK: Idle (no task currently running).');
     }
+
+    const secretHints = [
+      this.config?.openrouter?.apiKey,
+      this.config?.nous?.apiKey,
+    ].filter(Boolean);
+    let addedRecentTasks = false;
+    const formatTaskEntry = (t) => {
+      const detail = String(t.resultSummary || t.errorMessage || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 140);
+      const safeDetail = detail ? redactSecrets(detail, secretHints) : '';
+      return `"${t.instruction}"=>${t.status}${safeDetail ? ` (${safeDetail})` : ''}`;
+    };
 
     if (this.memoryManager?.getRelevantContext) {
       try {
@@ -420,12 +473,8 @@ class CompanionChatResponder {
           );
         }
         if ((mem.recentTasks || []).length > 0) {
-          lines.push(
-            `RECENT_TASKS: ${mem.recentTasks
-              .slice(0, 3)
-              .map((t) => `"${t.instruction}"=>${t.status}`)
-              .join('; ')}`
-          );
+          lines.push(`RECENT_TASKS: ${mem.recentTasks.slice(0, 3).map(formatTaskEntry).join('; ')}`);
+          addedRecentTasks = true;
         }
         if ((mem.facts || []).length > 0) {
           lines.push(
@@ -438,6 +487,9 @@ class CompanionChatResponder {
       } catch (_err) {
         // Ignore memory lookup failure during chat
       }
+    }
+    if (!addedRecentTasks && (taskSnap?.recentTasks || []).length > 0) {
+      lines.push(`RECENT_TASKS: ${taskSnap.recentTasks.slice(0, 3).map(formatTaskEntry).join('; ')}`);
     }
 
     if (this.autoLearner?.getRelevantLearnings) {

@@ -133,11 +133,25 @@ class TerminalPrompt {
     });
 
     bind(this.taskManager, 'task_completed', (task) => {
-      this.printLine(`[TASK COMPLETED] "${task.instruction}" -> ${task.resultSummary || 'Done'}`);
+      const summary = task.resultSummary || 'Done';
+      this.printLine(`[TASK COMPLETED] "${task.instruction}" -> ${summary}`);
+      this.chatHandler?.companionChat?.conversationMemory?.recordTurn?.({
+        speaker: 'terminal',
+        channel: 'terminal',
+        role: 'assistant',
+        text: `Completed "${task.instruction}": ${String(summary).replace(/\s+/g, ' ').slice(0, 320)}`,
+      });
     });
 
     bind(this.taskManager, 'task_failed', (task) => {
-      this.printLine(`[TASK FAILED] "${task.instruction}" -> ${task.errorMessage || 'Unknown error'}`);
+      const errMsg = task.errorMessage || 'Unknown error';
+      this.printLine(`[TASK FAILED] "${task.instruction}" -> ${errMsg}`);
+      this.chatHandler?.companionChat?.conversationMemory?.recordTurn?.({
+        speaker: 'terminal',
+        channel: 'terminal',
+        role: 'assistant',
+        text: `Stopped "${task.instruction}": ${String(errMsg).replace(/\s+/g, ' ').slice(0, 320)}`,
+      });
     });
 
     bind(this.taskManager, 'task_paused', (task) => {

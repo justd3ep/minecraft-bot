@@ -6,7 +6,7 @@ const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
 const { SKILL_GENERATOR_NAMES, generateSkillBlueprint } = require('../builder/skill-adapter');
 const { matchesBlock, parseProperties } = require('../builder/schematic-library');
-const { orderBuildBlocks, sleep: buildSleep, placeWithState, snapshotBlock, clickWithinReach } = require('../builder/autobuild-policy');
+const { orderBuildBlocks, sleep: buildSleep, placeWithState, snapshotBlock, clickWithinReach, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
 const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak } = require('../bot/creative');
 
 const REPLACEABLE_FOLIAGE = new Set([
@@ -179,7 +179,7 @@ class BlueprintEngine {
           // Door opening on front wall (z = 0, x = doorX, y = 1 and 2)
           if (includeDoor && z === 0 && x === doorX && (y === 1 || y === 2)) {
             if (y === 1) {
-              blocks.push({ dx: x, dy: y, dz: z, block: doorMat, meta: 'door' });
+              blocks.push({ dx: x, dy: y, dz: z, block: doorMat, preferredFacing: 'south', meta: 'door' });
             }
             continue;
           }
@@ -238,10 +238,10 @@ class BlueprintEngine {
       blocks.push({ dx: 1, dy: 1, dz: interiorZ, block: 'crafting_table' });
     }
     if (includeFurnace && width >= 5) {
-      blocks.push({ dx: 2, dy: 1, dz: interiorZ, block: 'furnace' });
+      blocks.push({ dx: 2, dy: 1, dz: interiorZ, block: 'furnace', preferredFacing: 'north' });
     }
     if (includeChest && width >= 5) {
-      blocks.push({ dx: width - 2, dy: 1, dz: interiorZ, block: 'chest' });
+      blocks.push({ dx: width - 2, dy: 1, dz: interiorZ, block: 'chest', preferredFacing: 'north' });
     }
     if (includeTorch && width >= 5 && length >= 5) {
       blocks.push({ dx: 1, dy: 2, dz: 1, block: 'torch' });
@@ -641,7 +641,12 @@ class BlueprintEngine {
             if (abortSignal?.aborted) break;
             attempts++;
             let placementError;
-            try { await placeWithState(bot, ref.referenceBlock, ref.faceVector, step, properties, { abortSignal }); }
+            const effectiveProperties = { ...properties };
+            if (!effectiveProperties.facing) {
+              const inferred = step.preferredFacing || (isHorizontalDirectionalBlock(step.block) ? inferDefaultFacing(bot, targetPos, step.block) : null);
+              if (inferred) effectiveProperties.facing = inferred;
+            }
+            try { await placeWithState(bot, ref.referenceBlock, ref.faceVector, step, effectiveProperties, { abortSignal }); }
             catch (err) { placementError = err; }
             lastPlacementAt = Date.now();
             const actual = bot.blockAt(targetPos);

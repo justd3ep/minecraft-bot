@@ -510,3 +510,58 @@ test('ChatHandler auto-accepts TPA from authorized players only and handles tpac
   await new Promise((r) => setTimeout(r, 20));
   assert.equal(sentChats.includes('/tpaccept'), true);
 });
+
+test('CompanionChatResponder includes recent task outcome summaries and nearby stair/access coordinates', async () => {
+  const cfg = buildConfig({ MC_USERNAME: 'suzuu', CHAT_REPLY_COOLDOWN_MS: '0' });
+  const mem = new MemoryManager(':memory:');
+  mem.saveTask({
+    id: 'task_done_stairs',
+    instruction: 'check the castle, and fix the broken paths stairs',
+    status: 'completed',
+    resultSummary: 'Rebuilt central keep stairs Y75 -> Y80 at (103,75,215)->south with open top landing.',
+  });
+  let capturedPrompt = '';
+  const responder = new CompanionChatResponder({
+    config: cfg,
+    memoryManager: mem,
+    taskManager: { getStatusSnapshot: () => ({ activeTask: null, queuedCount: 0, recentTasks: [] }) },
+    connectionManager: {
+      getBot: () => ({
+        entity: { position: new Vec3(103, 81, 217) },
+        health: 20,
+        food: 20,
+        game: { dimension: 'overworld' },
+        time: { isDay: true },
+        inventory: { items: () => [] },
+        players: {},
+        blockAt(p) {
+          const at = p.floored();
+          if (at.equals(new Vec3(103, 79, 219))) {
+            return { name: 'stone_brick_stairs', position: at, boundingBox: 'block', getProperties: () => ({ facing: 'south' }) };
+          }
+          if (at.equals(new Vec3(103, 80, 219))) {
+            return { name: 'stone_bricks', position: at, boundingBox: 'block', getProperties: () => ({}) };
+          }
+          return { name: 'air', position: at, boundingBox: 'empty', getProperties: () => ({}) };
+        },
+      }),
+      getStatus: () => ({ status: 'connected' }),
+    },
+    openrouter: {
+      async chatCompletion(req) {
+        capturedPrompt = req.messages[0].content;
+        return { content: 'The central stairs at (103,79,219) are blocked above by stone_bricks at Y=80.' };
+      },
+    },
+  });
+
+  const res = await responder.generateReply({
+    speaker: 'terminal',
+    channel: 'terminal',
+    message: 'are you sure? how will i go to top floor?',
+  });
+  assert.equal(res.ok, true);
+  assert.match(capturedPrompt, /Rebuilt central keep stairs Y75 -> Y80/);
+  assert.match(capturedPrompt, /NEARBY_ACCESS_AND_FIXTURES:.*stone_brick_stairs\[facing=south\]@\(103,79,219\) \[blocked_above:stone_bricks@80\]/);
+  mem.close();
+});
