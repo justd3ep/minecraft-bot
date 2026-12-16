@@ -1,8 +1,8 @@
 'use strict';
 
 const { Vec3 } = require('vec3');
-const { BlueprintEngine, isReplaceableGroundCover, isNaturalSiteObstacle } = require('./blueprint-engine');
-const { matchesBlock } = require('../builder/schematic-library');
+const { BlueprintEngine, isReplaceableGroundCover, isNaturalSiteObstacle, isFixtureAliasMatch } = require('./blueprint-engine');
+const { matchesBlock, parseProperties } = require('../builder/schematic-library');
 const { executeStructureEdits } = require('./structure-inspector');
 const { clearCreativeTargets } = require('./creative-clear');
 const { isCreative } = require('../bot/creative');
@@ -42,6 +42,10 @@ async function runBlueprint(bot, data, { config, memoryManager, logger, abortSig
     const pos = origin.offset(step.dx, step.dy, step.dz);
     const actual = bot.blockAt(pos);
     if (!actual) return { ok: false, complete: false, errorCode: 'CHUNK_NOT_LOADED', error: 'Load the original project site before resuming.', remainingBlocks: missing.length };
+    // A same-material state mismatch is not terrain. Keep it for bounded state
+    // correction, rather than clearing/replacing it on every resume.
+    if (actual.name === step.block && !['air', 'cave_air', 'void_air'].includes(step.block)) continue;
+    if (isFixtureAliasMatch(actual.name, step.block)) continue;
     if (actual.boundingBox !== 'empty' && !['air', 'cave_air', 'void_air', 'water'].includes(actual.name) && !isReplaceableGroundCover(actual)) {
       const priorOwnBlock = priorBlocks.get(`${pos.x},${pos.y},${pos.z}`)?.has(actual.name) && !/(?:chest|barrel|furnace|smoker|crafting_table|anvil|_bed|_sign)$/.test(actual.name);
       const canAutoClear = (clearMode === 'nuke' || ((isCreative(bot) || data.clearNaturalTerrain === true || clearMode === 'terrain') &&
@@ -80,8 +84,31 @@ async function runBlueprint(bot, data, { config, memoryManager, logger, abortSig
       };
     }
   }
-  return BlueprintEngine.executeBlueprint(bot, origin, blueprint, { config, memoryManager, logger, abortSignal,
-    clearMode, deadlineAt, survivalBestEffort: ignoreProperties, maxPlacements: maxPlacements ?? (config?.safety?.projectBatchPlacements || 512) });
+  const correctionAttempts = new Set(data.stateCorrectionAttempts || []);
+  const correctionDeadline = Number.isFinite(deadlineAt) ? deadlineAt : Date.now() + (config?.safety?.buildBatchDurationMs || 120000);
+  let correctedStates = 0;
+  if (isCreative(bot) && !ignoreProperties) {
+    const controllable = new Set(['facing', 'half', 'axis', 'type', 'rotation', 'face', 'hanging', 'orientation']);
+    const mismatches = missing.filter(step => {
+      const pos = origin.offset(step.dx, step.dy, step.dz), actual = bot.blockAt(pos);
+      if (actual?.name !== step.block || !priorBlocks.get(`${pos.x},${pos.y},${pos.z}`)?.has(actual.name)) return false;
+      if (/(?:chest|barrel|furnace|smoker|hopper|dispenser|dropper|_shulker_box)$/.test(actual.name)) return false;
+      const properties = step.properties || parseProperties(step.rawBlockState), found = actual.getProperties?.() || {};
+      const differences = Object.keys(properties).filter(key => String(found[key]) !== String(properties[key]));
+      return differences.length > 0 && differences.every(key => controllable.has(key));
+    }).map(cell => ({ cell, reason: 'Saved project state mismatch' }));
+    if (mismatches.length) {
+      const correction = await BlueprintEngine.correctMismatchedStates(bot, origin, mismatches, {
+        config, memoryManager, logger, abortSignal, maxCorrections: 4,
+        deadlineAt: correctionDeadline, skipKeys: correctionAttempts,
+        allowedProtectionNames: [ownZone(data), ...allowedProtectionNames],
+      });
+      correctedStates = correction.correctedCount;
+    }
+  }
+  const result = await BlueprintEngine.executeBlueprint(bot, origin, blueprint, { config, memoryManager, logger, abortSignal,
+    clearMode, deadlineAt: correctionDeadline, survivalBestEffort: ignoreProperties, maxPlacements: maxPlacements ?? (config?.safety?.projectBatchPlacements || 512) });
+  return { ...result, correctedStates, stateCorrectionAttempts: [...correctionAttempts] };
 }
 
 async function runComponent(bot, component, context) {

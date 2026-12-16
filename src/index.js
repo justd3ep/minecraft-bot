@@ -17,7 +17,6 @@ const { SurvivalManager } = require('./survival/survival-manager');
 const { TaskExecutor } = require('./planning/executor');
 const { TaskManager } = require('./planning/task-manager');
 const { ChatHandler } = require('./chat/chat-handler');
-const { DashboardServer } = require('./server/dashboard-server');
 const { TerminalPrompt } = require('./cli/terminal-prompt');
 
 /**
@@ -230,9 +229,12 @@ async function createApplication(customConfig = null) {
   });
 
   connectionManager.on('bot_death', ({ position }) => {
+    const bot = connectionManager.getBot?.();
     autoLearner.observeSurvivalEvent({
       type: 'bot_death',
       position,
+      gameMode: bot?.game?.gameMode,
+      dimension: bot?.game?.dimension,
     });
   });
 
@@ -254,23 +256,6 @@ async function createApplication(customConfig = null) {
   });
 
   const args = process.argv.slice(2);
-  const disableDashboardFlag = args.includes('--no-dashboard') || args.includes('--cli');
-  const dashboardEnabled = Boolean(config.dashboard.enabled && !disableDashboardFlag);
-
-  let dashboardServer = null;
-  if (dashboardEnabled) {
-    dashboardServer = new DashboardServer({
-      config,
-      logger: logger.childModule('dashboard'),
-      connectionManager,
-      taskManager,
-      openrouter,
-      memoryManager,
-      chatHandler,
-      registry,
-    });
-  }
-
   let terminalPrompt = null;
   const terminalEnabled =
     (config.cli?.terminalPrompt !== false || args.includes('--cli')) &&
@@ -292,19 +277,8 @@ async function createApplication(customConfig = null) {
     taskManager,
     connectionManager,
     chatHandler,
-    dashboardServer,
     terminalPrompt: null,
     async start() {
-      if (dashboardServer) {
-        try {
-          await dashboardServer.start();
-        } catch (err) {
-          logger.warn(`Could not start dashboard server: ${err.message}`);
-        }
-      } else {
-        logger.info('Web dashboard disabled (running in lightweight terminal mode).');
-      }
-
       if (terminalEnabled) {
         terminalPrompt = new TerminalPrompt({
           config,
@@ -343,9 +317,6 @@ async function createApplication(customConfig = null) {
       taskManager.cancelAllTasks('Application shutting down');
       experienceBrain.close();
       connectionManager.disconnect();
-      if (dashboardServer) {
-        await dashboardServer.stop();
-      }
       memoryManager.close();
     },
   };

@@ -40,7 +40,7 @@ function createDefaultToolRegistry({ config, logger, memoryManager, autoLearner,
   registry.registerMany([
     ...createPerceptionTools({ config, memoryManager }),
     ...createInventoryTools({ config }),
-    ...createMovementTools({ config, memoryManager }),
+    ...createMovementTools({ config, memoryManager, logger }),
     ...createMiningTools({ config, memoryManager, logger }),
     ...createClearingTools({ config, memoryManager, logger }),
     ...createProjectTools({ config, memoryManager, logger }),

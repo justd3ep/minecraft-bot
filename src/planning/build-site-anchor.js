@@ -3,6 +3,7 @@
 const { getStructureObjective } = require('../ai/objective');
 const { isCreative, flyTo } = require('../bot/creative');
 const { travelToPosition } = require('../tools/movement');
+const { explicitNew, leavingProject } = require('../memory/build-projects');
 
 const DISTINCT_STRUCTURE_WORDS = [
   'bridge',
@@ -38,10 +39,34 @@ function sameOrigin(a, b) {
   );
 }
 
+function isLeaveProjectRequested(instruction) {
+  return leavingProject(instruction);
+}
+
 function isRelocationRequested(instruction) {
-  return /\b(new\s+(?:spot|site|location|place|plot)|somewhere\s+else|different\s+(?:spot|site|location|place|plot)|move\s+(?:the\s+)?build|start\s+over|abandon\s+(?:the\s+|this\s+)?build|cancel\s+(?:the\s+|this\s+)?build|reset\s+(?:the\s+)?build)\b/i.test(
-    String(instruction || '')
+  const text = String(instruction || '');
+  if (explicitNew(text) || isLeaveProjectRequested(text)) return true;
+  return /\b(new\s+(?:spot|site|location|place|plot|style|vibe)|somewhere\s+else|different\s+(?:spot|site|location|place|plot)|not\s+the\s+old\s+(?:one|build|house|project)|move\s+(?:the\s+)?build|start\s+over|from\s+scratch|abandon\s+(?:the\s+|this\s+)?build|cancel\s+(?:the\s+|this\s+)?build|reset\s+(?:the\s+)?build)\b/i.test(
+    text
   );
+}
+
+function hasDistantTargetCoordinates(instruction, savedSite) {
+  if (!savedSite?.origin) return false;
+  const text = String(instruction || '');
+  const matches = [...text.matchAll(/(?:^|[^\d-])(-?\d{1,6})\s*,\s*(-?\d{1,4})\s*,\s*(-?\d{1,6})\b|(-?\d{1,6})\s+(-?\d{2,4})\s+(-?\d{1,6})\b/g)];
+  if (!matches.length) return false;
+  let sawNear = false;
+  let sawFar = false;
+  for (const m of matches) {
+    const x = Number(m[1] ?? m[4]);
+    const z = Number(m[3] ?? m[6]);
+    if (!Number.isFinite(x) || !Number.isFinite(z)) continue;
+    const dist = Math.hypot(x - savedSite.origin.x, z - savedSite.origin.z);
+    if (dist <= 24) sawNear = true;
+    else sawFar = true;
+  }
+  return sawFar && !sawNear;
 }
 
 function shouldResumePersistedBuild(task, savedSite) {
@@ -50,6 +75,7 @@ function shouldResumePersistedBuild(task, savedSite) {
 
   const instruction = String(task?.instruction || '');
   if (isRelocationRequested(instruction)) return false;
+  if (hasDistantTargetCoordinates(instruction, savedSite)) return false;
   if ((task?.rerunAttempt || 0) > 0) return true;
 
   const explicitResume = /\b(resume|continue|keep\s+building|keep\s+going|finish|complete|back\s+to)\b/i.test(instruction);
@@ -77,14 +103,16 @@ function shouldResumePersistedBuild(task, savedSite) {
 }
 
 function hydrateTaskBuildAnchor({ task = null, memoryManager = null, dimension = 'overworld' } = {}) {
+  if (task && isRelocationRequested(task.instruction)) {
+    if (task.progress) task.progress.activeBuildSite = null;
+    memoryManager?.clearActiveBuildSite?.();
+    return null;
+  }
   if (task?.progress?.activeBuildSite) {
+    if (hasDistantTargetCoordinates(task.instruction, task.progress.activeBuildSite)) return null;
     return task.progress.activeBuildSite;
   }
   if (!memoryManager || typeof memoryManager.getActiveBuildSite !== 'function') {
-    return null;
-  }
-  if (task && isRelocationRequested(task.instruction)) {
-    memoryManager.clearActiveBuildSite?.();
     return null;
   }
   const saved = memoryManager.getActiveBuildSite(dimension);
@@ -225,7 +253,9 @@ function formatActiveBuildHint(site) {
 
 module.exports = {
   sameOrigin,
+  isLeaveProjectRequested,
   isRelocationRequested,
+  hasDistantTargetCoordinates,
   shouldResumePersistedBuild,
   hydrateTaskBuildAnchor,
   getActiveBuildSite,

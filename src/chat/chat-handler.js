@@ -11,6 +11,18 @@ function escapeRegExp(text) {
   return String(text || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function isAutomatedBotAnnouncement(text) {
+  const clean = String(text || '').replace(/§[0-9a-fklmnor]/gi, '').trim();
+  if (!clean) return false;
+  if (/^(?:starting:\s*"|done:\s*"|failed\s+"|stopped task:\s*"|stopped\s+after\s+\d+|retrying\s*\(|resuming\s+saved\s+project)/i.test(clean)) {
+    return true;
+  }
+  if (/\b(?:no gameplay action was executed after a corrective retry|preflight fails on|exceeds max(?:_| )?build(?:_| )?blocks)\b/i.test(clean)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Listens to Minecraft chat, validates player authorization, handles instant
  * utility commands, replies conversationally via AI chat without interrupting
@@ -209,15 +221,15 @@ class ChatHandler extends EventEmitter {
 
   /**
    * Wire TaskManager lifecycle events so only authorized in-game chat commands
-   * optionally emit chat updates (never leak terminal/dashboard prompts to MC chat).
+   * optionally emit chat updates (never leak terminal/system prompts to MC chat).
    */
   bindTaskUpdates() {
     if (!this.taskManager) return;
 
     const shouldAnnounce = (task) => {
       if (!task) return false;
-      if (['terminal', 'dashboard', 'system'].includes(task.requestedBy)) {
-        return false; // Never show terminal or dashboard prompts in public Minecraft chat
+      if (['terminal', 'system'].includes(task.requestedBy)) {
+        return false; // Never show terminal or system prompts in public Minecraft chat
       }
       return Boolean(this.config.chat.announceTasks);
     };
@@ -367,7 +379,15 @@ class ChatHandler extends EventEmitter {
 
     this._recordMessage({ sender: username, message, channel, direction: 'incoming' });
 
+    if (isAutomatedBotAnnouncement(message)) {
+      return { ignored: true, reason: 'bot_status_echo' };
+    }
+
     const addr = this.parseIncomingAddress(message, { username, channel });
+
+    if (addr?.text && isAutomatedBotAnnouncement(addr.text)) {
+      return { ignored: true, reason: 'bot_status_echo' };
+    }
 
     if (!addr.addressed || !addr.text) {
       if (isPlayerAuthorized(username, this.config) && classifyMessageIntent(message).intent === 'task') {
@@ -421,10 +441,10 @@ class ChatHandler extends EventEmitter {
     return this.executeCommand({ instruction: addr.text, requestedBy: username, channel });
   }
 
-  async executeCommand({ instruction, requestedBy = 'dashboard', channel = null, mode = 'auto' }) {
+  async executeCommand({ instruction, requestedBy = 'terminal', channel = null, mode = 'auto' }) {
     const clean = String(instruction || '').trim();
     if (!clean) return { handled: false, reason: 'empty' };
-    if (['terminal', 'dashboard'].includes(requestedBy) && isTranscriptLine(clean)) {
+    if (requestedBy === 'terminal' && isTranscriptLine(clean)) {
       return { handled: false, reason: 'transcript_output' };
     }
 
@@ -432,11 +452,11 @@ class ChatHandler extends EventEmitter {
     const bot = this.connectionManager?.getBot();
     const botName = bot?.username || this.config.minecraft.username || 'AI_Bot';
 
-    if (this.memoryManager && requestedBy !== 'dashboard' && requestedBy !== 'system') {
+    if (this.memoryManager && requestedBy !== 'terminal' && requestedBy !== 'system') {
       this.memoryManager.upsertPlayer({ username: requestedBy });
     }
 
-    const isRemoteOperator = ['dashboard', 'system', 'terminal'].includes(requestedBy);
+    const isRemoteOperator = ['system', 'terminal'].includes(requestedBy);
     const effectiveChannel = channel || (isRemoteOperator ? requestedBy : 'chat');
     const replyInGame = (msg) => {
       if (!isRemoteOperator) {

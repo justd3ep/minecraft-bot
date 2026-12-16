@@ -1,226 +1,165 @@
-# Minecraft via LLMS/APIs
+# MineAgent
 
+A bot that plays Minecraft on its own. Tell it a goal in plain English, like "build a shelter and get iron tools", and it works toward it: exploring, mining, crafting, fighting, building, and talking in chat.
 
-## Requirements
+It's built on Mineflayer. An LLM chooses actions through tool calls (OpenRouter or Nous), a planner splits big goals into smaller tasks, and SQLite keeps its memory between sessions.
 
-- Node.js 20+ (built and tested on v22.23.1)
-- An OpenRouter API key from [openrouter.ai](https://openrouter.ai/)
-- A Minecraft Java Edition server (Aternos with **Cracked** mode enabled, or any offline-mode local/private server)
+It joins as a regular offline-mode client, so you don't need mods or a Microsoft/Mojang account. The server must have online-mode off.
 
-## Setup
+**More documentation:** [Configuration & `.env` reference](docs/CONFIGURATION.md) · [Repository map](docs/REPOSITORY_MAP.md) · [Architecture](docs/ARCHITECTURE_OWNERSHIP.md) · [Skill roadmap](docs/SKILL_ROADMAP.md) · [Benchmark baseline](docs/BENCHMARK_BASELINE.md)
 
-1. Install dependencies:
-   ```powershell
-   npm install
-   ```
+---
 
-2. Create `.env` (copy `.env.example` if needed) and fill in your server, bot username, and OpenRouter model:
-   ```ini
-   OPENROUTER_API_KEY=sk-or-v1-...
-   OPENROUTER_MODEL=openai/gpt-4o-mini
+## Survival & Creative Support
 
-   MC_HOST=your-server.aternos.me
-   MC_PORT=25565
-   MC_VERSION=26.1
-   MC_AUTH=offline
+The bot reads your live game mode from the server on every task:
 
-   MC_USERNAME=AI_Bot
-   BOT_CHAT_PREFIX=@AI_Bot
-   AUTHORIZED_PLAYERS=YourMinecraftUsername
-   ```
-   - `OPENROUTER_MODEL` is locked to the exact model string you enter (no auto/random model fallback).
-   - If you paste `host:port` into `MC_HOST`, the loader splits it automatically.
+- **Survival:** Tracks hunger, health, tool tiers, and hazards; gathers, crafts, smelts, eats, hunts food, and checks required build materials before building.
+- **Creative:** Flies via `move_to` when needed, picks items from the creative catalog automatically (keep one empty hotbar slot), verifies every placed block, and omits survival gathering rules from prompts.
 
-3. Test the server connection first:
-   ```powershell
-   npm run test:connection
-   ```
+---
 
-4. Start the bot in terminal mode:
-   ```powershell
-   npm start
-   ```
-   (Or run `npm run cli` to force terminal-only mode with the web dashboard disabled.)
+## Part 1 — Set up the Minecraft server
 
-## Saved projects and command memory
+Any Java Edition server works if it accepts **offline mode** (`online-mode=false`).
 
-World memories are separated by server address, port, and bot username. Automatic recovery only resumes the latest interrupted command when its server, dimension, and game mode still match. Changing worlds or game mode stops old work, including late API responses; send the current objective again. Explicitly resuming a saved build keeps its geometry and replans for the live mode.
+### Version compatibility
 
-Existing records without a reliable world identity remain in SQLite but are excluded from live world recall. Creative prompts omit survival task history, old coordinate lessons, and survival curriculum suggestions. After changing `.env` connection settings, restart the bot so the new connection settings take effect.
+Mineflayer `4.39.1` supports Minecraft Java protocols **`1.8.8` through `26.1`** directly.
 
-Directional placements wait for the facing update before placing. Neighbor-dependent states (stair corners and fence/pane/wall connections) are checked after surrounding blocks are placed; final verification still requires the requested states. Repeated failures at one construction target stop after three attempts without new verified build progress, even if movement or mining succeeds between retries.
+| Server version | Server setup | Bot `.env` (`MC_VERSION`) |
+| --- | --- | --- |
+| `1.8.8` – `26.1` | Vanilla, Paper, Spigot, Purpur, or Aternos | Leave blank (auto-detect) or set e.g. `26.1` |
+| `26.4` or newer | Run **Paper** with **ViaVersion** + **ViaBackwards** | `26.1` |
 
-Resume selects saved geometry matching the requested structure and observed progress, rather than trusting a project title. Overlapping unfinished generator revisions are retained as superseded history; completed clearing phases are preserved. The selected project can use protection zones created by its own earlier components, while unrelated zones still block it. Saved batches begin locally before asking the model to plan again.
+Setting `MC_VERSION=26.4` directly fails with `unsupported protocol version: 26.4`; Paper + ViaVersion + ViaBackwards translates `26.4+` down to `26.1` so the bot can join.
 
-Completion messages and final construction reports recheck live saved targets, including interior air space, fixtures, openings and block states. Cropped scans cannot certify the full project, and skipped occupied cells remain unfinished. Later window/door edits override older wall targets during resume. Creative item selection reuses its scratch slot across inventory updates; interior placements check floor support and sneak against interactive furniture. Full area clearing includes ores by default; a material filter explicitly reports blocks left behind. A failed site survey never uses the bot's flight height as a fallback foundation.
+### Offline mode & whitelist
 
-Undo history, saved schematic plans, and constructed-structure records use the same world scope. Learned local plans require a matching game mode before replay; older entries without mode evidence must be relearned before live reuse.
+In `server.properties`:
 
-Construction now saves exact blueprint/schematic geometry, coordinates, component progress and world/player scope in SQLite before execution. Schematic plans, clearing bounds and edit targets survive process restarts. Resuming verifies existing blocks and requests materials only for missing blocks; already placed blocks are skipped. A partially built project's own protection zone is allowed, while unrelated protected zones remain protected.
+```properties
+online-mode=false
+white-list=true
+```
 
-`resume building`, `continue the house`, `build again`, `/rerun` for an unfinished build, and `/resume` recover the unfinished project instead of choosing a nearby site. Named resume requests can recover an older matching project. An explicit new/another/different house request starts separately. Resume requests lock the original footprint and reject new-site searches or a replacement design. If older records lack recoverable geometry, the bot must inspect the original structure or obtain its location; it cannot silently invent another site. Legacy absolute block targets can be recovered when their recorded server/player scope matches.
-
-Use `/history` for the last 20 meaningful task commands and `/projects` for saved project IDs and footprints. Prompt context receives compact command outcomes and project summaries, without replaying full historical conversations or block arrays. Recognizable pasted application logs are ignored as commands and excluded from recent-command retrieval; existing database records are retained.
-
-Known unfinished batches use `continue_project` locally rather than asking the LLM to redesign or rediscover the site after each batch. The model is still used for new decisions, blockers and final responses. `PROJECT_BATCH_PLACEMENTS` defaults to 512; `AI_MAX_LOCAL_PROJECT_BATCHES` defaults to 64 per execution and pauses with saved progress when exhausted. Explicit resume renews that budget. Automatic reconnect does not reset model request limits. These changes reduce requests for deterministic continuation without removing task/API limits or claiming incomplete components are finished.
-
-## Creative building
-
-The bot reads its actual server game mode on each task. In creative mode, blueprints, schematic builds, repairs and single-block placements select required items from the creative catalog automatically, even with an empty inventory. `equip_item` can also select missing equipment; `creative_get_item` explicitly selects another item. Keep one empty inventory slot for building material selection. Existing inventory is preserved.
-
-Creative clearing (`mine_block`, `excavate_pattern`, `edit_structure`) needs no mining tools or harvest tiers and uses flight for access. The bot switches away from held weapons/debug sticks that prevent creative breaking. Destruction is verified from world blocks; it is not resource collection. `collect_blocks` directs creative tasks to item selection or intentional clearing instead of destroying resources while waiting for nonexistent drops. Block protection and configured break permissions still apply.
-
-`move_to` uses flight in creative, and builders automatically fly within reach of elevated targets. Flight checks loaded chunks and player collision space, detours around obstacles, and stops advancing when cancelled. The bot hovers after flight; switching to survival restores normal gravity and survival material requirements. Creative tasks skip resource gathering and hunger/health emergency routines.
-
-Schematic inspection defaults to `mode="auto"`, selecting creative or strict survival behavior from the current game mode. Creative construction still uses player placement: adjacent support, protection rules, size limits, and server block confirmation apply. Exact directional states are verified; unsupported NBT/entity data cannot be reproduced. Failed placements remain incomplete. This is not WorldEdit or a server-command bypass.
-
-These controls use the [Mineflayer creative inventory and flight APIs](https://github.com/PrismarineJS/mineflayer/blob/master/docs/api.md#botcreative), with bounded movement and cancellation checks. Restart the bot after updating the code; no extra creative `.env` toggle is required.
-
-## Aternos Notes
-
-- In Aternos **Options**, turn on **Cracked** so offline authentication works without a Microsoft account.
-- If your server has a whitelist, add your `MC_USERNAME` to it.
-- **Version compatibility:** Mineflayer (`4.39.1`) currently supports Minecraft Java versions `1.8.8` through `26.1`. If your Aternos server runs `26.4`, use **Paper 26.4** with the **ViaVersion** and **ViaBackwards** plugins installed on Aternos and set `MC_VERSION=26.1` in `.env`.
-
-## Using the Terminal Prompt
-
-By default, `DASHBOARD_ENABLED=false` and `TERMINAL_PROMPT=true` so everything runs cleanly in your terminal without browser overhead. Your terminal prompts stay private and are not printed to Minecraft chat.
-
-Type any instruction directly at the prompt:
-- `collect 16 oak logs and return to base`
-- `mine 32 iron`
-- `prepare enough iron for a full set of iron armor`
-- `build a 9x9 house with hip roof facing east`
-- `write hello everyone in chat`
-
-Any new prompt you type immediately cancels and replaces whatever task is currently running (no waiting in a queue).
-
-### Terminal Commands
-
-| Command | What it does |
-| --- | --- |
-| `/status` | Show connection state, health, hunger, coordinates, and active step |
-| `/inv` | Show inventory counts and equipped gear |
-| `/stop` | Immediately cancel the current task and stop movement/mining/combat |
-| `/rerun` (or `rerun`) | Rerun the last command |
-| `/thoughts` | View the bot's recent LLM thoughts and planned tool decisions |
-| `/skills` | List loaded Markdown skills from `skills/` (or `/skills reload`, `/skills <name>`) |
-| `/learnings` | View survival lessons and shortcuts recorded in `data/learnings.md` |
-| `/brain` | Show persistent experience counts, rewards, earned diamonds, health loss, and deaths |
-| `/brain curve` | Show the measured learning curve in 50-experience batches |
-| `/brain skills` | List generated experience skill files and learned values |
-| `/learn <rule>` | Save a permanent survival tip or shortcut into `data/learnings.md` |
-| `/pause` / `/resume` | Pause the current task or resume paused tasks |
-| `/model [id]` | Show or change the active OpenRouter model |
-| `/usage` | Show OpenRouter request and token counts |
-| `/say <message>` | Send an exact message to Minecraft chat (also works via `say: <message>`) |
-| `/reconnect` | Reconnect to the server |
-| `/help` / `/quit` | List commands or disconnect and exit |
-
-## In-Game Chat Commands
-
-Players listed in `AUTHORIZED_PLAYERS` (or anyone if `ALLOW_ALL_PLAYERS=true`) can command the bot in-game using its prefix or `/msg`:
-
-Authorization controls **who** can give tasks. Public commands still need to address the bot: `@<MC_USERNAME> build a tower` or `<MC_USERNAME>, build a tower`. For example, with `MC_USERNAME=suzuu`, use `@suzuu build a tower` or `/msg suzuu build a tower`. The current bot name works even if `BOT_CHAT_PREFIX` is a custom or old alias. Plain public text such as `build a tower` is ignored outside explicitly addressed commands. Conversational follow-ups do not authorize new gameplay tasks.
-
-Restart after editing `.env`; the terminal prints the loaded authorized players and command syntax on connection. It also logs accepted in-game tasks, unauthorized requests and ignored unaddressed directives. `CHAT_ANNOUNCE_TASKS=false` suppresses public task announcements; terminal acceptance logs still appear. Modern player chat uses sender UUID metadata when available, with legacy chat/whisper support and duplicate-event suppression.
-
-- `@AI_Bot follow me` / `@AI_Bot come to me` / `@AI_Bot stop following`
-- `@AI_Bot collect 64 oak logs`
-- `@AI_Bot prepare enough iron for a full set of iron armor`
-- `@AI_Bot build a wooden bridge`
-- `@AI_Bot return to base`
-- `@AI_Bot status` / `@AI_Bot inventory` / `@AI_Bot stop` / `@AI_Bot rerun`
-
-## Autonomous Capabilities
-
-- **Navigation & Survival (`mineflayer-pathfinder`, `mineflayer-pvp`):** Avoids lava and hazards, prefers dry land over water, protects player-built zones/chests from accidental digging, auto-eats when hungry, and retreats when health drops critically low.
-- **Mining & Tunneling:** Searches for exposed cave/surface blocks first, checks tool harvest tier (`wood` -> `stone` -> `iron`), digs directly via `bot.dig` with block-break verification, and falls back to straight-line tunneling if pathfinding stalls on buried ores.
-- **Crafting & Smelting:** `CraftingPlanner` (`src/planning/crafting-planner.js`) resolves recursive recipes, smelting batches, furnace/fuel needs, and crafting tables using `minecraft-data`.
-- **Building & Structure Generators:** Includes survival building (`wooden_house`, `shelter`, `platform`, `custom`) plus 23 procedural generators adapted from [wzhaoMS/minecraft-builder-skill](https://github.com/wzhaoMS/minecraft-builder-skill) (`house`, `castle`, `tower`, `skyscraper`, `city`, `bridge`, `arch`, `dome`, `sphere`, `cylinder`, `cone`, `box`, `pyramid`, `wall`, `tree`, `road`, `text`, `fountain`, `lamppost`, `bench`, `obelisk`, `lighthouse`, `windmill`), with blueprint linting, facing rotation, and survival material checks.
-- **SQLite Memory & Markdown Auto-Learn (`data/memory.db`, `data/learnings.md`):** Stores coordinates, chests, ore deposits, players, protected build zones, and usage in SQLite, while `AutoLearner` records survival events, failure fixes, and winning tool chains into `data/learnings.md` and feeds only the top matching lessons back into prompts to reduce trial-and-error.
-- **Error Recovery & Auto-Rerun:** Handles transient OpenRouter errors, rate limits, stuck paths, missing tools, and server disconnects. Non-fatal task failures automatically rerun up to `TASK_MAX_AUTO_RERUNS` times.
-
-API usage is bounded across planning cycles. `AI_MAX_REQUESTS_PER_TASK` defaults to 40 AI decisions (provider retries still follow their configured retry limit). For action objectives, `AI_MAX_OBSERVATION_CALLS` defaults to 6 inspections without a successful action, including checklist substeps. The bot asks its planner to act after 3 inspections and stops if it keeps inspecting or repeats an identical failed call 3 times. These stops, exhausted planning cycles, and invalid requests do not automatically rerun. `/usage` counts failed HTTP attempts as requests too. Repair completion still requires a successful scan after the latest edit.
-
-Construction follows a general autonomous loop: inspect missing context, choose a procedural generator or custom design, gather/craft prerequisites, execute small blueprint/edit batches, and verify actual target blocks. The model chooses tools and layouts for the requested object; there is no automatic routing to a particular house/floor/stair routine. Successful retries resolve earlier failures within the same task, and the original objective stays in context during long builds.
-
-`OPENROUTER_REASONING_EFFORT=low` is the normal setting. Reasoning context is preserved between API calls. When a response is cut off (`finish_reason=length`), the agent retries with minimal reasoning and a larger output allowance, up to `AI_MAX_DECISION_TOKENS` (default 4096). There are at most `AI_MAX_OUTPUT_RECOVERIES=2` such retries per task, still inside the task request cap. Set recoveries to 0 to disable them. Truncated tool calls are never executed. The normal provider output allowance remains the starting point, bounded by the decision ceiling.
-
-Structure scans preserve every supplied bound, infer only missing bounds within that region, and return `rescanArgs` plus structured defect coordinates so the planner can act without reconstructing the ASCII map.
-
-Structure additions such as "add stairs and make an upper floor" require verified new target blocks; an intact existing house cannot complete that objective. `edit_structure` supports `op="stairs"` with `block`, `x/y/z`, `steps` (2–16), and `direction` (`north/south/east/west`) to build supported solid-block stairs in one batch. Upper-floor verification checks elevation, the stair connection, and two blocks of headroom. Floor rectangles must leave the stair opening clear.
-
-`add_upper_floor` remains an optional helper the model may explicitly select when a flat-roof layout matches the request. Custom structures use the other generators, custom blueprints, or batch edits. Locally verified construction learns from the tool trace without a second AI reflection request.
-
-The experience brain records every registered tool attempt (including failures, reads, and checklist wrappers), measured before/after state, health/death events, and task workflows in the existing SQLite database. Indexed, world/player-scoped experience is retrieved as advisory context on future tasks. Safe repeated results strengthen tabular Q-values; harmful outcomes mark a behavior and location as cautionary. This is observational learning from gameplay, not retraining the remote LLM's weights or a guarantee of steadily improving performance.
-
-Verified diamond inventory gains during mining earn 10 points each (diamond bonus capped at 25 per action); storage transfers, dropping, and recollecting diamonds earn no diamond bonus. Health loss costs 100 points per HP, first entering critical health costs another 1,000, and death costs 10,000. Any damage suppresses the action's positive reward. Critical health blocks mining/construction until survival recovery; rewards never replace the player's objective. Neutral reads are stored without reward. Real safe progress earns a small bonus; verified safe task completion earns 5 points. Harm is counted once even when both tool results and health events observe it.
-
-Rewarded/harmful behaviors produce deduplicated `data/brain-skills/<id>/SKILL.md` files, with evidence counts, conditions, examples, and caution notes. SQLite remains authoritative, including full action traces; only a small matching subset of lessons/workflows/hazards enters prompts. `EXPERIENCE_BRAIN_ENABLED`, `BRAIN_WRITE_SKILLS`, and `BRAIN_SKILLS_DIR` configure this layer. With `BRAIN_LOCAL_ONLY=true` (default), learning adds no AI reflection calls. These small SQLite/tabular updates run on CPU; GPU training is not used. Existing Markdown learnings and skills continue to work, while measured reward learning begins with new gameplay after restart.
-
-## Optional Web Dashboard
-
-If you want a browser UI for live inventory, logs, model switching, and chat:
-
-1. Build the React frontend once:
-   ```powershell
-   npm run dashboard:install
-   npm run dashboard:build
-   ```
-2. Set `DASHBOARD_ENABLED=true` in `.env`.
-3. Run `npm start` and open `http://127.0.0.1:3001`.
-
-## Project Layout
-
-Keep external generator code in `src/builder/vendor/`, local plans in `schematics/`, and editable playbooks in `skills/`. The bot loads JavaScript directly. Java mod binaries and decompiler files are unnecessary at runtime. Learned skills and SQLite state live under `data/`.
-
-### Building workflow
-
-The tools in `src/tools/schematics.js` inspect the site and hold the plan. The blueprint engine executes supported placements using `src/builder/autobuild-policy.js`. Creative inventory and flight share `src/bot/creative.js`. The compatibility helpers in `src/utils/creative.js` retain requested stacks for other tools.
-
-AutoBuild-inspired pacing defaults to a 50 ms delay after placement and a 150-second batch budget. Adjust `BUILD_PLACEMENT_DELAY_MS` and `BUILD_BATCH_DURATION_MS` in your environment. Continue an advancing batch with the same plan ID. For a paused batch, check `pauseReason`, `stateIssues`, and missing materials first. A partial request may return `ok: true` for progress. Only `complete: true` confirms the full schematic.
+Then allow the bot from the server console (matching `MC_USERNAME` in `.env`):
 
 ```text
-src/
-├── index.js                 # Main entry & lifecycle wiring
-├── ai/                      # OpenRouter client, prompts, planner, tool-caller
-├── bot/                     # Connection manager, plugins, telemetry & survival ticks
-├── builder/                 # Adapter + vendored wzhaoMS/minecraft-builder-skill core/generators
-├── chat/                    # In-game & instant command router
-├── cli/                     # Interactive terminal prompt REPL
-├── memory/                  # SQLite schema & selective context retrieval
-├── planning/                # Task manager, FSM executor, recovery, crafting & blueprints
-├── server/                  # Express + Socket.IO dashboard server
-├── survival/                # Critical health, auto-eat, self-defense & food hunting
-├── tools/                   # AJV-validated tool registry & Minecraft gameplay tools
-└── utils/                   # Config, Winston logger (redacted), validation, safety rules
-skills/                      # Drop-in Markdown skill playbooks (`*.md` or `*/SKILL.md`)
-dashboard/                   # Optional React + Vite + Tailwind CSS UI
-scripts/                     # test-connection.js and run-goal.js
-tests/                       # node:test unit & integration tests
+whitelist add AI_Bot
 ```
 
-## Testing
+### Aternos setup
 
-Run the automated test suite:
+1. Open **Options** and enable **Cracked** (offline authentication is required).
+2. If your server is `26.4` or newer, switch **Software** to **Paper**, install **ViaVersion** and **ViaBackwards** under **Plugins**, and restart the server.
+3. Add the bot's username to your whitelist if enabled.
+4. Copy the server address and port from **Connect** into `MC_HOST` and `MC_PORT`.
+
+---
+
+## Part 2 — Set up the bot (player)
+
+### Requirements & install
+
+- **Node.js 20+**
+- An **OpenRouter** API key (or **Nous** API key) and a **tool-capable model**
+- An online offline-mode Minecraft server from Part 1
+
 ```powershell
-npm test
+git clone <your-repo-url> minecraft-bot
+cd minecraft-bot
+npm install
 ```
 
-Run a standalone objective against the configured server:
+> If `better-sqlite3` fails to load native bindings on your Node version, run `npm rebuild better-sqlite3` under Node 20 or 22 LTS.
+
+### Configure `.env`
+
 ```powershell
-npm run test:objective
+Copy-Item .env.example .env
 ```
 
-## Troubleshooting
+Minimal `.env`:
 
-| Issue | Fix |
+```ini
+# Server (from Part 1)
+MC_HOST=your-server.aternos.me
+MC_PORT=25565
+MC_VERSION=26.1
+MC_AUTH=offline
+MC_USERNAME=AI_Bot
+
+# LLM provider
+OPENROUTER_API_KEY=sk-or-v1-...
+OPENROUTER_MODEL=openai/gpt-4o-mini
+
+# In-game chat authorization
+AUTHORIZED_PLAYERS=YourMinecraftUsername
+BOT_CHAT_PREFIX=@AI_Bot
+```
+
+- `MC_HOST` accepts `host:port` and splits it automatically.
+- `MC_AUTH` must remain `offline`.
+- `OPENROUTER_MODEL` is locked to the exact model ID you specify (no random fallback).
+- Restart the bot after editing `.env`. See **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)** for every variable, Nous fallback, rate limits, and safety settings.
+
+### Test & run
+
+```powershell
+npm run test:connection   # Verify server login and protocol before starting the agent
+npm start                 # Start the bot with interactive terminal prompt
+```
+
+Also available: `npm run cli` (explicit `--cli` flags) and `npm run dev` (watch mode).
+
+### Authorize in-game players
+
+Only usernames listed in `AUTHORIZED_PLAYERS` can issue gameplay tasks in game (unless `ALLOW_ALL_PLAYERS=true`). Public chat must address the bot (`@AI_Bot ...`, `AI_Bot, ...`, or `/msg AI_Bot ...`); unaddressed chat is ignored for tasks.
+
+---
+
+## Usage
+
+**Terminal prompt:** Type any instruction directly. New prompts immediately cancel and replace the running task (no queue).
+
+```text
+collect 16 oak logs and return to base
+prepare enough iron for a full set of iron armor
+build a 9x9 house with a hip roof facing east
+```
+
+Common terminal commands (type `/help` for the full list): `/status`, `/inv`, `/stop`, `/rerun`, `/pause`, `/resume`, `/model [id]`, `/usage`, `/brain [survival|creative]`, `/skills`, `/learnings`, `/learn <rule>`, `/projects`, `/say <message>`, `/reconnect`, `/quit`.
+
+**In-game chat:**
+
+```text
+@AI_Bot follow me
+@AI_Bot mine 32 iron
+@AI_Bot build a wooden bridge
+@AI_Bot return to base
+@AI_Bot stop
+```
+
+---
+
+## Scripts & Troubleshooting
+
+Other npm scripts: `npm test` (runs local gitignored `tests/` if present), `npm run test:objective`, `npm run benchmark:live`, and `npm run audit:layout`. Runtime data lives under `data/` and `logs/` (gitignored).
+
+| Symptom | Fix |
 | --- | --- |
-| `unsupported protocol version: 26.4` | Mineflayer supports up to `26.1`. Run Paper `26.4` with ViaVersion + ViaBackwards on Aternos and set `MC_VERSION=26.1`. |
-| `Invalid credentials` / verify username failed | Enable **Cracked** in Aternos **Options** and restart the server. |
-| `ECONNREFUSED` / `ETIMEDOUT` | Make sure the Aternos server is **Online** and `MC_HOST` / `MC_PORT` match the **Connect** address. |
-| Bot ignores your in-game chat | Add your login username to `AUTHORIZED_PLAYERS`, restart, then use `@<MC_USERNAME> <goal>` or `/msg <MC_USERNAME> <goal>`. Check terminal logs for loaded authorization and ignored/accepted messages. |
-| OpenRouter `400 Provider returned error` | Some free/third-party providers fail occasionally or reject certain models; `/rerun` retries cleanly, or switch `OPENROUTER_MODEL` with `/model <id>`. |
-| `INSUFFICIENT_CREDITS` (402) | Add OpenRouter credits or switch to a `:free` tool-capable model in `.env` or via `/model`. |
-| `better-sqlite3` native error on another OS | Use Node 20/22 LTS and run `npm rebuild better-sqlite3`. |
+| `unsupported protocol version: 26.4` | Use Paper + ViaVersion + ViaBackwards on the server and set `MC_VERSION=26.1`. |
+| `Invalid credentials` / verify username failed | Enable **Cracked** (Aternos) or `online-mode=false` in `server.properties`. |
+| `ECONNREFUSED` / `ETIMEDOUT` | Check that the server is online and `MC_HOST` / `MC_PORT` match **Connect**. |
+| Bot ignores in-game chat | Add your exact username to `AUTHORIZED_PLAYERS`, restart, and prefix with `@AI_Bot` or `/msg`. |
+| OpenRouter `400 Provider returned error` / `402` | Retry with `/rerun`, switch to a tool-capable model via `/model <id>`, or add credits. |
+| Build paused on `MISSING_BUILD_MATERIALS` or batch limit | In survival, gather/craft the missing blocks, then continue the same project instead of starting over. |
+
+---
+
+## Credits & License
+
+Built on [Mineflayer](https://github.com/PrismarineJS/mineflayer), [mineflayer-pathfinder](https://github.com/PrismarineJS/mineflayer-pathfinder), and [mineflayer-pvp](https://github.com/PrismarineJS/mineflayer-pvp), with procedural generators adapted from [wzhaoMS/minecraft-builder-skill](https://github.com/wzhaoMS/minecraft-builder-skill).
+
+MIT License. Minecraft is a trademark of Mojang/Microsoft; this project is not affiliated with or endorsed by them.

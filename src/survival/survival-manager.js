@@ -86,6 +86,8 @@ class SurvivalManager {
             position: bot.entity.position,
             attacker: survival.nearbyHostiles?.[0]?.name || 'low_health',
             actionTaken: `${hasImmediateHostiles ? 'fled and ' : ''}ate ${eatRes.ate}`,
+            gameMode: bot.game?.gameMode,
+            dimension: bot.game?.dimension,
           });
         }
         return { ok: true, action: 'flee_and_eat', eatRes };
@@ -118,6 +120,8 @@ class SurvivalManager {
             position: bot.entity.position,
             attacker: 'starving_low_hp',
             actionTaken: `hunted ${huntRes.hunted.join(', ')} with ${huntRes.weaponUsed} and ate ${huntRes.ate || 'meat'}`,
+            gameMode: bot.game?.gameMode,
+            dimension: bot.game?.dimension,
           });
         }
         return { ok: true, action: 'hunt_and_eat', huntRes };

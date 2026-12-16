@@ -497,7 +497,7 @@ class CompanionChatResponder {
     const active = taskSnap?.activeTask || null;
     const base = this.memoryManager?.getBaseLocation?.();
     const lower = String(message || '').toLowerCase();
-    const who = speaker && !['dashboard', 'terminal', 'system'].includes(speaker) ? ` ${speaker}` : '';
+    const who = speaker && !['terminal', 'system'].includes(speaker) ? ` ${speaker}` : '';
 
     if (intentInfo?.isGoodbye) {
       return `Catch you later${who}!`;
@@ -552,7 +552,7 @@ class CompanionChatResponder {
 
   _buildMessages({ speaker, channel, message, intentInfo, history, recentReplies, worldContext }) {
     const botName = this.config?.minecraft?.username || 'AI_Bot';
-    const isRemoteOperator = ['terminal', 'dashboard'].includes(channel);
+    const isRemoteOperator = channel === 'terminal';
     const lengthGuidance = isRemoteOperator
       ? 'Keep the reply concise (1-3 natural sentences).'
       : 'Keep the reply short enough for Minecraft chat (1-2 brief sentences).';
@@ -608,7 +608,7 @@ class CompanionChatResponder {
     const key = this._dialogueKey(speaker, channel);
     const effectiveMaxLength =
       maxLength ||
-      (['terminal', 'dashboard'].includes(channel)
+      (channel === 'terminal'
         ? 500
         : this.config?.chat?.maxMessageLength || 180);
 
@@ -699,7 +699,7 @@ class CompanionChatResponder {
       const response = await this.openrouter.chatCompletion({
         messages,
         tools: [],
-        maxTokens: ['terminal', 'dashboard'].includes(channel)
+        maxTokens: channel === 'terminal'
           ? Math.max(configuredChatTokens, 700)
           : configuredChatTokens,
         temperature: this.config?.chat?.replyTemperature ?? 0.65,

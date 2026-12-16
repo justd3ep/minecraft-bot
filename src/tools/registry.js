@@ -4,7 +4,8 @@ const { compileSchema, parseToolArguments, validateWithSchema } = require('../ut
 const { stopPathfinder } = require('../bot/plugins');
 const { isNonSurvivalMode } = require('../utils/creative');
 const { assertTaskContext, liveContext, sameContext, scopeFor } = require('../bot/runtime-context');
-const { pendingComponents } = require('../memory/project-state');
+const { pendingComponents, intentScore } = require('../memory/project-state');
+const { resumeRequest } = require('../memory/build-projects');
 
 /**
  * Structured tool registry with JSON Schema validation, timeouts,
@@ -182,6 +183,23 @@ class ToolRegistry {
       };
     }
 
+    if (name === 'run_checklist' && parsed.value && Array.isArray(parsed.value.steps)) {
+      const stepMetaKeys = new Set(['id', 'parentId', 'dependsOn', 'targetCount', 'title', 'tool', 'args', 'onError']);
+      for (const step of parsed.value.steps) {
+        if (!step || typeof step !== 'object' || Array.isArray(step)) continue;
+        const lifted = {};
+        for (const key of Object.keys(step)) {
+          if (!stepMetaKeys.has(key)) {
+            lifted[key] = step[key];
+            delete step[key];
+          }
+        }
+        if (Object.keys(lifted).length > 0) {
+          step.args = { ...lifted, ...(step.args && typeof step.args === 'object' ? step.args : {}) };
+        }
+      }
+    }
+
     const validation = validateWithSchema(tool.parameters, parsed.value);
     if (!validation.valid) {
       const emptyRequired =
@@ -193,7 +211,9 @@ class ToolRegistry {
       const hint = emptyRequired
         ? (name === 'run_checklist'
             ? 'No arguments were generated for run_checklist. Call a single smaller tool directly (e.g. edit_structure, build_blueprint, or continue_project) instead of an empty checklist.'
-            : `No arguments were supplied for "${name}" (required: ${tool.parameters.required.join(', ')}). Reissue with compact valid JSON arguments.`)
+            : context?._inChecklist
+              ? `Checklist step omitted "args" for "${name}" (required: ${tool.parameters.required.join(', ')}). Put those keys inside step.args or call "${name}" directly without run_checklist.`
+              : `No arguments were supplied for "${name}" (required: ${tool.parameters.required.join(', ')}). Reissue with compact valid JSON arguments.`)
         : undefined;
       return {
         ok: false,
@@ -207,8 +227,27 @@ class ToolRegistry {
     }
 
     const savedProject = this.projectStore?.get(context.task?.progress?.projectId);
-    if (context.task?.progress && pendingComponents(savedProject).some(c => ['blueprint', 'schematic'].includes(c.kind))) {
-      context.task.progress.resumeExistingProject = true;
+    if (context.task?.progress && savedProject) {
+      // Only inherit the resume lock when the saved project actually matches the
+      // task's requested structure. A project created by an unrelated inspection
+      // must not lock a new house task to an old tower.
+      const instruction = context.task.instruction || savedProject.instruction || '';
+      if (Number.isFinite(intentScore(savedProject, instruction))) {
+        if (pendingComponents(savedProject).some(c => ['blueprint', 'schematic'].includes(c.kind))) {
+          context.task.progress.resumeExistingProject = true;
+        }
+      } else if (context.task.progress.projectId && !resumeRequest(instruction)) {
+        // The saved geometry contradicts this prompt and the user did not ask to
+        // resume anything (e.g. "make a medieval house here" after a polluted
+        // tower project). Detach it so the site lock cannot block the new build.
+        context.task.progress.projectId = null;
+        context.task.progress.activeComponentId = null;
+        context.task.progress.resumeExistingProject = false;
+        context.task.progress.resumeRequest = null;
+        context.task.progress.missingProjectMemory = false;
+        context.task.progress.suggestedProjectId = null;
+        context.task.progress.localProjectPending = false;
+      }
     }
     if (context.task?.progress?.resumeExistingProject) {
       const project = this.projectStore?.get(context.task.progress.projectId);
@@ -226,7 +265,11 @@ class ToolRegistry {
         }
       }
       if (project && name === 'continue_project' && parsed.value.projectId && parsed.value.projectId !== project.id) {
-        return { ok: false, tool: name, errorCode: 'PROJECT_SWITCH_BLOCKED', error: 'Continue the project selected by this resume request.' };
+        // A design-mismatch report may explicitly point at the correct saved
+        // design; allow following that suggestion instead of dead-locking.
+        if (parsed.value.projectId !== context.task?.progress?.suggestedProjectId) {
+          return { ok: false, tool: name, errorCode: 'PROJECT_SWITCH_BLOCKED', error: 'Continue the project selected by this resume request.' };
+        }
       }
     }
 

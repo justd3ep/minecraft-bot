@@ -106,11 +106,13 @@ class ToolCaller {
     };
     const trackResult = (name, args, result) => {
       if (name === 'run_checklist' && Array.isArray(result?.stepResults)) return; // Executed checklists count their substeps individually.
+      let verifiedProgress = false;
       if (['build_blueprint', 'build_schematic', 'continue_project', 'edit_structure', 'add_upper_floor', 'place_block'].includes(name)) {
         const state = efficiency.construction ||= { failures: {}, verified: {} };
         const project = result?.projectId || progress.projectId || 'active-build';
         const verified = Number(result?.verifiedCount);
         if (Number.isFinite(verified) && verified > (state.verified[project] || 0)) {
+          verifiedProgress = true;
           state.verified[project] = verified;
           state.failures = {};
         }
@@ -128,7 +130,7 @@ class ToolCaller {
       if (result?.ok && this.registry.get?.(name)?.category === 'movement') {
         observationCache.clear();
       }
-      const isBuildMutation = ['place_block', 'edit_structure', 'build_blueprint', 'build_schematic', 'add_upper_floor', 'clear_build_area'].includes(name);
+      const isBuildMutation = ['place_block', 'edit_structure', 'build_blueprint', 'build_schematic', 'continue_project', 'add_upper_floor', 'clear_build_area'].includes(name);
       const explicitZeroBuild =
         isBuildMutation &&
         (result?.ok === false ||
@@ -142,6 +144,7 @@ class ToolCaller {
         Boolean(result?.placedBlock);
       const madeBuildChange =
         hasBuildDelta ||
+        verifiedProgress ||
         Boolean(result?.complete) ||
         (result?.ok === true && !explicitZeroBuild);
 
@@ -152,6 +155,7 @@ class ToolCaller {
         efficiency.observations = 0;
         efficiency.repeatedObservations = 0;
       }
+      if (isBuildMutation && madeBuildChange) efficiency.failures = {};
 
       if (isBuildMutation && explicitZeroBuild && !madeBuildChange) {
         const failedTarget = result?.failedSample?.[0];
@@ -201,7 +205,7 @@ class ToolCaller {
         efficiency.repeatedObservations = 0;
         observationCache.clear();
       }
-      if (result?.ok === false) {
+      if (result?.ok === false && !(isBuildMutation && madeBuildChange)) {
         const key = JSON.stringify([name, args, result.errorCode]);
         efficiency.failures[key] = (efficiency.failures[key] || 0) + 1;
         if (efficiency.failures[key] >= 3) {

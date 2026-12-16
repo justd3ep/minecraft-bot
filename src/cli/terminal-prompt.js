@@ -239,7 +239,7 @@ class TerminalPrompt {
           '  /thoughts           Show recent LLM reasoning and action decisions',
           '  /skills [name]      List loaded Markdown skills (or /skills reload, /skills <name>)',
           '  /learnings          Show saved survival & shortcut lessons from learnings.md',
-          '  /brain [curve|skills|voyager] Show experience stats, learning curve, Q-skills, or Voyager skills',
+          '  /brain [curve|skills|voyager|survival|creative] Show experience stats, learning curve, Q-skills, or Voyager skills',
           '  /curriculum         Show Voyager progression milestones and next suggested task',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
           '  /provider [name]    Show or switch active API provider (openrouter | nous)',
@@ -255,18 +255,20 @@ class TerminalPrompt {
 
     if (/^\/brain(?:\s|$)/i.test(line)) {
       const brain = this.experienceBrain;
+      const arg = lower.replace(/^\/brain\s*/, '').trim();
       if (!brain?.enabled) {
         this.printLine('Experience brain is disabled.');
-      } else if (lower === '/brain curve') {
-        const curve = brain.getLearningCurve(12);
-        this.printLine('Learning curve (50-experience batches): batch | actions | reward | diamonds | HP lost | deaths');
+      } else if (arg === 'curve' || arg === 'curve survival' || arg === 'curve creative') {
+        const modeFilter = arg.split(' ')[1] || null;
+        const curve = brain.getLearningCurve(12, modeFilter ? { gameMode: modeFilter } : {});
+        this.printLine(`Learning curve${modeFilter ? ` (${modeFilter})` : ''} (50-experience batches): batch | actions | reward | diamonds | HP lost | deaths`);
         for (const p of curve) this.printLine(`${p.batch} | ${p.actions} | ${p.reward.toFixed(1)} | ${p.diamonds} | ${p.health_lost} | ${p.deaths}`);
         if (!curve.length) this.printLine('No experiences yet.');
-      } else if (lower === '/brain skills') {
+      } else if (arg === 'skills') {
         const skills = brain.listSkills();
         for (const s of skills) this.printLine(`${s.tool_name} ${s.target}: Q=${s.q_value.toFixed(2)}, observations=${s.visits}, HP lost=${s.health_lost}, deaths=${s.deaths} | ${s.skill_path}`);
         if (!skills.length) this.printLine('No rewarded/harmful skills recorded yet.');
-      } else if (lower === '/brain voyager') {
+      } else if (arg === 'voyager') {
         const vSkills = brain.voyager?.listSkills(15) || [];
         const vStats = brain.voyager?.getStats() || { skills: 0, upgradedVersions: 0, curriculumCompleted: 0, curriculumFailed: 0 };
         this.printLine(
@@ -277,9 +279,15 @@ class TerminalPrompt {
         }
         if (!vSkills.length) this.printLine('No verified Voyager skills recorded yet.');
       } else {
-        const s = brain.getStats();
-        this.printLine(`Experience brain: SQLite + observational Q-learning (CPU) | events ${s.events} | actions ${s.actions} | verified safe progress ${s.safe_actions}`);
+        const modeArg = ['survival', 'creative', 'adventure', 'spectator'].includes(arg) ? arg : null;
+        const s = brain.getStats(modeArg);
+        this.printLine(`Experience brain${modeArg ? ` (${modeArg})` : ''}: SQLite + observational Q-learning (CPU) | events ${s.events} | actions ${s.actions} | verified safe progress ${s.safe_actions}`);
         this.printLine(`Reward ${s.total_reward.toFixed(1)} | diamonds earned ${s.diamonds} | HP lost ${s.health_lost} | deaths ${s.deaths}`);
+        if (!modeArg) {
+          const surv = brain.getStats('survival');
+          const crea = brain.getStats('creative');
+          this.printLine(`By mode -> survival: ${surv.actions} actions (reward ${surv.total_reward.toFixed(1)}) | creative: ${crea.actions} actions (reward ${crea.total_reward.toFixed(1)})`);
+        }
         if (s.voyager) {
           this.printLine(
             `Voyager Learning: verifiedSkills=${s.voyager.skills} (upgrades=${s.voyager.upgradedVersions}) | ` +

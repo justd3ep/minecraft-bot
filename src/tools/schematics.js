@@ -6,7 +6,7 @@ const path = require('path');
 const { Vec3 } = require('vec3');
 const { LIBRARY, loadSchematic, matchesBlock, AIR } = require('../builder/schematic-library');
 const { validateArchitecture } = require('../builder/architecture-validator');
-const { BlueprintEngine, isReplaceableGroundCover, isNaturalSiteObstacle } = require('../planning/blueprint-engine');
+const { BlueprintEngine, isReplaceableGroundCover, isNaturalSiteObstacle, isFixtureAliasMatch } = require('../planning/blueprint-engine');
 const { summarizeInventory } = require('./inventory');
 const { isCreative } = require('../bot/creative');
 const { projectsFor } = require('../memory/build-projects');
@@ -35,6 +35,10 @@ function inspectPlan(bot, plan, memoryManager, config = null) {
     if (!actual) { conflicts.push({ ...pos, reason: 'Unloaded' }); continue; }
     if (actual.name === cell.block && !matchesBlock(actual, cell)) {
       mismatches.push({ x: pos.x, y: pos.y, z: pos.z, block: cell.block, reason: 'Different block state', cell });
+      continue;
+    }
+    if (isFixtureAliasMatch(actual.name, cell.block)) {
+      mismatches.push({ x: pos.x, y: pos.y, z: pos.z, block: cell.block, reason: 'Partial fixture pot/cauldron state', cell });
       continue;
     }
     if (matchesBlock(actual, cell) || (AIR.has(cell.block) && (AIR.has(actual.name) || isReplaceableGroundCover(actual)))) continue;

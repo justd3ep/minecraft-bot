@@ -5,7 +5,7 @@ const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { checkNavigationSafety } = require('../utils/safety');
 const { isCreativeMode, ensureCreativeItem } = require('../utils/creative');
-const { navigateWithRecovery } = require('./movement');
+const { navigateWithRecovery, moveCreativeSafely } = require('./movement');
 
 const NON_BLOCKING_NAMES = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow', 'water', 'flowing_water']);
 const LIQUID_BUCKETS = new Set(['water_bucket', 'lava_bucket', 'powder_snow_bucket']);
@@ -83,6 +83,17 @@ async function moveNearTarget(bot, pos, range, config, abortSignal) {
     const err = new Error(safety.reason);
     err.code = 'NAVIGATION_BLOCKED';
     throw err;
+  }
+
+  if (isCreativeMode(bot)) {
+    await moveCreativeSafely(bot, pos.offset ? pos.offset(0.5, 0.2, 0.5) : new Vec3(pos.x + 0.5, pos.y + 0.2, pos.z + 0.5), {
+      range: Math.max(2, range),
+      timeoutMs: config?.safety?.toolExecutionTimeoutMs || 35000,
+      abortSignal,
+      maxDistance: config?.safety?.maxNavigationDistance || 250,
+      config,
+    });
+    return;
   }
 
   await navigateWithRecovery(bot, new goals.GoalNear(pos.x, pos.y, pos.z, range), {

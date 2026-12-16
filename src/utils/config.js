@@ -232,12 +232,6 @@ function buildConfig(overrides = {}) {
       level: String(env.LOG_LEVEL || 'info').trim().toLowerCase(),
       dir: path.resolve(process.cwd(), String(env.LOG_DIR || './logs')),
     },
-    dashboard: {
-      enabled: parseBool(env.DASHBOARD_ENABLED, true),
-      port: parseNumber(env.DASHBOARD_PORT, 3001, { min: 1, max: 65535 }),
-      host: String(env.DASHBOARD_HOST || '127.0.0.1').trim(),
-      authToken: String(env.DASHBOARD_AUTH_TOKEN || '').trim(),
-    },
     cli: {
       terminalPrompt: parseBool(env.TERMINAL_PROMPT, true),
     },
@@ -247,7 +241,7 @@ function buildConfig(overrides = {}) {
 }
 
 /**
- * Return a sanitized copy of config safe to send to logs, chat, or web dashboard.
+ * Return a sanitized copy of config safe to send to logs or chat.
  */
 function getPublicConfig(config) {
   return {
@@ -281,12 +275,6 @@ function getPublicConfig(config) {
     learning: { ...config.learning },
     chat: { ...config.chat },
     safety: { ...config.safety },
-    dashboard: {
-      enabled: Boolean(config.dashboard?.enabled),
-      port: config.dashboard?.port,
-      host: config.dashboard?.host,
-      hasAuthToken: Boolean(config.dashboard?.authToken),
-    },
   };
 }
 

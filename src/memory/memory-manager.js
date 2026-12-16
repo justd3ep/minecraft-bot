@@ -2,8 +2,28 @@
 
 const { openDatabase } = require('./database');
 const { isTranscriptLine } = require('../utils/command-history');
+const { normalizeGameMode } = require('../utils/game-mode');
 const fs = require('fs');
 const { AsyncLocalStorage } = require('async_hooks');
+
+const RECENT_TASK_CONTEXT_LIMIT = 5;
+
+const CHAT_NOISE_TASK = /^(?:(?:hi|hey|hello|yo|sup|thanks|thank you)[.!]?|(?:status|where are you|what are you doing|who are you|what'?s up)[?.!]?|\/?(?:status|chat|help|usage))$/i;
+
+/** Chat/status chatter is not a prior command and must not become planning context. */
+function isChatNoiseTask(task) {
+  const text = String(task?.instruction || '').trim();
+  return !text || CHAT_NOISE_TASK.test(text);
+}
+
+/** Legacy rows have no executionContext; infer only when the wording is unambiguous. */
+function instructionImpliesMode(instruction) {
+  const text = String(instruction || '').toLowerCase();
+  if (!text) return null;
+  if (/\b(?:creative|gamemode|setinventoryslot|creative flight|fly to|flying)\b/.test(text)) return 'creative';
+  if (/\b(?:mine|mining|collect|gather|chop|craft|smelt|furnace|farm|hunt|eat|food|health|armor|survive|pickaxe)\b/.test(text)) return 'survival';
+  return null;
+}
 
 function nowIso() {
   return new Date().toISOString();
@@ -1038,11 +1058,23 @@ class MemoryManager {
       .all(this._prefix().length, this._prefix())
       .map((row) => this._row(row));
 
-    const mode = typeof stateSnapshot?.gameMode === 'number'
-      ? ['survival', 'creative', 'adventure', 'spectator'][stateSnapshot.gameMode]
-      : stateSnapshot?.gameMode;
-    const recentTasks = this.getRecentTasks(20)
-      .filter((t) => !stateSnapshot || !t.progress?.executionContext || (t.progress.executionContext.dimension === dimension && t.progress.executionContext.gameMode === mode))
+    const mode = stateSnapshot?.gameMode !== undefined && stateSnapshot?.gameMode !== null
+      ? normalizeGameMode(stateSnapshot.gameMode)
+      : null;
+    const recentTasks = this.getRecentTasks(24)
+      .filter((t) => !isChatNoiseTask(t))
+      .filter((t) => {
+        if (!stateSnapshot) return true;
+        const context = t.progress?.executionContext;
+        if (context) {
+          return context.dimension === dimension && (!mode || normalizeGameMode(context.gameMode) === mode);
+        }
+        // Old rows have no recorded context. Keep them only when their wording is
+        // mode-neutral or matches the current mode.
+        const implied = instructionImpliesMode(t.instruction);
+        return !implied || !mode || implied === mode;
+      })
+      .slice(0, RECENT_TASK_CONTEXT_LIMIT)
       .map((t) => ({
         id: t.id,
         instruction: String(t.instruction || '').slice(0, 180),
@@ -1052,6 +1084,8 @@ class MemoryManager {
         errorMessage: t.errorMessage?.slice?.(0, 160) || t.errorMessage || null,
         lastTool: t.progress?.lastTool || null,
         projectId: t.progress?.projectId || null,
+        gameMode: t.progress?.executionContext?.gameMode || null,
+        dimension: t.progress?.executionContext?.dimension || null,
         site: t.progress?.selectedBuildSite ? Object.fromEntries(['originX', 'originY', 'originZ', 'width', 'length', 'height'].map((k) => [k, t.progress.selectedBuildSite[k]])) : null,
       }));
 

@@ -8,7 +8,8 @@ const { scopeFor } = require('../bot/runtime-context');
 const { activeComponents, pendingComponents, componentBounds, reconcileProject, intentScore, requestedTemplates, isUnbuildableComponent } = require('./project-state');
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex').slice(0, 24);
-const explicitNew = text => /\b(?:new|another|different|second)\s+(?:\w+\s+){0,3}(?:house|home|building|build|project|structure|site|tower|castle|bridge)|\bnew\s+one\b|\bsomewhere\s+else\b|\bstart\s+(?:over|from scratch)\b/i.test(text);
+const leavingProject = text => /\b(?:leave|abandon|drop|forget|skip)\s+(?:this|that|it)\b|\b(?:leave|abandon|drop|forget|skip|stop\s+working\s+on)\s+(?:this|the|that|old|current)?\s*(?:project|build|work|watch\s*tower|house|home|building|tower|castle|bridge|structure)\b/i.test(String(text || ''));
+const explicitNew = text => leavingProject(text) || /\b(?:new|another|different|second|fresh)\s+(?:\w+\s+){0,3}(?:house|home|building|build|project|structure|site|spot|location|place|plot|tower|castle|bridge)|\bnot\s+the\s+old\s+(?:one|build|house|project)\b|\b(?:new\s+one|new\s+style|new\s+vibe|somewhere\s+else|start\s+(?:over|from scratch)|from\s+scratch)\b/i.test(text);
 const resumeRequest = text => !explicitNew(text) && !(/\b(?:mining|farming|hunting|following)\b/i.test(text) && !/\b(?:build|building|house|project)\b/i.test(text)) && /\b(?:resume|continue|restart|finish|complete|carry\s+on|go\s+on|keep\s+building|(?:make|build|finish|complete)\s+the\s+(?:rest|full)|(?:build|building)\b[^.!?]{0,100}\bagain)\b/i.test(text);
 
 class BuildProjects {
@@ -36,9 +37,33 @@ class BuildProjects {
       site: this.bounds(project) || project.site, componentCount: activeComponents(project).length, supersededCount: project.components.length - activeComponents(project).length, components: activeComponents(project).slice(-8).map(c => ({ id: c.id, kind: c.kind, name: c.data.blueprint?.name || c.kind,
         complete: c.complete === true, remainingBlocks: c.result?.remainingBlocks, blockedBy: c.result?.errorCode || null })), updatedAt: project.updatedAt };
   }
+  abandonActive(dimension = null) {
+    const now = new Date().toISOString();
+    if (dimension) {
+      this.db.prepare("UPDATE build_projects SET status = 'abandoned', updated_at = ? WHERE scope = ? AND dimension = ? AND status != 'completed'").run(now, this.scope, dimension);
+    } else {
+      this.db.prepare("UPDATE build_projects SET status = 'abandoned', updated_at = ? WHERE scope = ? AND status != 'completed'").run(now, this.scope);
+    }
+    this.memory?.clearActiveBuildSite?.();
+  }
   findResume(instruction, { dimension, version } = {}) {
     if (explicitNew(instruction)) return null;
-    const candidates = this.recent(20).filter(p => (!dimension || p.dimension === dimension) && (!version || p.version === version) && Number.isFinite(intentScore(p, instruction)));
+    if (/^(?:failed|starting|done|stopped\s+task)\b/i.test(String(instruction || '').trim())) return null;
+    const coordMatches = [...String(instruction || '').matchAll(/(?:^|[^\d-])(-?\d{1,6})\s*,\s*(-?\d{1,4})\s*,\s*(-?\d{1,6})\b|(-?\d{1,6})\s+(-?\d{2,4})\s+(-?\d{1,6})\b/g)];
+    const mentionsExternalCoords = coordMatches.map(m => ({ x: Number(m[1] ?? m[4]), z: Number(m[3] ?? m[6]) })).filter(p => Number.isFinite(p.x) && Number.isFinite(p.z));
+    const matchesProjectCoords = (project) => {
+      if (!mentionsExternalCoords.length) return true;
+      const b = this.bounds(project);
+      if (!b) return false;
+      return mentionsExternalCoords.some(p => p.x >= b.minX - 16 && p.x <= b.maxX + 16 && p.z >= b.minZ - 16 && p.z <= b.maxZ + 16);
+    };
+    const candidates = this.recent(20).filter(p =>
+      p.status !== 'abandoned' &&
+      (!dimension || p.dimension === dimension) &&
+      (!version || p.version === version) &&
+      Number.isFinite(intentScore(p, instruction)) &&
+      matchesProjectCoords(p)
+    );
     let unfinished = candidates.filter(p => p.status !== 'completed');
     if (!unfinished.length && resumeRequest(instruction)) unfinished = candidates;
     if (resumeRequest(instruction)) {
@@ -96,6 +121,7 @@ class BuildProjects {
   update(projectId, componentId, result, task) {
     const project = this.get(projectId); if (!project) return;
     const component = project.components.find(c => c.id === componentId); if (!component) return;
+    if (Array.isArray(result.stateCorrectionAttempts)) component.data.stateCorrectionAttempts = result.stateCorrectionAttempts.slice(0, this.maxBuildBlocks);
     component.complete = result.complete === true || (result.ok === true && result.remainingBlocks === 0 && !result.failedCount);
     component.result = Object.fromEntries(['ok', 'complete', 'status', 'remainingBlocks', 'verifiedCount', 'placed', 'placedCount', 'clearedCount', 'failedCount', 'errorCode', 'error', 'pauseReason'].filter(k => result[k] !== undefined).map(k => [k, result[k]]));
     project.status = task ? 'unfinished' : pendingComponents(project).length === 0 ? 'completed' : 'unfinished'; this.save(project);
@@ -128,4 +154,4 @@ function projectsFor(memory, config) {
   if (memory.projects?.scope !== scopeFor(config)) memory.projects = new BuildProjects(memory, config);
   return memory.projects;
 }
-module.exports = { BuildProjects, projectsFor, scopeFor, resumeRequest, explicitNew };
+module.exports = { BuildProjects, projectsFor, scopeFor, resumeRequest, explicitNew, leavingProject };

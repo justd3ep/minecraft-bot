@@ -15,13 +15,7 @@ const DEFAULT_OBJECTIVE = 'Collect 16 oak logs and return to the starting locati
 
 async function main() {
   const objective = process.argv.slice(2).join(' ').trim() || DEFAULT_OBJECTIVE;
-  const app = await createApplication({
-    ...require('../src/utils/config').defaultConfig,
-    dashboard: {
-      ...require('../src/utils/config').defaultConfig.dashboard,
-      enabled: false,
-    },
-  });
+  const app = await createApplication();
 
   app.logger.info(`Running autonomous objective: "${objective}"`);
 

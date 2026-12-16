@@ -12,7 +12,7 @@ const itemIdentity = item => item ? { name: item.name, type: item.type, metadata
 
 function stateFor(bot) {
   if (!states.has(bot)) {
-    const state = { slot: null, item: null, flying: false };
+    const state = { slot: null, item: null, flying: false, creativeGrantedSlots: new Map() };
     states.set(bot, state);
     const reset = () => {
       if (state.flying) bot.creative?.stopFlying?.();
@@ -74,8 +74,20 @@ async function supplyItem(bot, name, { abortSignal, retain = false, count = 1 } 
   const state = stateFor(bot), slots = bot.inventory?.slots;
   if (!slots) throw error('CREATIVE_UNAVAILABLE', 'Player inventory is unavailable.');
   if (retain || state.slot === null || (slots[state.slot] && !isDeepStrictEqual(itemIdentity(slots[state.slot]), state.itemIdentity))) {
-    state.slot = [...Array.from({ length: 9 }, (_, i) => i + 36), ...Array.from({ length: 27 }, (_, i) => i + 9)]
+    const emptySlot = [...Array.from({ length: 9 }, (_, i) => i + 36), ...Array.from({ length: 27 }, (_, i) => i + 9)]
       .find(slot => !slots[slot]) ?? null;
+    if (emptySlot !== null) {
+      state.slot = emptySlot;
+    } else {
+      // Only recycle a slot that was previously populated by our own Creative grant helper, never player items.
+      const reusable = [...state.creativeGrantedSlots.entries()].find(([slotIdx, grantedName]) => {
+        const cur = slots[slotIdx];
+        if (!cur) return true;
+        if (bot.heldItem && bot.heldItem === cur) return false;
+        return normalizeMinecraftName(cur.name) === grantedName;
+      });
+      state.slot = reusable ? reusable[0] : null;
+    }
   }
   if (state.slot === null) throw error('CREATIVE_INVENTORY_FULL', 'Free one inventory slot for creative building materials.');
   const maxStack = Math.max(1, Number(definition.stackSize) || 64);
@@ -99,6 +111,7 @@ async function supplyItem(bot, name, { abortSignal, retain = false, count = 1 } 
   if (!isCreative(bot)) throw error('GAME_MODE_CHANGED', 'Creative mode ended during material selection.');
   const confirmed = slots[state.slot];
   if (confirmed?.name !== name || confirmed.count < 1) throw error('CREATIVE_ITEM_REJECTED', `Server did not accept creative item ${name}.`);
+  state.creativeGrantedSlots.set(state.slot, name);
   state.item = retain ? null : confirmed;
   state.itemIdentity = retain ? null : itemIdentity(confirmed);
   return confirmed;
@@ -431,7 +444,12 @@ async function reachBuildTarget(bot, target, { referenceBlock, faceVector, abort
       const heightPenalty = Math.abs((p.y - target.y) - 0.5);
       const eyeDist = p.offset(0, bot.entity.eyeHeight ?? 1.62, 0).distanceTo(hitCenter);
       const travelDist = p.distanceTo(bot.entity.position);
-      return heightPenalty * 3.0 + eyeDist * 1.5 + travelDist * 0.35;
+      let enclosedPenalty = 0;
+      for (let dy = 2; dy <= 5; dy++) {
+        const overhead = bot.blockAt?.(p.offset(0, dy, 0));
+        if (overhead && overhead.boundingBox === 'block') { enclosedPenalty = 0.35; break; }
+      }
+      return heightPenalty * 3.0 + eyeDist * 1.5 + travelDist * 0.35 + enclosedPenalty;
     };
     candidates.sort((a, b) => scoreCandidate(a) - scoreCandidate(b));
   } else {

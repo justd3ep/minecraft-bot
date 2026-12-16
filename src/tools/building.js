@@ -3,15 +3,16 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
-const { BlueprintEngine, isReplaceableGroundCover, findReferenceCandidates, stepOutOfBlock, isInsideBotHitbox } = require('../planning/blueprint-engine');
+const { BlueprintEngine, isReplaceableGroundCover, findReferenceCandidates, stepOutOfBlock, isInsideBotHitbox, isFixtureAliasMatch, tryApplySecondaryFixture } = require('../planning/blueprint-engine');
 const { clickWithinReach, checkDoorPlacement, getSupportConstraint, placeBlockSafely, placeWithState, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
 const { executeStructureEdits, expandEditOperations, previewStructureEdits, isStrongArchitecturalBlock } = require('../planning/structure-inspector');
 const { projectsFor } = require('../memory/build-projects');
 const { runBlueprint } = require('../planning/project-runner');
-const { requestedTemplates, ownedZone } = require('../memory/project-state');
+const { requestedTemplates, ownedZone, activeComponents, pendingComponents } = require('../memory/project-state');
+const { createProjectTools } = require('./projects');
 const { loadSchematic } = require('../builder/schematic-library');
 const { findBuildSites } = require('../planning/build-site-planner');
-const { SKILL_GENERATOR_NAMES, listSkillGenerators } = require('../builder/skill-adapter');
+const { SKILL_GENERATOR_NAMES, listSkillGenerators, blockStateToSurvivalItem } = require('../builder/skill-adapter');
 const { summarizeInventory } = require('./inventory');
 const { planUpperFloor } = require('../planning/upper-floor-planner');
 const { verifyAdditions } = require('../planning/addition-verifier');
@@ -20,6 +21,7 @@ const { validateArchitecture } = require('../builder/architecture-validator');
 const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak } = require('../bot/creative');
 const {
   sameOrigin,
+  isRelocationRequested,
   getActiveBuildSite,
   anchorPendingBuildSite,
   recordBuildProgress,
@@ -159,18 +161,20 @@ function createBuildingTools({ config, memoryManager, logger }) {
           z: { type: 'integer' },
           facing: { type: 'string', enum: ['north', 'south', 'east', 'west'], description: 'Optional block facing (for stairs, doors, furnaces, chests).' },
           half: { type: 'string', enum: ['top', 'bottom'], description: 'Optional slab/stair half orientation.' },
+          hanging: { type: 'boolean', description: 'Optional for lanterns: set true to hang from ceiling/fence above.' },
         },
         required: ['blockType', 'x', 'y', 'z'],
         additionalProperties: false,
       },
-      async execute({ blockType, x, y, z, facing, half }, { bot, abortSignal }) {
+      async execute({ blockType, x, y, z, facing, half, hanging }, { bot, abortSignal }) {
         const targetName = normalizeMinecraftName(blockType);
-        const item = await ensureBuildItem(bot, targetName, { abortSignal });
+        const itemKey = blockStateToSurvivalItem(targetName, hanging !== undefined ? { hanging: String(hanging) } : {}).item || targetName;
+        const item = await ensureBuildItem(bot, itemKey, { abortSignal });
         if (!item) {
           return {
             ok: false,
             errorCode: 'MISSING_ITEM',
-            error: `No "${targetName}" found in inventory.`,
+            error: `No "${itemKey}" found in inventory.`,
           };
         }
 
@@ -238,16 +242,23 @@ function createBuildingTools({ config, memoryManager, logger }) {
           }
         }
 
-        const allRefs = findReferenceCandidates(bot, targetPos, half ? { half } : null, targetName);
+        const propHints = {
+          ...(half ? { half } : {}),
+          ...(hanging !== undefined ? { hanging: String(hanging) } : {}),
+        };
+        const allRefs = findReferenceCandidates(bot, targetPos, Object.keys(propHints).length ? propHints : null, targetName);
         if (allRefs.length === 0) {
-          const constraint = getSupportConstraint(targetName);
+          const constraint = getSupportConstraint(targetName, propHints);
           const belowBlk = bot.blockAt(targetPos.offset(0, -1, 0));
+          const aboveBlk = bot.blockAt(targetPos.offset(0, 1, 0));
           return {
             ok: false,
             errorCode: 'NO_REFERENCE_BLOCK',
-            error: constraint.bottomOnly
-              ? `Cannot place ${targetName} at (${x}, ${y}, ${z}) because block below (${x}, ${y - 1}, ${z}) is "${belowBlk?.name || 'air'}" instead of a valid supporting substrate. Place the supporting block (e.g. dirt/sand/solid block) at (${x}, ${y - 1}, ${z}) first.`
-              : `Cannot place block in mid-air at (${x}, ${y}, ${z}) with no adjacent solid block.`,
+            error: constraint.ceilingOnly || constraint.ceilingOrFloorOnly
+              ? `Cannot place ${targetName} at (${x}, ${y}, ${z}): block below (${x}, ${y - 1}, ${z}) is "${belowBlk?.name || 'air'}" and block above (${x}, ${y + 1}, ${z}) is "${aboveBlk?.name || 'air'}". Place a supporting floor below or fence/solid ceiling above first.`
+              : constraint.bottomOnly
+                ? `Cannot place ${targetName} at (${x}, ${y}, ${z}) because block below (${x}, ${y - 1}, ${z}) is "${belowBlk?.name || 'air'}" instead of a valid supporting substrate. Place the supporting block (e.g. dirt/sand/solid block) at (${x}, ${y - 1}, ${z}) first.`
+                : `Cannot place block in mid-air at (${x}, ${y}, ${z}) with no adjacent solid block.`,
           };
         }
         const reachableRefs = allRefs.filter((r) => clickWithinReach(bot, r.referenceBlock, r.faceVector));
@@ -259,13 +270,13 @@ function createBuildingTools({ config, memoryManager, logger }) {
         for (let attemptIdx = 0; attemptIdx < tryRefs.length; attemptIdx++) {
           const activeRef = tryRefs[attemptIdx];
           try {
-            if (effectiveFacing || half) {
+            if (effectiveFacing || half || hanging !== undefined) {
               await placeWithState(
                 bot,
                 activeRef.referenceBlock,
                 activeRef.faceVector,
                 { block: targetName },
-                { ...(effectiveFacing ? { facing: effectiveFacing } : {}), ...(half ? { half } : {}) },
+                { ...(effectiveFacing ? { facing: effectiveFacing } : {}), ...(half ? { half } : {}), ...(hanging !== undefined ? { hanging: String(hanging) } : {}) },
                 activeRef.delta,
                 { abortSignal }
               );
@@ -283,7 +294,11 @@ function createBuildingTools({ config, memoryManager, logger }) {
             await new Promise((r) => setTimeout(r, 90));
             placed = bot.blockAt(targetPos);
           }
-          if (placed?.name === targetName) break;
+          if (placed && isFixtureAliasMatch(placed.name, targetName)) {
+            await tryApplySecondaryFixture(bot, targetPos, targetName, { abortSignal });
+            placed = bot.blockAt(targetPos);
+          }
+          if (placed?.name === targetName || (placed && isFixtureAliasMatch(placed.name, targetName))) break;
           if (placed && placed.boundingBox === 'block' && !isReplaceableGroundCover(placed)) break;
         }
         if (isDoor && bot.blockAt(targetPos.offset(0, 1, 0))?.name !== targetName) {
@@ -294,7 +309,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
         const facingOk = !facing || String(actualProps.facing) === facing;
         const halfOk = !half || String(actualProps.half || actualProps.type) === half;
         const doorComplete = !isDoor || bot.blockAt(targetPos.offset(0, 1, 0))?.name === targetName;
-        const verified = placed?.name === targetName && facingOk && halfOk && doorComplete;
+        const verified = (placed?.name === targetName || isFixtureAliasMatch(placed?.name, targetName)) && facingOk && halfOk && doorComplete;
         return {
           ...(verified
             ? { placedBlock: placed.name, ...(actualProps.facing ? { facing: actualProps.facing } : {}) }
@@ -353,6 +368,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
                 supportBlock: { type: 'string', description: 'For stairs when block ends in "_stairs": optional solid base block under each tread.' },
                 facing: { type: 'string', enum: ['north', 'south', 'east', 'west'], description: 'Optional block facing for op="place" (chests, furnaces, doors, stairs).' },
                 half: { type: 'string', enum: ['top', 'bottom'], description: 'Optional slab/stair half orientation.' },
+                hanging: { type: 'boolean', description: 'Optional for op="place" with lanterns: set true to hang from ceiling/fence above.' },
                 onlyBlocks: {
                   type: 'array',
                   items: { type: 'string' },
@@ -582,21 +598,49 @@ function createBuildingTools({ config, memoryManager, logger }) {
       },
       async execute(args, { bot, task }) {
         const dimension = bot.game?.dimension || 'overworld';
-        const activeSite = getActiveBuildSite({ task, memoryManager, dimension });
+        const explicitRelocate = isRelocationRequested(task?.instruction);
+        const activeSite = explicitRelocate ? null : getActiveBuildSite({ task, memoryManager, dimension });
         const explicitOrigin = args.originX !== undefined && args.originY !== undefined && args.originZ !== undefined
           ? new Vec3(Math.floor(args.originX), Math.floor(args.originY), Math.floor(args.originZ))
           : null;
         const origin = explicitOrigin || (activeSite?.origin ? new Vec3(activeSite.origin.x, activeSite.origin.y, activeSite.origin.z) : resolveOrigin(bot));
         const blueprint = await BlueprintEngine.resolveBlueprint(args, bot.version || '1.21.11');
+        const existingProject = task?.progress?.projectId ? projects?.get(task.progress.projectId) : null;
+        const hadExistingProject = Boolean(existingProject);
         const data = {
           origin: { x: origin.x, y: origin.y, z: origin.z },
           blueprint,
           allowPartial: args.allowPartial === true,
           identity: { origin, blocks: blueprint.blocks, air: blueprint.air || [] },
         };
-        const saved = projects?.register(task, bot, 'blueprint', data);
+        // Inspection is read-only with respect to an unrelated build. Persisting a
+        // blueprint here must never hijack the task's project, otherwise inspecting
+        // an old tower during a new house task locks the house task to the tower.
+        const requestedDesign = requestedTemplates(task?.instruction);
+        const mismatchedRequest = requestedDesign.length > 0 &&
+          !requestedDesign.includes(blueprint.template) &&
+          !['custom', 'schematic'].includes(blueprint.template);
+        const pendingDesign = existingProject
+          ? pendingComponents(existingProject).find(c => ['blueprint', 'schematic'].includes(c.kind))
+          : null;
+        const pendingTemplate = pendingDesign?.data?.blueprint?.template;
+        const mismatchedPending = Boolean(
+          pendingTemplate && blueprint.template &&
+          pendingTemplate !== blueprint.template &&
+          !['custom', 'schematic'].includes(pendingTemplate) &&
+          !['custom', 'schematic'].includes(blueprint.template)
+        );
+        const saved = mismatchedRequest || mismatchedPending
+          ? null
+          : projects?.register(task, bot, 'blueprint', data);
         const allowedProtectionNames = saved?.project.components.filter(c => c.data.blueprint && c.data.origin).map(c => ownedZone(c.data)) || [];
-        const ownZonePrefix = `build_${blueprint.name}_${origin.x}_${origin.y}_${origin.z}`.toLowerCase();
+        const canReuseZone = Boolean(
+          saved ||
+          task?.progress?.resumeExistingProject ||
+          (activeSite && sameOrigin(origin, activeSite.origin)) ||
+          (hadExistingProject && !mismatchedPending)
+        );
+        const ownZonePrefix = canReuseZone ? `build_${blueprint.name}_${origin.x}_${origin.y}_${origin.z}`.toLowerCase() : null;
         const area = BlueprintEngine.inspectBuildArea(bot, origin, blueprint, { memoryManager, ownZonePrefix, allowedProtectionNames });
         const inv = summarizeInventory(bot).counts;
         const materialCheck = BlueprintEngine.checkInventoryMaterials(blueprint, inv, bot);
@@ -694,6 +738,28 @@ function createBuildingTools({ config, memoryManager, logger }) {
         const originValues = [args.originX, args.originY, args.originZ];
         if (originValues.some(v => v !== undefined) && !originValues.every(Number.isInteger)) return { ok: false, complete: false, errorCode: 'INVALID_BUILD_ORIGIN', error: 'Supply all three origin coordinates or select a ground site automatically; partial coordinates cannot be used.' };
         const dimension = bot.game?.dimension || 'overworld';
+        const savedProject = projects?.get(task?.progress?.projectId);
+        const savedBlueprints = savedProject ? activeComponents(savedProject).filter(component => component.kind === 'blueprint') : [];
+        const savedBlueprint = savedBlueprints.find(component => originValues.every(Number.isInteger) && sameOrigin({ x: args.originX, y: args.originY, z: args.originZ }, component.data.origin))
+          || savedBlueprints.find(component => component.id === task?.progress?.activeComponentId)
+          || savedBlueprints.find(component => !component.complete)
+          || savedBlueprints.at(-1);
+        const onlyResumeArguments = Object.keys(args).every(key => ['originX', 'originY', 'originZ', 'allowPartial'].includes(key));
+        if (savedBlueprint && onlyResumeArguments) {
+          const savedOrigin = savedBlueprint.data.origin;
+          if (originValues.every(Number.isInteger) && !sameOrigin({ x: args.originX, y: args.originY, z: args.originZ }, savedOrigin)) {
+            return { ok: false, complete: false, errorCode: 'PROJECT_SITE_LOCKED', error: 'Resume must use the saved project origin; request a new project to build elsewhere.', origin: savedOrigin };
+          }
+          if (typeof args.allowPartial === 'boolean') {
+            savedBlueprint.data.allowPartial = args.allowPartial;
+            projects.save(savedProject);
+          }
+          if (task?.progress && !savedBlueprint.complete) task.progress.activeComponentId = savedBlueprint.id;
+          const continuation = createProjectTools({ config, memoryManager, logger }).find(tool => tool.name === 'continue_project');
+          const result = await continuation.execute({ projectId: savedProject.id }, { bot, task, abortSignal });
+          if (result.complete) recordBuildProgress({ task, memoryManager, dimension, complete: true });
+          return { ...result, origin: savedOrigin };
+        }
         const blueprint = await BlueprintEngine.resolveBlueprint(args, bot.version || '1.21.11');
         const requested = requestedTemplates(task?.instruction);
         if (requested.length && !requested.includes(blueprint.template) && !['custom', 'schematic'].includes(blueprint.template)) {
@@ -705,7 +771,8 @@ function createBuildingTools({ config, memoryManager, logger }) {
           };
         }
 
-        const activeSite = getActiveBuildSite({ task, memoryManager, dimension });
+        const explicitRelocate = isRelocationRequested(task?.instruction);
+        const activeSite = explicitRelocate ? null : getActiveBuildSite({ task, memoryManager, dimension });
         const hasExplicitOrigin =
           args.originX !== undefined && args.originY !== undefined && args.originZ !== undefined;
         const maxBuildBlocks = config?.safety?.maxBuildBlocks || 400;
@@ -796,6 +863,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
           bot
         );
 
+        const hadExistingProject = Boolean(task?.progress?.projectId && projects?.get(task.progress.projectId));
         const data = {
           origin: { x: origin.x, y: origin.y, z: origin.z },
           blueprint,
@@ -803,9 +871,15 @@ function createBuildingTools({ config, memoryManager, logger }) {
           allowFloating: /\b(?:floating|airborne|sky)\b/i.test(task?.instruction || ''),
           identity: { origin, blocks: blueprint.blocks, air: blueprint.air || [] },
         };
-        const saved = projects?.register(task, bot, 'blueprint', data);
-        const allowedProtectionNames = saved?.project.components.filter(c => c.data.blueprint && c.data.origin).map(c => ownedZone(c.data)) || [];
-        const ownZonePrefix = `build_${blueprint.name}_${origin.x}_${origin.y}_${origin.z}`.toLowerCase();
+        const allowedProtectionNames = hadExistingProject
+          ? projects.get(task.progress.projectId).components.filter(c => c.data.blueprint && c.data.origin).map(c => ownedZone(c.data))
+          : [];
+        const canReuseZone = Boolean(
+          task?.progress?.resumeExistingProject ||
+          (activeSite && sameOrigin(origin, activeSite.origin)) ||
+          hadExistingProject
+        );
+        const ownZonePrefix = canReuseZone ? `build_${blueprint.name}_${origin.x}_${origin.y}_${origin.z}`.toLowerCase() : null;
         const area = BlueprintEngine.inspectBuildArea(bot, origin, blueprint, { memoryManager, ownZonePrefix, allowedProtectionNames });
         if (area.protectedConflict) {
           if (activeSite && !activeSite.committed && sameOrigin(origin, activeSite.origin)) {
@@ -816,6 +890,31 @@ function createBuildingTools({ config, memoryManager, logger }) {
             errorCode: 'PROTECTED_AREA_CONFLICT',
             error: `Build area overlaps protected zone: ${area.protectedConflict.reason}`,
           };
+        }
+        if (!canReuseZone && !args.clearArea && blueprint.template !== 'custom' && typeof bot?.blockAt === 'function') {
+          const dims = blueprint.dimensions || { width: 1, height: 1, length: 1 };
+          let existingBuiltCount = 0;
+          let firstBuiltSample = null;
+          for (let dx = 0; dx < dims.width; dx++) {
+            for (let dz = 0; dz < dims.length; dz++) {
+              for (let dy = 0; dy < dims.height; dy++) {
+                const pos = origin.offset(dx, dy, dz);
+                const blk = bot.blockAt(pos);
+                const bName = blk ? normalizeMinecraftName(blk.name) : '';
+                if (bName && isStrongArchitecturalBlock(bName)) {
+                  existingBuiltCount += 1;
+                  if (!firstBuiltSample) firstBuiltSample = `${bName} at (${pos.x}, ${pos.y}, ${pos.z})`;
+                }
+              }
+            }
+          }
+          if (existingBuiltCount >= 8) {
+            return {
+              ok: false,
+              errorCode: 'EXISTING_STRUCTURE_CONFLICT',
+              error: `Target area already contains ${existingBuiltCount} existing built block(s) (first: ${firstBuiltSample}). Pick an unoccupied flat site via find_flat_build_site instead of building over an existing house.`,
+            };
+          }
         }
         if (area.hazardCount > 0) {
           if (activeSite && !activeSite.committed && sameOrigin(origin, activeSite.origin)) {
@@ -828,6 +927,8 @@ function createBuildingTools({ config, memoryManager, logger }) {
             area,
           };
         }
+        const saved = projects?.register(task, bot, 'blueprint', data);
+        const resolvedAllowedNames = saved?.project.components.filter(c => c.data.blueprint && c.data.origin).map(c => ownedZone(c.data)) || allowedProtectionNames;
 
         if (!materialCheck.hasAllMaterials && !args.allowPartial) {
           anchorPendingBuildSite({
@@ -858,7 +959,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
         const result = saved
           ? await runBlueprint(bot, saved.component.data, {
               config, memoryManager, logger, abortSignal,
-              allowedProtectionNames, clearMode, project: saved.project,
+              allowedProtectionNames: resolvedAllowedNames, clearMode, project: saved.project,
               deadlineAt: Math.max(Date.now() + 5000, batchDeadlineAt),
             })
           : await BlueprintEngine.executeBlueprint(bot, origin, blueprint, {
@@ -984,7 +1085,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
       },
       async execute(args, { bot, task, abortSignal }) {
         const dimension = bot.game?.dimension || 'overworld';
-        const activeSite = getActiveBuildSite({ task, memoryManager, dimension });
+        const activeSite = isRelocationRequested(task?.instruction) ? null : getActiveBuildSite({ task, memoryManager, dimension });
         if (activeSite && (activeSite.remainingBlocks === undefined || activeSite.remainingBlocks > 0) && activeSite.origin) {
           return {
             ok: true,

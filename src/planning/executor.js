@@ -190,6 +190,7 @@ class TaskExecutor {
             toolName: toolCall.name,
             args: toolCall.arguments,
             result,
+            task,
           });
         }
         Object.assign(task.progress ||= {}, {
@@ -223,6 +224,8 @@ class TaskExecutor {
           ? this.memoryManager.getRelevantContext({
               query: task.instruction,
               position: snapshot?.position || null,
+              dimension: snapshot?.dimension || bot?.game?.dimension || 'overworld',
+              stateSnapshot: snapshot,
             })
           : null;
 

@@ -460,7 +460,7 @@ class LocalThoughtCache {
       };
     }
     if (intent.kind === 'follow') {
-      const playerName = intent.target || (requestedBy && requestedBy !== 'terminal' && requestedBy !== 'dashboard' ? requestedBy : '');
+      const playerName = intent.target || (requestedBy && requestedBy !== 'terminal' ? requestedBy : '');
       if (!playerName) return null;
       return {
         source: 'deterministic_fast_thought',

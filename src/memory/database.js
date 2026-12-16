@@ -151,6 +151,7 @@ function initializeSchema(db) {
       instruction TEXT NOT NULL DEFAULT '',
       kind TEXT NOT NULL,
       tool_name TEXT NOT NULL,
+      game_mode TEXT NOT NULL DEFAULT 'survival',
       context_key TEXT NOT NULL,
       action_key TEXT NOT NULL,
       args_json TEXT NOT NULL DEFAULT '{}',
@@ -343,6 +344,11 @@ function initializeSchema(db) {
   if (!actionValueCols.includes('last_error')) {
     db.exec("ALTER TABLE brain_action_values ADD COLUMN last_error TEXT NOT NULL DEFAULT ''");
   }
+  const experienceCols = db.prepare('PRAGMA table_info(brain_experiences)').all().map((c) => c.name);
+  if (!experienceCols.includes('game_mode')) {
+    db.exec("ALTER TABLE brain_experiences ADD COLUMN game_mode TEXT NOT NULL DEFAULT 'survival'");
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_brain_experience_mode ON brain_experiences(scope, game_mode, id)');
 }
 
 module.exports = {

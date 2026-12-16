@@ -4,18 +4,24 @@ const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { checkBlockBreakPermission } = require('../utils/safety');
+const { checkMaterialPolicy } = require('../utils/game-mode');
 const { stopPathfinder } = require('../bot/plugins');
 const { equipBestToolForBlock } = require('../tools/mining');
 const { summarizeInventory } = require('../tools/inventory');
 const { matchesBlock } = require('../builder/schematic-library');
+const { blockStateToSurvivalItem } = require('../builder/skill-adapter');
+const { isFixtureAliasMatch, tryApplySecondaryFixture } = require('./blueprint-engine');
 const { isCreative, ensureBuildItem, reachBuildTarget, canReachPlacement, prepareCreativeBreak, listExposedNeighbors, throttleCreativeAction } = require('../bot/creative');
 const { clearCreativeTargets } = require('./creative-clear');
+const { analyzeEnclosure, escapeEnclosure } = require('./enclosure-escape');
 const {
   placeWithState,
   clickWithinReach,
   checkDoorPlacement,
   checkFixtureSupport,
   placeBlockSafely,
+  getSupportConstraint,
+  isCeilingAnchorBlock,
   isHorizontalDirectionalBlock,
   inferDefaultFacing,
   stairSupportBlock,
@@ -68,7 +74,12 @@ const TERRAIN_DEBRIS_BLOCKS = new Set([
 const isTerrainDebris = name => TERRAIN_DEBRIS_BLOCKS.has(name) || /_ore$/.test(name || '') || name === 'ancient_debris';
 
 function matchesEditTarget(actual, target, bot) {
-  if (!matchesBlock(actual, { block: target.block, properties: { ...(target.facing ? { facing: target.facing } : {}), ...(target.half ? { half: target.half } : {}) } })) return false;
+  const props = {
+    ...(target.facing ? { facing: target.facing } : {}),
+    ...(target.half ? { half: target.half } : {}),
+    ...(target.hanging !== undefined ? { hanging: String(target.hanging) } : {}),
+  };
+  if (!matchesBlock(actual, { block: target.block, properties: props })) return false;
   if (bot && target.block.endsWith('_door')) {
     const upper = bot.blockAt(new Vec3(target.x, target.y + 1, target.z));
     if (upper?.name !== target.block || (upper.getProperties?.().half && upper.getProperties().half !== 'upper')) return false;
@@ -1045,6 +1056,7 @@ function expandEditOperations(bot, operations, options = {}) {
       const key = coordKey(x, y, z);
       const explicitFacing = opSpec.facing ? String(opSpec.facing).toLowerCase() : null;
       const explicitHalf = opSpec.half ? String(opSpec.half).toLowerCase() : null;
+      const explicitHanging = typeof opSpec.hanging === 'boolean' ? opSpec.hanging : undefined;
       placeMap.set(key, {
         x,
         y,
@@ -1052,6 +1064,7 @@ function expandEditOperations(bot, operations, options = {}) {
         block,
         ...(explicitFacing ? { facing: explicitFacing } : {}),
         ...(explicitHalf ? { half: explicitHalf } : {}),
+        ...(explicitHanging !== undefined ? { hanging: explicitHanging } : {}),
         replaceExisting: Boolean(opSpec.replaceExisting),
       });
       if (!explicitFacing && isHorizontalDirectionalBlock(block)) {
@@ -1283,7 +1296,37 @@ function findInventoryBlockItem(bot, blockName) {
   return (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === clean) || null;
 }
 
-function findSolidReference(bot, pos, half = null) {
+function findSolidReference(bot, pos, half = null, blockName = null, properties = null) {
+  const support = blockName ? getSupportConstraint(blockName, properties) : { bottomOnly: false };
+  const cleanName = normalizeMinecraftName(blockName || '');
+  if (support.ceilingOnly) {
+    const above = bot.blockAt(pos.offset(0, 1, 0));
+    return above && isCeilingAnchorBlock(above)
+      ? { referenceBlock: above, faceVector: new Vec3(0, -1, 0) }
+      : null;
+  }
+  if (support.ceilingOrFloorOnly) {
+    const below = bot.blockAt(pos.offset(0, -1, 0));
+    if (below && below.boundingBox === 'block') {
+      return { referenceBlock: below, faceVector: new Vec3(0, 1, 0) };
+    }
+    const above = bot.blockAt(pos.offset(0, 1, 0));
+    if (above && isCeilingAnchorBlock(above)) {
+      return { referenceBlock: above, faceVector: new Vec3(0, -1, 0) };
+    }
+    if (cleanName.endsWith('lantern')) return null;
+  }
+  if (support.bottomOnly) {
+    const below = bot.blockAt(pos.offset(0, -1, 0));
+    if (!below) return null;
+    if (support.validBaseBlocks) {
+      return support.validBaseBlocks.has(normalizeMinecraftName(below.name))
+        ? { referenceBlock: below, faceVector: new Vec3(0, 1, 0) }
+        : null;
+    }
+    return below.boundingBox === 'block' ? { referenceBlock: below, faceVector: new Vec3(0, 1, 0) } : null;
+  }
+
   const offsets = half === 'top'
     ? [
         new Vec3(0, 1, 0),
@@ -1391,16 +1434,14 @@ async function executeStructureEdits(
         required[target.block] = (required[target.block] || 0) + 1;
       }
     }
-    const missingMaterials = Object.fromEntries(Object.entries(required)
-      .filter(([name, count]) => (available[name] || 0) < count)
-      .map(([name, count]) => [name, count - (available[name] || 0)]));
-    if (Object.keys(missingMaterials).length > 0) {
+    const materialPolicy = checkMaterialPolicy({ required, available, target: bot });
+    if (!materialPolicy.hasAllMaterials) {
       return {
         ok: false,
         errorCode: 'MISSING_BUILD_MATERIALS',
         error: 'Gather replacement blocks before clearing part of the structure.',
         neededMaterials: required,
-        missingMaterials,
+        missingMaterials: materialPolicy.missing,
         clearedCount: 0,
       };
     }
@@ -1564,33 +1605,24 @@ async function executeStructureEdits(
       continue;
     }
 
-    pendingPlacements.push({ ...target, needsDigFirst: !isAirLike });
-    neededCounts[target.block] = (neededCounts[target.block] || 0) + 1;
+    const resolvedItem = blockStateToSurvivalItem(target.block, target.hanging !== undefined ? { hanging: String(target.hanging) } : {}).item || target.block;
+    pendingPlacements.push({ ...target, item: resolvedItem, needsDigFirst: !isAirLike });
+    neededCounts[resolvedItem] = (neededCounts[resolvedItem] || 0) + 1;
   }
 
   const invCounts = summarizeInventory(bot).counts;
-  const missingMaterials = {};
-  let anyPlaceable = false;
-  for (const [mat, needed] of Object.entries(neededCounts)) {
-    const held = invCounts[mat] || 0;
-    if (isCreative(bot) && bot.creative?.setInventorySlot && bot.registry?.itemsByName?.[mat]) {
-      anyPlaceable = true;
-      continue;
-    }
-    if (held > 0) anyPlaceable = true;
-    if (held < needed) {
-      missingMaterials[mat] = needed - held;
-    }
-  }
+  const materialPolicy = checkMaterialPolicy({ required: neededCounts, available: invCounts, target: bot });
+  const anyPlaceable = materialPolicy.creative ||
+    Object.keys(neededCounts).some((mat) => (invCounts[mat] || 0) > 0);
 
-  if (pendingPlacements.length > 0 && !anyPlaceable) {
+  if (pendingPlacements.length > 0 && !anyPlaceable && materialPolicy.materialsMatter) {
     return {
       ok: false,
       errorCode: 'MISSING_BUILD_MATERIALS',
       error: `Missing building materials in inventory to apply repair placements.`,
       clearedCount,
       neededMaterials: neededCounts,
-      missingMaterials,
+      missingMaterials: materialPolicy.missing,
       alreadyCorrect,
     };
   }
@@ -1600,6 +1632,7 @@ async function executeStructureEdits(
 
   const pending = [...pendingPlacements];
   let placedCount = 0;
+  let midEditEscapes = 0;
   const maxBatchPlacements = config?.safety?.projectBatchPlacements || 512;
   const batchDurationMs = config?.safety?.editBatchDurationMs || 120000;
   const deadline = Date.now() + batchDurationMs;
@@ -1620,7 +1653,8 @@ async function executeStructureEdits(
         const step = pending[i];
         if (sameLayerOnly && step.y !== minY) continue;
         const pos = new Vec3(step.x, step.y, step.z);
-        const ref = findSolidReference(bot, pos, step.half);
+        const stepProps = step.hanging !== undefined ? { hanging: String(step.hanging) } : step.half ? { half: step.half } : null;
+        const ref = findSolidReference(bot, pos, step.half, step.block, stepProps);
         if (!ref) continue;
         const distSq = botPos ? botPos.distanceSquared(pos.offset(0.5, 0.5, 0.5)) : i;
         const blockHeight = isDoorBlock(step.block) ? 2 : 1;
@@ -1665,7 +1699,7 @@ async function executeStructureEdits(
     const targetPos = new Vec3(step.x, step.y, step.z);
     let item;
     try {
-      item = await ensureBuildItem(bot, step.block, { abortSignal });
+      item = await ensureBuildItem(bot, step.item || step.block, { abortSignal });
     } catch (err) {
       placeFailed.push({ ...step, reason: err.message });
       continue;
@@ -1713,7 +1747,8 @@ async function executeStructureEdits(
       continue;
     }
 
-    const ref = findSolidReference(bot, targetPos, step.half);
+    const stepProps = step.hanging !== undefined ? { hanging: String(step.hanging) } : step.half ? { half: step.half } : null;
+    const ref = findSolidReference(bot, targetPos, step.half, step.block, stepProps);
     if (!ref) {
       placeFailed.push({
         x: step.x,
@@ -1738,22 +1773,75 @@ async function executeStructureEdits(
           timeoutMs: Math.min(config?.safety?.toolExecutionTimeoutMs || 15000, remainingMs),
         });
       } catch (err) {
-        placeFailed.push({ ...step, reason: err.message });
-        continue;
+        let recovered = false;
+        if (['BUILD_UNREACHABLE', 'FLIGHT_BLOCKED', 'FLIGHT_NOT_VERIFIED'].includes(err.code) && midEditEscapes < 2 && !abortSignal?.aborted) {
+          if (analyzeEnclosure(bot, { radius: 14, maxCells: 1200, target: targetPos }).enclosed) {
+            midEditEscapes += 1;
+            const esc = await escapeEnclosure(bot, targetPos, {
+              config,
+              memoryManager,
+              logger,
+              abortSignal,
+              closeAfterExit: false,
+              restoreBreach: true,
+            }).catch(() => ({ escaped: false }));
+            if (esc?.escaped) {
+              try {
+                await reachBuildTarget(bot, targetPos, {
+                  ...ref,
+                  blockHeight,
+                  abortSignal,
+                  config,
+                  timeoutMs: Math.min(config?.safety?.toolExecutionTimeoutMs || 15000, Math.max(1000, deadline - Date.now())),
+                });
+                recovered = true;
+              } catch (retryErr) {
+                placeFailed.push({ ...step, reason: retryErr.message });
+              }
+            }
+          }
+        }
+        if (!recovered) {
+          if (placeFailed.at(-1)?.x !== step.x || placeFailed.at(-1)?.y !== step.y || placeFailed.at(-1)?.z !== step.z) {
+            placeFailed.push({ ...step, reason: err.message });
+          }
+          continue;
+        }
       }
     } else if (dist > 3.9 || dist < 1.3 || !clickWithinReach(bot, ref.referenceBlock, ref.faceVector, 3.9)) {
-      let navTimer = null;
-      try {
-        await Promise.race([
-          bot.pathfinder.goto(new goals.GoalNear(step.x, step.y, step.z, 3)),
-          new Promise((_, reject) => {
-            navTimer = setTimeout(() => reject(new Error('Nav timed out')), 4500);
-          }),
-        ]);
-      } catch (_err) {
-        stopPathfinder(bot);
-      } finally {
-        if (navTimer) clearTimeout(navTimer);
+      const runEditNav = async () => {
+        let navTimer = null;
+        try {
+          await Promise.race([
+            bot.pathfinder.goto(new goals.GoalNear(step.x, step.y, step.z, 3)),
+            new Promise((_, reject) => {
+              navTimer = setTimeout(() => reject(new Error('Nav timed out')), 4500);
+            }),
+          ]);
+          return true;
+        } catch (_err) {
+          stopPathfinder(bot);
+          return false;
+        } finally {
+          if (navTimer) clearTimeout(navTimer);
+        }
+      };
+      const navOk = await runEditNav();
+      if (!navOk && midEditEscapes < 2 && Date.now() + 2500 < deadline && !abortSignal?.aborted) {
+        if (analyzeEnclosure(bot, { radius: 14, maxCells: 1200, target: targetPos }).enclosed) {
+          midEditEscapes += 1;
+          const esc = await escapeEnclosure(bot, targetPos, {
+            config,
+            memoryManager,
+            logger,
+            abortSignal,
+            closeAfterExit: false,
+            restoreBreach: true,
+          }).catch(() => ({ escaped: false }));
+          if (esc?.escaped) {
+            await runEditNav();
+          }
+        }
       }
     }
 
@@ -1780,22 +1868,31 @@ async function executeStructureEdits(
       lastActionAt = await throttleCreativeAction(bot, config, lastActionAt, abortSignal);
       const effectiveFacing = step.facing || (isHorizontalDirectionalBlock(step.block) ? inferDefaultFacing(bot, targetPos, step.block) : null);
       const effectiveHalf = step.half || null;
+      const effectiveProps = {
+        ...(effectiveFacing ? { facing: effectiveFacing } : {}),
+        ...(effectiveHalf ? { half: effectiveHalf } : {}),
+        ...(step.hanging !== undefined ? { hanging: String(step.hanging) } : {}),
+      };
       await placeWithState(
           bot,
           ref.referenceBlock,
           ref.faceVector,
           step,
-          { ...(effectiveFacing ? { facing: effectiveFacing } : {}), ...(effectiveHalf ? { half: effectiveHalf } : {}) },
+          effectiveProps,
           { abortSignal }
         );
       let actual = bot.blockAt(targetPos);
+      if (isFixtureAliasMatch(actual?.name, step.block)) {
+        await tryApplySecondaryFixture(bot, targetPos, step.block, { abortSignal });
+        actual = bot.blockAt(targetPos);
+      }
       if (step.block.endsWith('_door') && !matchesEditTarget(actual, step, bot)) {
         await new Promise(resolve => setTimeout(resolve, 80));
         actual = bot.blockAt(targetPos);
       }
       const actualProps = actual?.getProperties?.() || {};
       const facingMismatch = step.facing && String(actualProps.facing) !== String(step.facing);
-      if (!matchesEditTarget(actual, step, bot)) {
+      if (!matchesEditTarget(actual, step, bot) && !(isFixtureAliasMatch(actual?.name, step.block) && isCreative(bot))) {
         placeFailed.push({
           x: step.x,
           y: step.y,
@@ -1810,6 +1907,30 @@ async function executeStructureEdits(
       placedCount += 1;
     } catch (placeErr) {
       placeFailed.push({ x: step.x, y: step.y, z: step.z, block: step.block, reason: placeErr.message });
+    }
+  }
+
+  if (!batchPaused && placeFailed.length === 0 && clearFailed.length === 0 && placedCount > 0 && !abortSignal?.aborted && Date.now() + 3000 < deadline) {
+    const minEditX = placeTargets.reduce((m, p) => Math.min(m, p.x), Infinity);
+    const maxEditX = placeTargets.reduce((m, p) => Math.max(m, p.x), -Infinity);
+    const minEditZ = placeTargets.reduce((m, p) => Math.min(m, p.z), Infinity);
+    const maxEditZ = placeTargets.reduce((m, p) => Math.max(m, p.z), -Infinity);
+    const cur = bot.entity?.position?.floored?.();
+    if (
+      cur &&
+      cur.x >= minEditX - 1 && cur.x <= maxEditX + 1 &&
+      cur.z >= minEditZ - 1 && cur.z <= maxEditZ + 1 &&
+      analyzeEnclosure(bot, { radius: 16, maxCells: 1800 }).enclosed
+    ) {
+      const exitTarget = new Vec3(minEditX - 3, cur.y, Math.round((minEditZ + maxEditZ) / 2));
+      await escapeEnclosure(bot, exitTarget, {
+        config,
+        memoryManager,
+        logger,
+        abortSignal,
+        closeAfterExit: true,
+        restoreBreach: true,
+      }).catch(() => {});
     }
   }
 
@@ -1844,7 +1965,8 @@ async function executeStructureEdits(
   const desired = new Map(placeTargets.map(p => [coordKey(p.x, p.y, p.z), p]));
   let remainingBlocks = 0;
   for (const target of placeTargets) {
-    if (!matchesEditTarget(bot.blockAt(new Vec3(target.x, target.y, target.z)), target, bot)) {
+    const liveFinal = bot.blockAt(new Vec3(target.x, target.y, target.z));
+    if (!matchesEditTarget(liveFinal, target, bot) && !(isFixtureAliasMatch(liveFinal?.name, target.block) && isCreative(bot))) {
       remainingBlocks++;
       if (!batchPaused && !placeFailed.some(p => p.x === target.x && p.y === target.y && p.z === target.z)) placeFailed.push({ ...target, reason: 'Final world recheck did not match the requested block/state.' });
     }
@@ -1887,7 +2009,7 @@ async function executeStructureEdits(
     remainingBlocks,
     changeCount: changes.length,
     failedCount: clearFailed.length + placeFailed.length,
-    missingMaterials,
+    missingMaterials: materialPolicy.missing,
     failedSample: [...clearFailed, ...placeFailed].slice(0, 6),
     ...(stairVerification.checked ? { stairVerification } : {}),
     warnings,

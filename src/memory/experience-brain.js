@@ -10,9 +10,11 @@ const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObject
 const { VoyagerLearner } = require('./voyager-learner');
 const { LocalThoughtCache } = require('../brain/local-thought-cache');
 const { scopeFor, liveContext, sameContext } = require('../bot/runtime-context');
+const { getModeProfile, normalizeGameMode } = require('../utils/game-mode');
 
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
 const STOP_WORDS = new Set(['the', 'and', 'this', 'that', 'with', 'from', 'then', 'please', 'now', 'again', 'into', 'your']);
+const RESOURCE_GATHERING_TOOLS = new Set(['collect_blocks', 'mine_block', 'excavate_pattern', 'hunt_food', 'farm']);
 function tokens(text) {
   const lower = String(text || '').toLowerCase();
   return [...new Set(`${lower} ${lower.replace(/_/g, ' ')}`.split(/[^a-z_]+/).flatMap(word => {
@@ -44,6 +46,15 @@ function contextFor(state, critical = 5) {
   return [state.dimension, Math.floor(state.position.x / 16), Math.floor(state.position.z / 16), health,
     state.food < 10 ? 'hungry' : 'fed', state.hostiles.length ? 'hostiles' : 'clear', tier,
     (state.armor || []).filter(Boolean).join(',') || 'unarmored', state.offHand || 'empty-offhand', `mode:${state.gameMode || 'unknown'}`].join('|');
+}
+
+function taskGameMode(task, fallback = null) {
+  return normalizeGameMode(
+    task?.progress?.executionContext?.gameMode ??
+    task?._startSnapshot?.gameMode ??
+    task?.gameMode ??
+    fallback
+  );
 }
 
 /** Persistent, observational tabular Q-learning. It never trains the remote LLM
@@ -165,7 +176,11 @@ class ExperienceBrain extends EventEmitter {
     const attributed = this._attribution();
     if (attributed && healthLoss) attributed.healthLoss += healthLoss;
     const critical = this.config.safety?.criticalHealthThreshold ?? 5;
-    const reward = healthLoss ? -100 * healthLoss - (before.health > critical && after.health <= critical ? 1000 : 0) : 0;
+    const profile = getModeProfile(before.gameMode);
+    const reward = healthLoss
+      ? -profile.reward.healthLossPerPoint * healthLoss -
+        (before.health > critical && after.health <= critical ? profile.reward.criticalHealthPenalty : 0)
+      : 0;
     this._record({ kind: healthLoss ? 'health_loss' : 'inventory_change', toolName: attributed?.name || 'idle',
       actionKey: attributed?.actionKey || 'idle', contextKey: attributed?.contextKey || contextFor(before, critical),
       task: attributed?.task || this.getTask(), args: attributed?.args || {}, before, after, reward, healthLoss,
@@ -180,6 +195,7 @@ class ExperienceBrain extends EventEmitter {
     this.observeState(bot);
     let state = captureLearningState(bot) || this.lastState;
     const attributed = this._attribution();
+    const profile = getModeProfile(state?.gameMode || this.lastState?.gameMode);
     // A death notification can arrive before the final zero-health packet.
     if (state?.health > 0) {
       const terminal = { ...state, health: 0 };
@@ -187,7 +203,8 @@ class ExperienceBrain extends EventEmitter {
       this._record({ kind: 'health_loss', toolName: attributed?.name || 'idle', actionKey: attributed?.actionKey || 'idle',
         contextKey: attributed?.contextKey || contextFor(state), task: attributed?.task || this.getTask(),
         target: attributed?.target || '', args: attributed?.args || {}, before: state, after: terminal,
-        reward: -100 * state.health - (state.health > (this.config.safety?.criticalHealthThreshold ?? 5) ? 1000 : 0),
+        reward: -profile.reward.healthLossPerPoint * state.health -
+          (state.health > (this.config.safety?.criticalHealthThreshold ?? 5) ? profile.reward.criticalHealthPenalty : 0),
         healthLoss: state.health, outcome: { terminalHealthConfirmedByDeath: true } });
       state = terminal;
       this.lastState = terminal;
@@ -196,7 +213,7 @@ class ExperienceBrain extends EventEmitter {
     if (attributed) attributed.deaths++;
     this._record({ kind: 'death', toolName: attributed?.name || 'idle', actionKey: attributed?.actionKey || 'idle',
       contextKey: attributed?.contextKey || contextFor(state), task: attributed?.task || this.getTask(),
-      args: attributed?.args || {}, before: state, after: state, reward: -10000, deaths: 1,
+      args: attributed?.args || {}, before: state, after: state, reward: profile.reward.deathPenalty, deaths: 1,
       target: attributed?.target || '',
       outcome: { deadly: true, attribution: 'observed association, not proof of cause' } });
   }
@@ -235,9 +252,13 @@ class ExperienceBrain extends EventEmitter {
     const diamondOre = /(?:^|_)diamond_ore$/.test(result?.minedBlock || result?.blockType || token.args.blockType || '');
     const mined = result?.minedCount || (result?.ok && result?.minedBlock ? 1 : 0);
     const gain = Math.max(0, (after?.inventory.diamond || 0) - (token.before?.inventory.diamond || 0));
+    const profile = getModeProfile(after?.gameMode || token.before?.gameMode || token.executionContext?.gameMode);
     // Transfers, pickups, wrappers, and claimed mining without an inventory gain
     // cannot mint reward. Mining credit is capped by verified harvested ore.
-    const diamonds = !wrapper && mining && diamondOre ? Math.min(gain, Math.max(0, mined) * 4) : 0;
+    // Creative mode has infinite resources, so resource gain is never rewarded.
+    const diamonds = profile.resourceGatheringUseful && !wrapper && mining && diamondOre
+      ? Math.min(gain, Math.max(0, mined) * 4)
+      : 0;
     const harmless = !token.healthLoss && !token.deaths;
     const moved = after?.position && token.before?.position &&
       Math.hypot(after.position.x - token.before.position.x, after.position.y - token.before.position.y, after.position.z - token.before.position.z) >= 1;
@@ -246,13 +267,16 @@ class ExperienceBrain extends EventEmitter {
       result.crafted || result.smelted || result.ate || result.arrivedAt || result.verification?.complete ||
       result.equipped || result.unequipped || result.deposited || result.withdrawn || moved);
     const transfer = ['retrieve_items', 'store_items', 'drop_items', 'collect_items'].includes(token.name);
+    const ignoreCreativeGathering = !profile.resourceGatheringUseful && RESOURCE_GATHERING_TOOLS.has(token.name);
+    const countsAsProgress = Boolean(verifiedProgress) && !transfer && !ignoreCreativeGathering;
     const controlError = ['CANCELLED', 'BOT_NOT_SPAWNED'].includes(result?.errorCode);
-    const reward = wrapper || controlError ? 0 : !harmless ? 0 : result?.ok === false ? -2
-      : Math.min(25, diamonds * 10) + (verifiedProgress && !transfer ? 1 : 0);
+    const reward = wrapper || controlError ? 0 : !harmless ? 0 : result?.ok === false ? profile.reward.failedActionPenalty
+      : Math.min(profile.reward.diamondCap, diamonds * profile.reward.diamondUnit) +
+        (countsAsProgress ? profile.reward.progressReward : 0);
     const id = this._record({ eventKey: `action:${this.sessionId}:${token.id}`, kind: wrapper ? 'wrapper' : 'action',
       toolName: token.name, actionKey: token.actionKey, contextKey: token.contextKey, target: token.target,
       task: token.task, args: token.args, before: token.before, after, reward, diamonds,
-      isAction: !wrapper, safeSuccess: !wrapper && harmless && Boolean(verifiedProgress),
+      isAction: !wrapper, safeSuccess: !wrapper && harmless && countsAsProgress,
       outcome: { ...this._clean(result || {}), observedHealthLoss: token.healthLoss, observedDeaths: token.deaths },
       updatePolicy: !wrapper && !controlError,
     });
@@ -271,8 +295,11 @@ class ExperienceBrain extends EventEmitter {
     const actionKey = event.actionKey || event.toolName;
     const eventKey = event.eventKey || `${this.sessionId}:${++this.sequence}`;
     const instruction = this._clean(String(task.instruction || ''));
+    const gameMode = event.gameMode
+      ? normalizeGameMode(event.gameMode)
+      : taskGameMode(task, event.before?.gameMode || event.after?.gameMode || null);
     const data = { event_key: eventKey, scope: this.scope, session_id: this.sessionId, task_id: task.id || null,
-      instruction, kind: event.kind, tool_name: event.toolName, context_key: contextKey, action_key: actionKey,
+      instruction, kind: event.kind, tool_name: event.toolName, game_mode: gameMode, context_key: contextKey, action_key: actionKey,
       args_json: JSON.stringify(this._clean(event.args || {})), before_json: JSON.stringify(event.before || {}),
       after_json: JSON.stringify(event.after || {}), outcome_json: JSON.stringify(this._clean(event.outcome || {})),
       reward: event.reward || 0, diamonds: event.diamonds || 0, health_loss: event.healthLoss || 0,
@@ -280,8 +307,8 @@ class ExperienceBrain extends EventEmitter {
     const insert = this.db.transaction(() => {
       const metrics = this.getStats();
       const inserted = this.db.prepare(`INSERT OR IGNORE INTO brain_experiences
-        (event_key,scope,scope_index,session_id,task_id,instruction,kind,tool_name,context_key,action_key,args_json,before_json,after_json,outcome_json,reward,diamonds,health_loss,deaths,is_action,safe_success,created_at)
-        VALUES (@event_key,@scope,@scope_index,@session_id,@task_id,@instruction,@kind,@tool_name,@context_key,@action_key,@args_json,@before_json,@after_json,@outcome_json,@reward,@diamonds,@health_loss,@deaths,@is_action,@safe_success,@created_at)`)
+        (event_key,scope,scope_index,session_id,task_id,instruction,kind,tool_name,game_mode,context_key,action_key,args_json,before_json,after_json,outcome_json,reward,diamonds,health_loss,deaths,is_action,safe_success,created_at)
+        VALUES (@event_key,@scope,@scope_index,@session_id,@task_id,@instruction,@kind,@tool_name,@game_mode,@context_key,@action_key,@args_json,@before_json,@after_json,@outcome_json,@reward,@diamonds,@health_loss,@deaths,@is_action,@safe_success,@created_at)`)
         .run({ ...data, scope_index: metrics.events + 1 });
       if (!inserted.changes) return null;
       this.db.prepare(`UPDATE brain_metrics SET events=events+1, actions=actions+@is_action,
@@ -374,7 +401,12 @@ class ExperienceBrain extends EventEmitter {
     const healthLoss = events.reduce((sum, e) => sum + e.health_loss, 0), deaths = events.reduce((sum, e) => sum + e.deaths, 0);
     const gameplay = Boolean(getTaskStructureObjective(task)) || isGameplayObjective(task.instruction);
     const verified = gameplay && task.status === 'completed' && !getStructureCompletionIssue(task) && actions.some(e => e.safe_success) && task.progress?.review?.verified !== 'warning';
-    const bonus = verified && !healthLoss && !deaths ? 5 : gameplay && task.status === 'failed' && actions.length && !healthLoss && !deaths ? -5 : 0;
+    const profile = getModeProfile(taskGameMode(task));
+    const bonus = verified && !healthLoss && !deaths
+      ? profile.reward.verifiedTaskBonus
+      : gameplay && task.status === 'failed' && actions.length && !healthLoss && !deaths
+        ? profile.reward.failedTaskPenalty
+        : 0;
     const episodeReturn = events.reduce((sum, e) => sum + e.reward, 0) + bonus;
     const parsedActions = actions.map(e => ({ e, out: JSON.parse(e.outcome_json || '{}') }));
     const steps = parsedActions
@@ -434,11 +466,19 @@ class ExperienceBrain extends EventEmitter {
     return this.localThoughts.listThoughts(limit);
   }
 
-  getStats() {
-    const base = this.db.prepare('SELECT * FROM brain_metrics WHERE scope=?').get(this.scope) ||
-      { events: 0, actions: 0, safe_actions: 0, diamonds: 0, health_lost: 0, deaths: 0, total_reward: 0 };
+  getStats(gameMode = null) {
+    const selectedMode = gameMode !== null && gameMode !== undefined ? normalizeGameMode(gameMode) : null;
+    const base = selectedMode
+      ? this.db.prepare(`SELECT COUNT(*) AS events, COALESCE(SUM(is_action),0) AS actions,
+          COALESCE(SUM(safe_success*is_action),0) AS safe_actions, COALESCE(SUM(diamonds),0) AS diamonds,
+          COALESCE(SUM(health_loss),0) AS health_lost, COALESCE(SUM(deaths),0) AS deaths,
+          COALESCE(SUM(reward),0) AS total_reward
+        FROM brain_experiences WHERE scope=? AND game_mode=?`).get(this.scope, selectedMode)
+      : this.db.prepare('SELECT * FROM brain_metrics WHERE scope=?').get(this.scope) ||
+        { events: 0, actions: 0, safe_actions: 0, diamonds: 0, health_lost: 0, deaths: 0, total_reward: 0 };
     return {
       ...base,
+      ...(selectedMode ? { game_mode: selectedMode } : {}),
       ...(this.smartBrain ? { smartBrain: this.smartBrain.getCompactSummary() } : {}),
       ...(this.voyager?.enabled ? { voyager: this.voyager.getStats() } : {}),
       ...(this.localThoughts?.isEnabled() ? { localThoughts: this.localThoughts.getStats() } : {}),
@@ -463,7 +503,15 @@ class ExperienceBrain extends EventEmitter {
       FROM brain_action_values WHERE scope=? AND skill_path IS NOT NULL ORDER BY last_seen_at DESC LIMIT ?`).all(this.scope, limit);
   }
 
-  getLearningCurve(limit = 20) {
+  getLearningCurve(limit = 20, { gameMode = null } = {}) {
+    const selectedMode = gameMode !== null && gameMode !== undefined ? normalizeGameMode(gameMode) : null;
+    if (selectedMode) {
+      return this.db.prepare(`SELECT CAST((scope_index-1)/50 AS INTEGER)+1 AS batch,COUNT(*) AS experiences,
+        SUM(is_action) AS actions,SUM(safe_success*is_action) AS safe_actions,SUM(reward) AS reward,
+        SUM(diamonds) AS diamonds,SUM(health_loss) AS health_lost,SUM(deaths) AS deaths
+        FROM brain_experiences WHERE scope=? AND game_mode=? GROUP BY batch ORDER BY batch DESC LIMIT ?`)
+        .all(this.scope, selectedMode, limit).reverse();
+    }
     return this.db.prepare(`SELECT CAST((scope_index-1)/50 AS INTEGER)+1 AS batch,COUNT(*) AS experiences,
       SUM(is_action) AS actions,SUM(safe_success*is_action) AS safe_actions,SUM(reward) AS reward,
       SUM(diamonds) AS diamonds,SUM(health_loss) AS health_lost,SUM(deaths) AS deaths
@@ -502,10 +550,9 @@ class ExperienceBrain extends EventEmitter {
       (!mode || row.context_key.endsWith(`|mode:${mode}`)) &&
       !(row.tool_name === 'workflow' && row.safe_successes === 0 && row.failures === 0 && row.health_lost === 0 && row.deaths === 0)
     );
-    const lessons = filtered.sort((a, b) => score(b) - score(a)).slice(0, limit).map(row => ({
-      tool: row.tool_name, target: row.target, q: Math.round(row.q_value * 100) / 100, observations: row.visits,
-      safeSuccesses: row.safe_successes, failures: row.failures, healthLost: row.health_lost, deaths: row.deaths,
-      recommendation: row.deaths || row.health_lost
+    const profile = getModeProfile(mode || 'survival');
+    const lessons = filtered.sort((a, b) => score(b) - score(a)).slice(0, limit).map(row => {
+      const recommendation = row.deaths || row.health_lost
         ? 'caution: harm observed; use safer alternatives'
         : row.safe_successes >= 3 && row.q_value > 0
           ? 'repeated safe success'
@@ -515,14 +562,21 @@ class ExperienceBrain extends EventEmitter {
               ? 'tentative evidence'
               : row.last_error
                 ? `caution: ${row.last_error}`
-                : 'caution: failed prerequisite or unverified',
-      ...(row.last_error ? { lastError: row.last_error } : {}),
-      context: row.context_key, example: row.instruction.slice(0, 160), skillPath: row.skill_path,
-      exampleWorkflow: (JSON.parse(row.args_json).steps || []).slice(0, 8).map(step => ({ tool: step.tool, ok: step.ok,
-        ...(step.errorCode ? { errorCode: step.errorCode } : {}),
-        args: Object.fromEntries(Object.entries(step.args || {}).filter(([key]) =>
-          ['blockType', 'itemName', 'filename', 'template', 'count', 'width', 'length', 'height', 'material', 'pattern', 'destination', 'mode'].includes(key))) })),
-    }));
+                : 'caution: failed prerequisite or unverified';
+      return {
+        tool: row.tool_name, target: row.target, q: Math.round(row.q_value * 100) / 100, observations: row.visits,
+        safeSuccesses: row.safe_successes, failures: row.failures, healthLost: row.health_lost, deaths: row.deaths,
+        recommendation: profile.creative && RESOURCE_GATHERING_TOOLS.has(row.tool_name)
+          ? 'creative mode: unlimited materials; reward building/verification progress instead'
+          : recommendation,
+        ...(row.last_error ? { lastError: row.last_error } : {}),
+        context: row.context_key, example: row.instruction.slice(0, 160), skillPath: row.skill_path,
+        exampleWorkflow: (JSON.parse(row.args_json).steps || []).slice(0, 8).map(step => ({ tool: step.tool, ok: step.ok,
+          ...(step.errorCode ? { errorCode: step.errorCode } : {}),
+          args: Object.fromEntries(Object.entries(step.args || {}).filter(([key]) =>
+            ['blockType', 'itemName', 'filename', 'template', 'count', 'width', 'length', 'height', 'material', 'pattern', 'destination', 'mode'].includes(key))) })),
+      };
+    });
     const hazards = position ? this.db.prepare(`SELECT tool_name,cell_x,cell_z,health_lost,deaths FROM brain_hazards
       WHERE scope=? AND dimension=? AND cell_x BETWEEN ? AND ? AND cell_z BETWEEN ? AND ? AND (health_lost>0 OR deaths>0)
       ORDER BY deaths DESC,health_lost DESC LIMIT 3`).all(this.scope, dimension, Math.floor(position.x / 16) - 1,
@@ -532,7 +586,11 @@ class ExperienceBrain extends EventEmitter {
       : null;
     return {
       mode: 'observational tabular Q-learning (CPU) + SmartBrainLib + Voyager',
-      safetyPriority: 'Health loss/death outweigh diamonds. Follow the current objective; never farm reward via transfers or risky experiments.',
+      gameMode: profile.mode,
+      materialsMatter: profile.materialsMatter,
+      safetyPriority: profile.materialsMatter
+        ? 'Health loss/death outweigh diamonds. Follow the current objective; never farm reward via transfers or risky experiments.'
+        : 'Creative mode: materials are unlimited and resource gain is not progress; verify placement/construction instead.',
       ...(this.smartBrain ? { smartBrain: this.smartBrain.getCompactSummary() } : {}),
       ...(voyagerCtx ? { voyager: voyagerCtx } : {}),
       lessons,

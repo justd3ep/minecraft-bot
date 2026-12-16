@@ -7,6 +7,7 @@ const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
 const { isCreative, flyTo, flyNear } = require('../bot/creative');
 const { runWithMovementLock } = require('../planning/movement-arbiter');
+const { escapeEnclosure } = require('../planning/enclosure-escape');
 
 const botExploreMemory = new WeakMap();
 const botFollowCleanup = new WeakMap();
@@ -19,33 +20,55 @@ function stopFollowMonitor(bot) {
   }
 }
 
-function attachFollowMonitor(bot, player, distance, config) {
+function attachFollowMonitor(bot, player, distance, config, { memoryManager = null, logger = null } = {}) {
   stopFollowMonitor(bot);
   if (!bot || typeof bot.on !== 'function') return;
 
   const activatedDoors = new Set();
   let lastNoPathAt = 0;
+  let lastEscapeAt = 0;
   let flyingFallback = false;
+  let escaping = false;
 
   const tryRecoverContinuousFollow = async (reason) => {
     if (!player?.entity?.position || !bot.entity?.position) return;
     await tryOpenAdjacentClosedDoor(bot, activatedDoors);
-    if (reason !== 'noPath' || !isCreative(bot) || flyingFallback) return;
+    if (reason !== 'noPath') return;
     const now = Date.now();
-    if (now - lastNoPathAt < 3500) return;
-    if (bot.entity.position.distanceTo(player.entity.position) <= Math.max(distance + 1.5, 3)) return;
-    lastNoPathAt = now;
-    flyingFallback = true;
-    try {
-      await flyNear(bot, player.entity.position, {
-        range: Math.max(distance, 2),
-        timeoutMs: Math.min(12000, config.safety.toolExecutionTimeoutMs),
-        maxDistance: config.safety.maxNavigationDistance,
-      });
-    } catch (_err) {
-      // Pathfinder remains active if flight cannot land cleanly
-    } finally {
-      flyingFallback = false;
+    if (isCreative(bot) && !flyingFallback && now - lastNoPathAt >= 3500) {
+      if (bot.entity.position.distanceTo(player.entity.position) <= Math.max(distance + 1.5, 3)) return;
+      lastNoPathAt = now;
+      flyingFallback = true;
+      try {
+        await flyNear(bot, player.entity.position, {
+          range: Math.max(distance, 2),
+          timeoutMs: Math.min(12000, config.safety.toolExecutionTimeoutMs),
+          maxDistance: config.safety.maxNavigationDistance,
+        });
+        return;
+      } catch (_err) {
+        // Fall through to enclosure escape if boxed in
+      } finally {
+        flyingFallback = false;
+      }
+    }
+    if (!escaping && now - lastEscapeAt >= 5000) {
+      lastEscapeAt = now;
+      escaping = true;
+      try {
+        const res = await escapeEnclosure(bot, player.entity.position, {
+          config,
+          memoryManager,
+          logger,
+        });
+        if (res.escaped) {
+          bot.pathfinder?.setGoal?.(new goals.GoalFollow(player.entity, distance), true);
+        }
+      } catch (_err) {
+        // Best-effort follow monitor recovery
+      } finally {
+        escaping = false;
+      }
     }
   };
 
@@ -240,7 +263,11 @@ async function _navigateWithRecoveryInner(bot, goal, { timeoutMs = 35000, abortS
   });
 }
 
-async function moveCreativeSafely(bot, target, { range = 1.5, timeoutMs = 25000, abortSignal = null, maxDistance = 250 } = {}) {
+async function moveCreativeSafely(
+  bot,
+  target,
+  { range = 1.5, timeoutMs = 25000, abortSignal = null, maxDistance = 250, config = null, memoryManager = null, logger = null } = {}
+) {
   const base = target.offset ? target : new Vec3(target.x, target.y, target.z);
   let lastErr = null;
   try {
@@ -266,7 +293,8 @@ async function moveCreativeSafely(bot, target, { range = 1.5, timeoutMs = 25000,
       lastErr = err;
     }
   }
-  if (typeof bot.pathfinder?.goto === 'function') {
+  await tryOpenAdjacentClosedDoor(bot, new Set());
+  if (typeof bot.pathfinder?.setGoal === 'function' && typeof bot.pathfinder?.isMoving === 'function') {
     try {
       await navigateWithRecovery(bot, new goals.GoalNear(base.x, base.y, base.z, Math.max(1, range)), {
         timeoutMs: Math.min(10000, timeoutMs),
@@ -274,13 +302,20 @@ async function moveCreativeSafely(bot, target, { range = 1.5, timeoutMs = 25000,
       });
       return;
     } catch (_navErr) {
-      // Throw original flight blocker below
+      // Fall through to enclosure escape below
+    }
+  }
+  if (!abortSignal?.aborted) {
+    const escaped = await escapeEnclosure(bot, base, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
+    if (escaped?.escaped) {
+      await flyNear(bot, base, { range, timeoutMs, abortSignal, maxDistance });
+      return;
     }
   }
   throw lastErr;
 }
 
-async function travelToPosition(bot, target, { arriveRange = 3, config = {}, abortSignal = null, label = 'destination' } = {}) {
+async function travelToPosition(bot, target, { arriveRange = 3, config = {}, memoryManager = null, logger = null, abortSignal = null, label = 'destination' } = {}) {
   const startPos = bot.entity.position.clone();
   const totalDist = startPos.distanceTo(target);
   const maxTotalDist = Math.max(250, (config?.safety?.maxNavigationDistance || 250) * 4);
@@ -298,6 +333,9 @@ async function travelToPosition(bot, target, { arriveRange = 3, config = {}, abo
       abortSignal,
       timeoutMs: config?.safety?.toolExecutionTimeoutMs || 25000,
       maxDistance: maxTotalDist,
+      config,
+      memoryManager,
+      logger,
     });
     return { ok: true, legsCompleted: 1 };
   }
@@ -306,6 +344,7 @@ async function travelToPosition(bot, target, { arriveRange = 3, config = {}, abo
   const legSize = 40;
   const perLegTimeout = Math.min(config?.safety?.toolExecutionTimeoutMs || 35000, 22000);
   let legsCompleted = 0;
+  let escapeUsed = false;
 
   for (let leg = 0; leg < 20; leg++) {
     if (abortSignal?.aborted) {
@@ -320,10 +359,27 @@ async function travelToPosition(bot, target, { arriveRange = 3, config = {}, abo
       if (!safety.allowed) {
         return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
       }
-      await navigateWithRecovery(bot, new goals.GoalNear(target.x, target.y, target.z, Math.min(arriveRange, 3)), {
-        timeoutMs: perLegTimeout,
-        abortSignal,
-      });
+      try {
+        await navigateWithRecovery(bot, new goals.GoalNear(target.x, target.y, target.z, Math.min(arriveRange, 3)), {
+          timeoutMs: perLegTimeout,
+          abortSignal,
+        });
+      } catch (err) {
+        if (!escapeUsed && ['NO_PATH', 'BOT_STUCK'].includes(err.code) && !abortSignal?.aborted) {
+          escapeUsed = true;
+          const res = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
+          if (res?.escaped) {
+            await navigateWithRecovery(bot, new goals.GoalNear(target.x, target.y, target.z, Math.min(arriveRange, 3)), {
+              timeoutMs: perLegTimeout,
+              abortSignal,
+            });
+          } else {
+            throw err;
+          }
+        } else {
+          throw err;
+        }
+      }
       legsCompleted += 1;
       break;
     }
@@ -355,6 +411,14 @@ async function travelToPosition(bot, target, { arriveRange = 3, config = {}, abo
         if (err.code === 'CANCELLED') throw err;
       }
     }
+    if (!moved && !escapeUsed && lastErr && ['NO_PATH', 'BOT_STUCK'].includes(lastErr.code) && !abortSignal?.aborted) {
+      escapeUsed = true;
+      const res = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
+      if (res?.escaped) {
+        leg -= 1;
+        continue;
+      }
+    }
     if (!moved) {
       if (lastErr) throw lastErr;
       return {
@@ -368,7 +432,7 @@ async function travelToPosition(bot, target, { arriveRange = 3, config = {}, abo
   return { ok: true, legsCompleted };
 }
 
-function createMovementTools({ config, memoryManager }) {
+function createMovementTools({ config, memoryManager, logger } = {}) {
   return [
     {
       name: 'move_to',
@@ -408,12 +472,25 @@ function createMovementTools({ config, memoryManager }) {
             timeoutMs: config.safety.toolExecutionTimeoutMs,
             abortSignal,
             maxDistance: config.safety.maxNavigationDistance,
+            config,
+            memoryManager,
+            logger,
           });
         } else {
-          await navigateWithRecovery(bot, goal, {
-            timeoutMs: config.safety.toolExecutionTimeoutMs,
-            abortSignal,
-          });
+          try {
+            await navigateWithRecovery(bot, goal, {
+              timeoutMs: config.safety.toolExecutionTimeoutMs,
+              abortSignal,
+            });
+          } catch (err) {
+            if (!['NO_PATH', 'BOT_STUCK'].includes(err.code) || abortSignal?.aborted) throw err;
+            const res = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
+            if (!res?.escaped) throw err;
+            await navigateWithRecovery(bot, goal, {
+              timeoutMs: config.safety.toolExecutionTimeoutMs,
+              abortSignal,
+            });
+          }
         }
 
         const pos = bot.entity.position;
@@ -474,19 +551,40 @@ function createMovementTools({ config, memoryManager }) {
               abortSignal,
             });
           } catch (navErr) {
-            if (!isCreative(bot) || abortSignal?.aborted || navErr?.code === 'CANCELLED') {
+            if (abortSignal?.aborted || navErr?.code === 'CANCELLED') {
               throw navErr;
             }
-            await tryOpenAdjacentClosedDoor(bot, new Set());
-            try {
-              await flyNear(bot, target, {
-                range: Math.max(distance, 2),
+            if (!isCreative(bot)) {
+              if (!['NO_PATH', 'BOT_STUCK'].includes(navErr?.code)) throw navErr;
+              const esc = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
+              if (!esc?.escaped) throw navErr;
+              await navigateWithRecovery(bot, goal, {
                 timeoutMs: config.safety.toolExecutionTimeoutMs,
                 abortSignal,
-                maxDistance: config.safety.maxNavigationDistance,
               });
-            } catch (_flightErr) {
-              throw navErr;
+            } else {
+              await tryOpenAdjacentClosedDoor(bot, new Set());
+              try {
+                await flyNear(bot, target, {
+                  range: Math.max(distance, 2),
+                  timeoutMs: config.safety.toolExecutionTimeoutMs,
+                  abortSignal,
+                  maxDistance: config.safety.maxNavigationDistance,
+                });
+              } catch (_flightErr) {
+                const esc = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
+                if (!esc?.escaped) throw navErr;
+                try {
+                  await flyNear(bot, target, {
+                    range: Math.max(distance, 2),
+                    timeoutMs: config.safety.toolExecutionTimeoutMs,
+                    abortSignal,
+                    maxDistance: config.safety.maxNavigationDistance,
+                  });
+                } catch (_retryFlightErr) {
+                  throw navErr;
+                }
+              }
             }
           }
           return {
@@ -498,7 +596,7 @@ function createMovementTools({ config, memoryManager }) {
 
         await tryOpenAdjacentClosedDoor(bot, new Set());
         bot.pathfinder.setGoal(new goals.GoalFollow(player.entity, distance), true);
-        attachFollowMonitor(bot, player, distance, config);
+        attachFollowMonitor(bot, player, distance, config, { memoryManager, logger });
         return {
           ok: true,
           mode: 'following',
@@ -856,6 +954,8 @@ function createMovementTools({ config, memoryManager }) {
         const travel = await travelToPosition(bot, target, {
           arriveRange: 3,
           config,
+          memoryManager,
+          logger,
           abortSignal,
           label: loc.name || locationName,
         });
@@ -934,10 +1034,33 @@ function createMovementTools({ config, memoryManager }) {
           return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
         }
 
-        await navigateWithRecovery(bot, new goals.GoalNear(bestSurface.x, bestSurface.y, bestSurface.z, 1.5), {
-          timeoutMs: config.safety.toolExecutionTimeoutMs,
-          abortSignal,
-        });
+        if (isCreative(bot)) {
+          await moveCreativeSafely(bot, bestSurface, {
+            range: 1.5,
+            timeoutMs: config.safety.toolExecutionTimeoutMs,
+            abortSignal,
+            maxDistance: config.safety.maxNavigationDistance,
+            config,
+            memoryManager,
+            logger,
+          });
+        } else {
+          const surfaceGoal = new goals.GoalNear(bestSurface.x, bestSurface.y, bestSurface.z, 1.5);
+          try {
+            await navigateWithRecovery(bot, surfaceGoal, {
+              timeoutMs: config.safety.toolExecutionTimeoutMs,
+              abortSignal,
+            });
+          } catch (err) {
+            if (!['NO_PATH', 'BOT_STUCK'].includes(err.code) || abortSignal?.aborted) throw err;
+            const esc = await escapeEnclosure(bot, bestSurface, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
+            if (!esc?.escaped) throw err;
+            await navigateWithRecovery(bot, surfaceGoal, {
+              timeoutMs: config.safety.toolExecutionTimeoutMs,
+              abortSignal,
+            });
+          }
+        }
 
         const pos = bot.entity.position;
         return {
@@ -957,5 +1080,6 @@ function createMovementTools({ config, memoryManager }) {
 module.exports = {
   createMovementTools,
   navigateWithRecovery,
+  moveCreativeSafely,
   travelToPosition,
 };

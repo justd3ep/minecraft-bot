@@ -6,9 +6,11 @@ const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
 const { SKILL_GENERATOR_NAMES, generateSkillBlueprint } = require('../builder/skill-adapter');
 const { matchesBlock, parseProperties } = require('../builder/schematic-library');
-const { placementGoal, visibleReference, orderBuildBlocks, sleep: buildSleep, placeWithState, placeBlockSafely, isInteractiveBlock, snapshotBlock, clickWithinReach, getSupportConstraint, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
+const { placementGoal, visibleReference, orderBuildBlocks, sleep: buildSleep, placeWithState, placeBlockSafely, isInteractiveBlock, snapshotBlock, clickWithinReach, getSupportConstraint, isCeilingAnchorBlock, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
 const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak, throttleCreativeAction } = require('../bot/creative');
 const { checkBlockBreakPermission, isNaturalTerrainBlock } = require('../utils/safety');
+const { checkMaterialPolicy } = require('../utils/game-mode');
+const { analyzeEnclosure, escapeEnclosure } = require('./enclosure-escape');
 
 const REPLACEABLE_FOLIAGE = new Set([
   'short_grass',
@@ -344,22 +346,16 @@ class BlueprintEngine {
    */
   static checkInventoryMaterials(blueprint, inventoryMap, bot = null) {
     const { totalBlocks, materials } = BlueprintEngine.calculateMaterialRequirements(blueprint);
-    const missing = {};
-    const available = {};
-    for (const [mat, needed] of Object.entries(materials)) {
-      const held = inventoryMap[mat] || 0;
-      available[mat] = held;
-      if (held < needed && !(isCreative(bot) && bot.creative?.setInventorySlot && bot.registry?.itemsByName?.[mat])) {
-        missing[mat] = needed - held;
-      }
-    }
+    const policy = checkMaterialPolicy({ required: materials, available: inventoryMap || {}, target: bot });
     return {
-      hasAllMaterials: Object.keys(missing).length === 0,
+      hasAllMaterials: policy.hasAllMaterials,
       totalBlocks,
       required: materials,
-      available,
-      missing,
-      source: isCreative(bot) ? 'creative_inventory' : 'survival_inventory',
+      available: policy.available,
+      missing: policy.missing,
+      source: policy.source,
+      mode: policy.mode,
+      materialsMatter: policy.materialsMatter,
     };
   }
 
@@ -483,6 +479,7 @@ class BlueprintEngine {
     const changes = [];
     let pauseReason = null;
     let attempts = 0;
+    let midBuildEscapes = 0;
     let lastPlacementAt = 0;
     const delayMs = config?.safety?.buildPlacementDelayMs ?? 0;
     const defaultDeadline = Date.now() + (config?.safety?.buildBatchDurationMs ?? 150000);
@@ -546,7 +543,7 @@ class BlueprintEngine {
           for (let index = 0; index < pending.length && !supported; index++) {
             const step = pending[index].step;
             const properties = step.properties || parseProperties(step.rawBlockState);
-            if (getSupportConstraint(step.block, properties).bottomOnly) continue;
+            if (getSupportConstraint(step.block, properties).bottomOnly || getSupportConstraint(step.block, properties).ceilingOnly) continue;
             const pos = start.offset(step.dx, step.dy, step.dz);
             const scaffold = findTemporarySupport(bot, pos, properties);
             if (!scaffold || Date.now() + 2000 >= deadline || abortSignal?.aborted) continue;
@@ -696,6 +693,12 @@ class BlueprintEngine {
         continue;
       }
       if (!existing) { failed.push({ pos: targetPos, block: step.block, reason: 'Chunk not loaded' }); pauseReason = 'CHUNK_NOT_LOADED'; break; }
+      if (existing.name === step.block) {
+        failed.push({ pos: targetPos, block: step.block, expected: step.properties || parseProperties(step.rawBlockState),
+          actual: snapshotBlock(existing), reason: 'Existing block has the wrong state; keep building independent cells and correct this saved target once.' });
+        pauseReason ||= 'PLACEMENT_NOT_VERIFIED';
+        continue;
+      }
 
       // Skip replacing non-air solid blocks unless replaceable ground cover or unprotected natural terrain in Creative.
       const clearableTerrain =
@@ -710,6 +713,11 @@ class BlueprintEngine {
         !clearableTerrain &&
         !['water', 'air', 'cave_air', 'void_air'].includes(existing.name)
       ) {
+        if (isFixtureAliasMatch(existing.name, step.block)) {
+          await tryApplySecondaryFixture(bot, targetPos, step.block, { abortSignal });
+          alreadyCorrect++;
+          continue;
+        }
         if (!deferOrFail('POSITION_OCCUPIED', `Occupied by ${existing.name}`)) continue;
         break;
       }
@@ -750,13 +758,47 @@ class BlueprintEngine {
             pauseReason = 'BATCH_LIMIT';
             break;
           }
-          if (['BUILD_UNREACHABLE', 'FLIGHT_BLOCKED', 'FLIGHT_NOT_VERIFIED', 'FLIGHT_TIMEOUT'].includes(err.code)) {
-            deferOrFail(err.code, err.message);
-            continue;
+          if (['BUILD_UNREACHABLE', 'FLIGHT_BLOCKED', 'FLIGHT_NOT_VERIFIED'].includes(err.code) && midBuildEscapes < 2 && !abortSignal?.aborted) {
+            const checkEnc = analyzeEnclosure(bot, { radius: 14, maxCells: 1200, target: targetPos });
+            if (checkEnc.enclosed) {
+              midBuildEscapes += 1;
+              const esc = await escapeEnclosure(bot, targetPos, {
+                config,
+                memoryManager,
+                logger,
+                abortSignal,
+                closeAfterExit: false,
+                restoreBreach: true,
+              }).catch(() => ({ escaped: false }));
+              if (esc?.escaped) {
+                try {
+                  await reachBuildTarget(bot, targetPos, { ...preRef, abortSignal, config, placementGoal: goal, deadlineAt: deadline });
+                } catch (retryErr) {
+                  if (['BUILD_UNREACHABLE', 'FLIGHT_BLOCKED', 'FLIGHT_NOT_VERIFIED', 'FLIGHT_TIMEOUT'].includes(retryErr.code)) {
+                    deferOrFail(retryErr.code, retryErr.message);
+                    continue;
+                  }
+                  failed.push({ pos: targetPos, block: step.block, reason: retryErr.message });
+                  pauseReason = retryErr.code || 'BUILD_UNREACHABLE';
+                  break;
+                }
+              } else {
+                deferOrFail(err.code, err.message);
+                continue;
+              }
+            } else {
+              deferOrFail(err.code, err.message);
+              continue;
+            }
+          } else {
+            if (['BUILD_UNREACHABLE', 'FLIGHT_BLOCKED', 'FLIGHT_NOT_VERIFIED', 'FLIGHT_TIMEOUT'].includes(err.code)) {
+              deferOrFail(err.code, err.message);
+              continue;
+            }
+            failed.push({ pos: targetPos, block: step.block, reason: err.message });
+            pauseReason = err.code || 'BUILD_UNREACHABLE';
+            break;
           }
-          failed.push({ pos: targetPos, block: step.block, reason: err.message });
-          pauseReason = err.code || 'BUILD_UNREACHABLE';
-          break;
         }
       } else if (bot.pathfinder?.goto && (dist > 4.2 || dist < 1.3 || !withinPreReach)) {
         const navTimeoutMs = Math.min(remainingBeforeNav, dist > 12 ? Math.min(18000, Math.round(dist * 350)) : 4500);
@@ -765,18 +807,40 @@ class BlueprintEngine {
           pauseReason = 'BATCH_LIMIT';
           break;
         }
-        let navTimer = null;
-        try {
-          await Promise.race([
-            bot.pathfinder.goto(goal || new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2)),
-            new Promise((_, reject) => {
-              navTimer = setTimeout(() => reject(new Error('Build step nav timed out')), navTimeoutMs);
-            }),
-          ]);
-        } catch (_navErr) {
-          stopPathfinder(bot);
-        } finally {
-          if (navTimer) clearTimeout(navTimer);
+        const runNavAttempt = async () => {
+          let navTimer = null;
+          try {
+            await Promise.race([
+              bot.pathfinder.goto(goal || new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2)),
+              new Promise((_, reject) => {
+                navTimer = setTimeout(() => reject(new Error('Build step nav timed out')), navTimeoutMs);
+              }),
+            ]);
+            return true;
+          } catch (_navErr) {
+            stopPathfinder(bot);
+            return false;
+          } finally {
+            if (navTimer) clearTimeout(navTimer);
+          }
+        };
+        const navOk = await runNavAttempt();
+        if (!navOk && midBuildEscapes < 2 && Date.now() + 2500 < deadline && !abortSignal?.aborted) {
+          const checkEnc = analyzeEnclosure(bot, { radius: 14, maxCells: 1200, target: targetPos });
+          if (checkEnc.enclosed) {
+            midBuildEscapes += 1;
+            const esc = await escapeEnclosure(bot, targetPos, {
+              config,
+              memoryManager,
+              logger,
+              abortSignal,
+              closeAfterExit: false,
+              restoreBreach: true,
+            }).catch(() => ({ escaped: false }));
+            if (esc?.escaped && Date.now() + 1000 < deadline) {
+              await runNavAttempt();
+            }
+          }
         }
         if (Date.now() >= deadline) {
           pending.unshift(entry);
@@ -849,6 +913,11 @@ class BlueprintEngine {
           let placementError;
           const live = bot.blockAt(targetPos);
           if (matchesBlock(live, step, { ignoreProperties: survivalBestEffort, placement: true })) { placed++; break; }
+          if (live && isFixtureAliasMatch(live.name, step.block)) {
+            await tryApplySecondaryFixture(bot, targetPos, step.block, { abortSignal });
+            placed++;
+            break;
+          }
           if (!live || (!['air', 'cave_air', 'void_air'].includes(live.name) && !isReplaceableGroundCover(live))) {
             throw new Error(`Target occupied by ${live?.name || 'unloaded'} during retry`);
           }
@@ -867,9 +936,14 @@ class BlueprintEngine {
           try { await placeWithState(bot, activeRef.referenceBlock, activeRef.faceVector, step, effectiveProperties, activeRef.delta, { abortSignal }); }
           catch (err) { placementError = err; }
           lastPlacementAt = Date.now();
-          const actual = bot.blockAt(targetPos);
+          let actual = bot.blockAt(targetPos);
           if (actual && actual.name !== before?.name) changes.push({ position: { x: targetPos.x, y: targetPos.y, z: targetPos.z }, before, after: snapshotBlock(actual) });
+          if (isFixtureAliasMatch(actual?.name, step.block)) {
+            await tryApplySecondaryFixture(bot, targetPos, step.block, { abortSignal });
+            actual = bot.blockAt(targetPos);
+          }
           if (matchesBlock(actual, step, { ignoreProperties: survivalBestEffort, placement: true })) { placed++; break; }
+          if (actual && isFixtureAliasMatch(actual.name, step.block) && (survivalBestEffort || isCreative(bot))) { placed++; break; }
           if (actual && !['air', 'cave_air', 'void_air'].includes(actual.name) && !isReplaceableGroundCover(actual)) {
             const stateErr = new Error('Placed block or state differs from blueprint; stopped without replace loop');
             stateErr.doNotDefer = true;
@@ -882,7 +956,7 @@ class BlueprintEngine {
         if (err.doNotDefer) {
           failed.push({ pos: targetPos, block: step.block, expected: { ...properties }, actual: snapshotBlock(bot.blockAt(targetPos)), reason: err.message });
           pauseReason = 'PLACEMENT_NOT_VERIFIED';
-          break;
+          continue;
         }
         if (!deferOrFail('PLACEMENT_NOT_VERIFIED', err.message, { expected: { ...properties }, actual: snapshotBlock(bot.blockAt(targetPos)) })) continue;
         break;
@@ -894,12 +968,38 @@ class BlueprintEngine {
       await buildSleep(100, abortSignal);
     }
 
+    // If finishing this build trapped the bot inside an enclosed room/interior, exit cleanly outside before verification.
+    if (placed > 0 && pending.length === 0 && failed.length === 0 && !abortSignal?.aborted && Date.now() + 3000 < deadline) {
+      const dims = blueprint.dimensions || _computeBounds(blueprint.blocks);
+      const cur = bot.entity?.position?.floored?.();
+      if (
+        cur &&
+        cur.x >= start.x && cur.x <= start.x + dims.width - 1 &&
+        cur.z >= start.z && cur.z <= start.z + dims.length - 1 &&
+        analyzeEnclosure(bot, { radius: 16, maxCells: 1800 }).enclosed
+      ) {
+        const exitTarget = new Vec3(start.x - 2, cur.y, Math.floor(start.z + dims.length / 2));
+        await escapeEnclosure(bot, exitTarget, {
+          config,
+          memoryManager,
+          logger,
+          abortSignal,
+          closeAfterExit: true,
+          restoreBreach: true,
+        }).catch(() => {});
+      }
+    }
+
     // Verify placed blocks & register structure protection
     let verifiedCount = 0;
     for (const step of ordered) {
       const targetPos = start.offset(step.dx, step.dy, step.dz);
-      const blk = bot.blockAt(targetPos);
-      if (matchesBlock(blk, step, { ignoreProperties: survivalBestEffort })) {
+      let blk = bot.blockAt(targetPos);
+      if (blk && isFixtureAliasMatch(blk.name, step.block)) {
+        await tryApplySecondaryFixture(bot, targetPos, step.block, { abortSignal });
+        blk = bot.blockAt(targetPos);
+      }
+      if (matchesBlock(blk, step, { ignoreProperties: survivalBestEffort }) || (isFixtureAliasMatch(blk?.name, step.block) && (survivalBestEffort || isCreative(bot)))) {
         verifiedCount += 1;
       } else if (!pending.length && failed.length < 5 && !survivalBestEffort && matchesBlock(blk, step, { placement: true })) {
         failed.push({
@@ -928,7 +1028,9 @@ class BlueprintEngine {
     }
 
     const complete = failed.length === 0 && verifiedCount === ordered.length;
-    const inProgress = !failed.length && pauseReason === 'BATCH_LIMIT';
+    // A time/placement budget pauses the batch even when a deferred cell also
+    // needs attention. Independent pending cells can still advance next batch.
+    const inProgress = !complete && pending.length > 0 && pauseReason === 'BATCH_LIMIT';
     if (complete && memoryManager) {
       memoryManager.saveConstructedStructure?.({
         name: `build_${blueprint.name}_${start.x}_${start.y}_${start.z}`.toLowerCase(),
@@ -1109,7 +1211,7 @@ class BlueprintEngine {
     bot,
     origin,
     mismatches,
-    { config, memoryManager, logger, abortSignal, maxCorrections = 40, deadlineAt = null, survivalBestEffort = false, skipKeys = null } = {}
+    { config, memoryManager, logger, abortSignal, maxCorrections = 40, deadlineAt = null, survivalBestEffort = false, skipKeys = null, allowedProtectionNames = [] } = {}
   ) {
     const CONTROLLABLE_STATE_KEYS = new Set([
       'facing', 'half', 'axis', 'type', 'open', 'part', 'face', 'hanging', 'orientation', 'rotation', 'layers',
@@ -1236,9 +1338,14 @@ class BlueprintEngine {
 
       const anchorBlock = bot.blockAt(anchorPos);
       if (anchorBlock && !['air', 'cave_air', 'void_air'].includes(anchorBlock.name)) {
+        const permissionConfig = { ...config, safety: { allowBlockBreaking: true, ...config?.safety } };
+        if (!checkBlockBreakPermission(bot, anchorBlock, permissionConfig, memoryManager, { allowedProtectionNames }).allowed) {
+          remaining.push(issue);
+          continue;
+        }
         try {
           if (isCreative(bot)) {
-            await reachBuildTarget(bot, anchorPos, { abortSignal, config });
+            await reachBuildTarget(bot, anchorPos, { abortSignal, config, deadlineAt });
           } else if (bot.pathfinder?.goto && bot.entity.position.distanceTo(anchorPos) > 4.2) {
             await Promise.race([
               bot.pathfinder.goto(new goals.GoalNear(anchorPos.x, anchorPos.y, anchorPos.z, 2)),
@@ -1257,14 +1364,14 @@ class BlueprintEngine {
 
       const anchorProps = anchorCell.properties || parseProperties(anchorCell.rawBlockState);
       const goal = placementGoal(bot, anchorPos, anchorProps, anchorCell.block);
-      const ref = (goal && visibleReference(bot, goal)) || findReferenceBlock(bot, anchorPos, anchorProps);
+      const ref = (goal && visibleReference(bot, goal, anchorCell.block, anchorProps)) || findReferenceBlock(bot, anchorPos, anchorProps, anchorCell.block);
       if (!ref) {
         remaining.push(issue);
         continue;
       }
       if (isCreative(bot)) {
         try {
-          await reachBuildTarget(bot, anchorPos, { ...ref, abortSignal, config });
+          await reachBuildTarget(bot, anchorPos, { ...ref, abortSignal, config, deadlineAt });
         } catch (_err) {
           remaining.push(issue);
           continue;
@@ -1277,7 +1384,7 @@ class BlueprintEngine {
       try {
         await bot.equip(item, 'hand');
         const beforePlace = snapshotBlock(bot.blockAt(anchorPos));
-        await placeWithState(bot, ref.referenceBlock, ref.faceVector, anchorCell, anchorProps, ref.delta);
+        await placeWithState(bot, ref.referenceBlock, ref.faceVector, anchorCell, anchorProps, ref.delta, { abortSignal });
         const after = bot.blockAt(targetPos);
         const afterAnchor = bot.blockAt(anchorPos);
         if (afterAnchor && afterAnchor.name !== beforePlace?.name) {
@@ -1394,8 +1501,66 @@ async function stepOutOfBlock(bot, targetPos, { abortSignal = null, deadlineAt =
   return !isInsideBotHitbox(bot, targetPos);
 }
 
+function isFixtureAliasMatch(actualName, expectedBlock) {
+  const cleanActual = normalizeMinecraftName(actualName || '');
+  const cleanExpected = normalizeMinecraftName(expectedBlock || '');
+  if (!cleanActual || !cleanExpected || cleanActual === cleanExpected) return false;
+  if (cleanExpected.startsWith('potted_') && cleanActual === 'flower_pot') return true;
+  if (/^(?:water|lava|powder_snow)_cauldron$/.test(cleanExpected) && cleanActual === 'cauldron') return true;
+  return false;
+}
+
+async function tryApplySecondaryFixture(bot, targetPos, expectedBlock, { abortSignal } = {}) {
+  const cleanExpected = normalizeMinecraftName(expectedBlock || '');
+  if (!cleanExpected || !bot?.blockAt || typeof bot.activateBlock !== 'function') return false;
+  const live = bot.blockAt(targetPos);
+  const liveName = normalizeMinecraftName(live?.name || '');
+  let secondaryItem = null;
+  if (cleanExpected.startsWith('potted_') && liveName === 'flower_pot') {
+    secondaryItem = cleanExpected.slice('potted_'.length);
+  } else if (/^(?:water|lava|powder_snow)_cauldron$/.test(cleanExpected) && liveName === 'cauldron') {
+    secondaryItem = cleanExpected.replace('_cauldron', '_bucket');
+  }
+  if (!secondaryItem) return false;
+
+  let item = findBlockItemInInventory(bot, secondaryItem);
+  if (!item && isCreative(bot)) {
+    item = await ensureBuildItem(bot, secondaryItem, { abortSignal }).catch(() => null);
+  }
+  if (!item) return false;
+  try {
+    await bot.equip(item, 'hand');
+    await bot.activateBlock(live);
+    return normalizeMinecraftName(bot.blockAt(targetPos)?.name || '') === cleanExpected;
+  } catch (_err) {
+    return false;
+  }
+}
+
 function findReferenceCandidates(bot, targetPos, properties = null, blockName = null) {
   const support = getSupportConstraint(blockName, properties);
+  const cleanName = normalizeMinecraftName(blockName || '');
+  if (support.ceilingOnly) {
+    const above = bot.blockAt(targetPos.offset(0, 1, 0));
+    if (above && isCeilingAnchorBlock(above)) {
+      return [{ referenceBlock: above, faceVector: new Vec3(0, -1, 0) }];
+    }
+    return [];
+  }
+  if (support.ceilingOrFloorOnly) {
+    const candidates = [];
+    const below = bot.blockAt(targetPos.offset(0, -1, 0));
+    if (below && below.boundingBox === 'block') {
+      candidates.push({ referenceBlock: below, faceVector: new Vec3(0, 1, 0) });
+    }
+    const above = bot.blockAt(targetPos.offset(0, 1, 0));
+    if (above && isCeilingAnchorBlock(above)) {
+      candidates.push({ referenceBlock: above, faceVector: new Vec3(0, -1, 0) });
+    }
+    if (cleanName.endsWith('lantern') || candidates.length > 0) {
+      return candidates;
+    }
+  }
   if (support.bottomOnly) {
     const belowPos = targetPos.offset(0, -1, 0);
     const below = bot.blockAt(belowPos);
@@ -1473,4 +1638,6 @@ module.exports = {
   findReferenceCandidates,
   stepOutOfBlock,
   isInsideBotHitbox,
+  isFixtureAliasMatch,
+  tryApplySecondaryFixture,
 };

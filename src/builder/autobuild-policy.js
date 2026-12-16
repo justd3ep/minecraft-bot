@@ -19,6 +19,7 @@ const HORIZONTAL_DIRECTIONAL_EXACT = new Set([
   'smoker', 'barrel', 'loom', 'stonecutter', 'lectern', 'grindstone',
   'bell', 'observer', 'dispenser', 'dropper', 'piston', 'sticky_piston',
   'carved_pumpkin', 'jack_o_lantern', 'beehive', 'bee_nest', 'repeater', 'comparator',
+  'campfire', 'soul_campfire',
 ]);
 
 function isHorizontalDirectionalBlock(blockName) {
@@ -214,9 +215,12 @@ async function placeBlockSafely(bot, reference, face, { options = null, usePlace
 function getSupportConstraint(blockName, properties = {}) {
   const clean = String(blockName || '').replace(/^minecraft:/, '').replace(/\[.*\]$/, '').toLowerCase();
   if (!clean) return { bottomOnly: false, validBaseBlocks: null, phase: 0 };
-  if (/(^|_)chain$/.test(clean) || (clean === 'lantern' && String(properties?.hanging) === 'true') ||
-      (clean === 'soul_lantern' && String(properties?.hanging) === 'true')) {
-    return { bottomOnly: false, validBaseBlocks: null, phase: 100 };
+  const isLantern = clean === 'lantern' || clean === 'soul_lantern' || clean === 'copper_lantern';
+  if (/(^|_)chain$/.test(clean) || (isLantern && String(properties?.hanging) === 'true')) {
+    return { bottomOnly: false, ceilingOnly: isLantern, ceilingOrFloorOnly: !isLantern, validBaseBlocks: null, phase: 100 };
+  }
+  if (isLantern && properties?.hanging === undefined) {
+    return { bottomOnly: false, ceilingOnly: false, ceilingOrFloorOnly: true, validBaseBlocks: null, phase: 95 };
   }
   if (clean === 'sugar_cane') {
     return { bottomOnly: true, validBaseBlocks: SUGAR_CANE_SUBSTRATES, phase: 92 };
@@ -232,15 +236,23 @@ function getSupportConstraint(blockName, properties = {}) {
   }
   if (
     FLOOR_ONLY_FIXTURES.has(clean) ||
+    clean.startsWith('potted_') ||
     clean.endsWith('_door') ||
     clean.endsWith('_bed') ||
     clean.endsWith('_carpet') ||
     clean.endsWith('_pressure_plate') ||
-    ((clean === 'lantern' || clean === 'soul_lantern') && String(properties?.hanging) !== 'true')
+    (isLantern && String(properties?.hanging) === 'false')
   ) {
     return { bottomOnly: true, validBaseBlocks: null, phase: 90 };
   }
   return { bottomOnly: false, validBaseBlocks: null, phase: 0 };
+}
+
+function isCeilingAnchorBlock(block) {
+  if (!block) return false;
+  if (block.boundingBox === 'block') return true;
+  const name = String(block.name || '').replace(/^minecraft:/, '').toLowerCase();
+  return /_(?:fence|slab|wall|stairs)$|^chain$/.test(name);
 }
 
 // Offsets point from the destination to the support. Mineflayer clicks the
@@ -251,6 +263,8 @@ function placementGoal(bot, target, props, block) {
   const support = getSupportConstraint(block, props);
   const faces = [new Vec3(0,-1,0), new Vec3(0,1,0), new Vec3(1,0,0),
     new Vec3(-1,0,0), new Vec3(0,0,1), new Vec3(0,0,-1)].filter(dir => {
+    if (support.ceilingOnly) return dir.y === 1;
+    if (support.ceilingOrFloorOnly) return dir.y === -1 || dir.y === 1;
     if (support.bottomOnly || block.endsWith('_door') || block.endsWith('_bed')) return dir.y === -1;
     if (props.axis && /_(log|wood|stem|hyphae|pillar)$/.test(block)) return !!dir[props.axis];
     if (half === 'top' && dir.y < 0) return false;
@@ -280,7 +294,8 @@ function visibleReference(bot, goal, blockName = null, properties = {}) {
     const baseName = String(referenceBlock.name || '').replace(/^minecraft:/, '').toLowerCase();
     if (!support.validBaseBlocks.has(baseName)) return null;
   } else if (referenceBlock.boundingBox === 'empty') {
-    return null;
+    const allowedCeiling = (support.ceilingOnly || support.ceilingOrFloorOnly) && hit.face.y === 1 && isCeilingAnchorBlock(referenceBlock);
+    if (!allowedCeiling) return null;
   }
   return { referenceBlock, faceVector: hit.face.scaled(-1), delta: hit.to.minus(hit.ref) };
 }
@@ -325,7 +340,7 @@ async function placeWithState(bot, reference, face, step, properties = {}, delta
     } else if (['north', 'south', 'east', 'west'].includes(facing)) {
       // Vanilla stairs, doors, fence gates, and beds align with look direction.
       // Most functional/orientable blocks (furnaces, chests, dispensers, observers, trapdoors) face toward the player.
-      const same = /_(stairs|door|fence_gate|bed)$/.test(blockName) || ['repeater', 'comparator'].includes(blockName);
+      const same = /_(stairs|door|fence_gate|bed)$/.test(blockName) || ['repeater', 'comparator', 'campfire', 'soul_campfire'].includes(blockName);
       const yaw = { north: 0, south: Math.PI, east: -Math.PI / 2, west: Math.PI / 2 }[facing];
       let rawYaw = yaw + (same ? 0 : Math.PI);
       while (rawYaw > Math.PI) rawYaw -= 2 * Math.PI;
@@ -443,6 +458,7 @@ module.exports = {
   checkDoorPlacement,
   checkFixtureSupport,
   getSupportConstraint,
+  isCeilingAnchorBlock,
   isHorizontalDirectionalBlock,
   inferDefaultFacing,
   stairSupportBlock,

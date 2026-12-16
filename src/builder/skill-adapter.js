@@ -68,6 +68,9 @@ const ITEM_OVERRIDES = {
   bamboo_sapling: 'bamboo',
   kelp_plant: 'kelp',
   tall_seagrass: 'seagrass',
+  water_cauldron: 'cauldron',
+  lava_cauldron: 'cauldron',
+  powder_snow_cauldron: 'cauldron',
 };
 
 function blockStateToSurvivalItem(blockName, props = {}) {

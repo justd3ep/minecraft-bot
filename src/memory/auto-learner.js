@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const EventEmitter = require('events');
 const { getStructureObjective, getTaskStructureObjective, getStructureCompletionIssue } = require('../ai/objective');
+const { normalizeGameMode } = require('../utils/game-mode');
 
 const SECTION_HEADERS = {
   summaries: '## Task Summaries & Checks',
@@ -83,6 +84,7 @@ function isCompatibleRecoveryFix(failedEntry, fixEntry) {
 
 function isStaleOrNoisyLesson(category, text) {
   const s = String(text || '');
+  if (isLegacyTaskQuoteLesson(category, s)) return true;
   if (/openrouter rejected request|nous api rejected request|missing tags|rate limit exceeded/i.test(s)) {
     return true;
   }
@@ -138,6 +140,167 @@ function stemToken(word) {
   return w;
 }
 
+const TASK_KIND_LABELS = {
+  build: 'building',
+  mine: 'mining',
+  gather: 'gathering',
+  craft: 'crafting',
+  smelt: 'smelting',
+  farm: 'farming',
+  combat: 'combat',
+  explore: 'exploration',
+  store: 'storage',
+  survival: 'survival',
+  chat: 'chat',
+  general: 'general',
+};
+
+// Generic lesson text says "For mining tasks" instead of quoting the old
+// instruction. These synonyms let a new "mine ..." prompt still match it.
+const KIND_QUERY_TOKENS = {
+  build: ['build', 'house', 'tower', 'castle', 'construct', 'repair', 'roof', 'wall'],
+  mine: ['mine', 'mining', 'dig', 'ore', 'excavate'],
+  gather: ['collect', 'gather', 'chop', 'wood', 'log', 'resource'],
+  craft: ['craft', 'crafting', 'pickaxe', 'tool', 'planks', 'stick'],
+  smelt: ['smelt', 'smelting', 'furnace', 'ingot', 'fuel'],
+  farm: ['farm', 'plant', 'harvest', 'crop', 'wheat'],
+  combat: ['kill', 'fight', 'combat', 'mob', 'attack', 'defend'],
+  explore: ['explore', 'search', 'find', 'navigate', 'travel'],
+  store: ['store', 'chest', 'inventory', 'deposit', 'retrieve'],
+  survival: ['survival', 'food', 'eat', 'health', 'flee', 'heal'],
+};
+
+function classifyTaskKind(instruction) {
+  const text = String(instruction || '').toLowerCase().trim();
+  if (!text) return 'general';
+  if (
+    text.split(/\s+/).length <= 8 &&
+    /^(?:hi|hey|hello|yo|status|where|what are you|who are you|help|thanks|thank you|stop|pause|resume|cancel)\b/.test(text)
+  ) {
+    return 'chat';
+  }
+  if (
+    getStructureObjective(text) ||
+    /\b(?:build|building|construct|house|home|cabin|cottage|tower|castle|wall|roof|floor|storey|story|bridge|shelter|base|door|stairs?|staircase|window|fence|blueprint|schematic|repair|renovat|expand|extension|upper floor|watchtower)\b/.test(text)
+  ) {
+    return 'build';
+  }
+  if (/\b(?:mine|mining|dig|excavat|quarry|ore|vein)\b/.test(text)) return 'mine';
+  if (
+    /\b(?:craft|crafting|make)\b/.test(text) &&
+    /\b(?:pickaxe|axe|sword|shovel|hoe|armor|helmet|chestplate|leggings|boots|shield|planks?|sticks?|torch|bread|bucket|furnace|chest|table|door|bed|tool|gear|weapon)\b/.test(text)
+  ) {
+    return 'craft';
+  }
+  if (/\b(?:smelt|smelting|furnace|charcoal|ingot)\b/.test(text)) return 'smelt';
+  if (/\b(?:farm|farming|plant|harvest|wheat|carrot|potato|beetroot|sugarcane)\b/.test(text)) return 'farm';
+  if (/\b(?:kill|attack|fight|defeat|slay|hunt|combat|mob|zombie|skeleton|creeper|enderman|spider|dragon)\b/.test(text)) return 'combat';
+  if (/\b(?:store|deposit|withdraw|retrieve|chest|inventory|drop)\b/.test(text)) return 'store';
+  if (/\b(?:eat|food|hungry|heal|flee|survive|health|armor)\b/.test(text)) return 'survival';
+  if (/\b(?:collect|gather|chop|obtain)\b/.test(text)) return 'gather';
+  if (/\b(?:explore|scout|search|find|map|travel|navigate|return|go to)\b/.test(text)) return 'explore';
+  return 'general';
+}
+
+function parseLessonMeta(rawText) {
+  const text = String(rawText || '');
+  const match = text.match(/\s*<!--\s*meta\s+([^>]*?)\s*-->\s*$/i);
+  if (!match) return { text: text.trim(), meta: null };
+  const meta = {};
+  for (const pair of match[1].split(/[;\s]+/)) {
+    const [key, value] = pair.split('=');
+    if (!key || value === undefined || value === '') continue;
+    if (key === 'mode') meta.mode = normalizeGameMode(value);
+    else if (key === 'dim') meta.dimension = value.toLowerCase();
+    else if (key === 'kind') meta.kind = value.toLowerCase();
+  }
+  return {
+    text: text.slice(0, match.index).trim(),
+    meta: Object.keys(meta).length > 0 ? meta : null,
+  };
+}
+
+function formatLessonMeta(meta) {
+  if (!meta) return '';
+  const parts = [];
+  if (meta.mode) parts.push(`mode=${normalizeGameMode(meta.mode)}`);
+  if (meta.dimension) parts.push(`dim=${String(meta.dimension).toLowerCase()}`);
+  if (meta.kind) parts.push(`kind=${String(meta.kind).toLowerCase()}`);
+  return parts.length > 0 ? ` <!-- meta ${parts.join(' ')} -->` : '';
+}
+
+function lessonMetaForTask(task, fallbackInstruction = '') {
+  const context = task?.progress?.executionContext || {};
+  return {
+    mode: normalizeGameMode(context.gameMode ?? task?._startSnapshot?.gameMode ?? task?.gameMode),
+    dimension: context.dimension || task?._startSnapshot?.dimension || null,
+    kind: classifyTaskKind(task?.instruction || fallbackInstruction),
+  };
+}
+
+function inferLegacyLessonMeta(category, text) {
+  const body = String(text || '');
+  const detected = classifyTaskKind(body);
+  const kind = detected !== 'general'
+    ? detected
+    : ({ shortcuts: 'workflow', failures: 'failure', survival: 'survival', notes: 'note', summaries: 'summary' }[category] || 'note');
+  const usesSurvivalTools = /\b(?:collect_blocks|craft_item|smelt_item|hunt_food|eat_food|equip_item|store_items|retrieve_items)\s*\(/i.test(body);
+  const mode = /\bcreative\b/i.test(body)
+    ? 'creative'
+    : category === 'survival' || usesSurvivalTools
+      ? 'survival'
+      : 'any';
+  return { mode, kind };
+}
+
+/**
+ * Old versions embedded the raw task instruction in generated lessons
+ * (`Task "build a watchtower" failed`, `For "make a watchtower": ...`).
+ * Those quotes leak unrelated commands into future prompts, so drop them.
+ */
+function isLegacyTaskQuoteLesson(category, text) {
+  const clean = String(text || '').trim();
+  if (category === 'failures') {
+    return /^task\s+".+"\s+failed\b/i.test(clean) ||
+      /^check caught\s+".+"/i.test(clean) ||
+      /^when\s+".+"\s+failed\b/i.test(clean);
+  }
+  if (category === 'shortcuts') {
+    return /^for\s+".+":\s*fastest path was/i.test(clean);
+  }
+  if (category === 'survival') {
+    return /^during\s+".+?"/i.test(clean) || /^maintained survival during\s+".+"/i.test(clean);
+  }
+  return false;
+}
+
+function lessonAgeDays(date) {
+  const parsed = Date.parse(date);
+  return Number.isFinite(parsed) ? (Date.now() - parsed) / 86400000 : 0;
+}
+
+function isLessonModeCompatible(entry, mode) {
+  if (!mode) return true;
+  const meta = entry.meta || {};
+  if (!meta.mode || meta.mode === 'any' || meta.mode === mode) return true;
+  const kind = meta.kind || 'note';
+
+  if (mode === 'creative' && meta.mode === 'survival') {
+    // Survival logistics/health lessons do not transfer to unlimited materials.
+    if (entry.category === 'survival') return false;
+    if (['gather', 'craft', 'smelt', 'farm', 'combat', 'survival', 'store'].includes(kind)) return false;
+    if (/\b(?:collect_blocks|craft_item|smelt_item|hunt_food|eat_food|equip_item|store_items|retrieve_items)\s*\(/i.test(entry.text)) return false;
+    return true;
+  }
+
+  if (mode !== 'creative' && meta.mode === 'creative') {
+    // Creative building technique can transfer; infinite-material workflows cannot.
+    return kind === 'build' || kind === 'note';
+  }
+
+  return false;
+}
+
 function parseDeathCoords(text) {
   const m = String(text || '').trim().match(/^Died near \((-?\d+),\s*(-?\d+),\s*(-?\d+)\)/i);
   if (!m) return null;
@@ -146,9 +309,13 @@ function parseDeathCoords(text) {
 
 function extractSemanticSignature(text) {
   const clean = String(text || '').trim();
-  const shortcutMatch = clean.match(/^For "([^"]+)":/i);
-  if (shortcutMatch) return `shortcut:${normalizeEntryKey(shortcutMatch[1]).replace(/\b\d+\b/g, '<n>')}`;
-  const recoverMatch = clean.match(/^When "([^"]+)" failed \(([^)]+)\), fixed it by running ([^(]+)\(/i);
+  const shortcutMatch = clean.match(/^For\s+(?!")[^:]{1,48}:\s*fastest path was\s+(.+)$/i);
+  if (shortcutMatch) {
+    return `shortcut:${normalizeEntryKey(shortcutMatch[1])
+      .replace(/\(\d+(?:\.\d+)?s\)/g, '')
+      .replace(/\b\d+\b/g, '<n>')}`;
+  }
+  const recoverMatch = clean.match(/^When\s+([a-z0-9_]+)\s+failed\s+\(([^)]+)\),?\s+fixed it (?:by running|with)\s+([^(]+)\(/i);
   if (recoverMatch) return `recover:${recoverMatch[1].toLowerCase()}:${recoverMatch[2].toLowerCase()}:${recoverMatch[3].trim().toLowerCase()}`;
   const summaryMatch = clean.match(/^\[(?:AI REVIEW|VERIFIED[^\]]*|WARNING)\]\s*"([^"]+)"/i);
   if (summaryMatch) return `summary:${normalizeEntryKey(summaryMatch[1]).replace(/\b\d+\b/g, '<n>')}`;
@@ -191,6 +358,7 @@ class AutoLearner extends EventEmitter {
     this._lastMtimeMs = -1;
     this._sections = createEmptySections();
     this._customSections = [];
+    this._droppedLegacy = 0;
 
     if (this.enabled) {
       this._ensureInitialized();
@@ -220,6 +388,12 @@ class AutoLearner extends EventEmitter {
     const raw = fs.readFileSync(this.mdPath, 'utf8');
     this._parseMarkdown(raw);
     this._lastMtimeMs = stat.mtimeMs;
+    // Purge legacy task-quote pollution from disk once, so it can never be
+    // reloaded into another prompt session.
+    if (this._droppedLegacy > 0) {
+      this._droppedLegacy = 0;
+      this._writeMarkdown();
+    }
   }
 
   _parseMarkdown(raw) {
@@ -268,9 +442,10 @@ class AutoLearner extends EventEmitter {
           continue;
         }
         if (isStaleOrNoisyLesson(currentCategory, text)) {
+          if (isLegacyTaskQuoteLesson(currentCategory, text)) this._droppedLegacy += 1;
           continue;
         }
-        const shortcut = text.match(/^For "([^"]+)": fastest path was (.*)$/i);
+        const shortcut = text.match(/^For\s+([^:]{1,64}):\s*fastest path was (.*)$/i);
         if (
           currentCategory === 'shortcuts' &&
           shortcut &&
@@ -280,11 +455,21 @@ class AutoLearner extends EventEmitter {
           continue;
         }
 
+        const parsedMeta = parseLessonMeta(text);
+        text = parsedMeta.text;
+        const inferredMeta = inferLegacyLessonMeta(currentCategory, text);
+        const meta = {
+          mode: parsedMeta.meta?.mode || inferredMeta.mode,
+          dimension: parsedMeta.meta?.dimension || null,
+          kind: parsedMeta.meta?.kind || inferredMeta.kind,
+        };
+
         nextSections[currentCategory].push({
           key: normalizeEntryKey(text),
           date,
           count,
           text,
+          meta,
         });
       }
     }
@@ -310,7 +495,7 @@ class AutoLearner extends EventEmitter {
       } else {
         for (const item of items) {
           const suffix = item.count > 1 ? ` (seen ${item.count}x)` : '';
-          lines.push(`- [${item.date}] ${item.text}${suffix}`);
+          lines.push(`- [${item.date}] ${item.text}${formatLessonMeta(item.meta)}${suffix}`);
         }
       }
       lines.push('');
@@ -331,14 +516,22 @@ class AutoLearner extends EventEmitter {
   /**
    * Add or deduplicate a learned bullet under a section and persist to disk.
    */
-  recordLesson({ category = 'notes', key = null, text, emitLearned = true }) {
+  recordLesson({ category = 'notes', key = null, text, emitLearned = true, mode = null, dimension = null, kind = null }) {
     if (!this.enabled) return null;
-    const cleanText = String(text || '').replace(/[\r\n]+/g, ' ').trim();
+    const incoming = parseLessonMeta(String(text || '').replace(/[\r\n]+/g, ' ').trim());
+    const cleanText = incoming.text;
     if (!cleanText) return null;
 
     this.reloadIfChanged();
     const targetCat = SECTION_HEADERS[category] ? category : 'notes';
     if (isStaleOrNoisyLesson(targetCat, cleanText)) return null;
+    const explicitMode = mode || incoming.meta?.mode || null;
+    const meta = {
+      mode: explicitMode ? normalizeGameMode(explicitMode) : 'any',
+      dimension: dimension || incoming.meta?.dimension || null,
+      kind: kind || incoming.meta?.kind ||
+        (targetCat === 'survival' ? 'survival' : targetCat === 'shortcuts' ? 'workflow' : targetCat === 'failures' ? 'failure' : targetCat === 'summaries' ? 'summary' : 'note'),
+    };
     const normKey = key ? normalizeEntryKey(key) : normalizeEntryKey(cleanText);
     const normFull = normalizeEntryKey(cleanText);
     const semSig = extractSemanticSignature(cleanText);
@@ -362,6 +555,7 @@ class AutoLearner extends EventEmitter {
       existing.date = todayStamp();
       existing.count += 1;
       existing.text = cleanText;
+      existing.meta = { ...existing.meta, ...meta };
       // Move most recently reinforced entry to top
       list.splice(existingIdx, 1);
       list.unshift(existing);
@@ -371,6 +565,7 @@ class AutoLearner extends EventEmitter {
         date: todayStamp(),
         count: 1,
         text: cleanText,
+        meta,
       });
       if (list.length > MAX_ENTRIES_PER_SECTION) {
         list.length = MAX_ENTRIES_PER_SECTION;
@@ -393,8 +588,9 @@ class AutoLearner extends EventEmitter {
   /**
    * Record survival events (deaths, emergencies, attacker defense, food/flee).
    */
-  observeSurvivalEvent({ type, health, food, position, attacker, actionTaken }) {
+  observeSurvivalEvent({ type, health, food, position, attacker, actionTaken, gameMode = null, dimension = null }) {
     if (!this.enabled) return;
+    const meta = { mode: gameMode ? normalizeGameMode(gameMode) : 'survival', dimension: dimension || null, kind: 'survival' };
     const posStr = position
       ? `(${Math.round(position.x)}, ${Math.round(position.y)}, ${Math.round(position.z)})`
       : 'unknown pos';
@@ -404,6 +600,7 @@ class AutoLearner extends EventEmitter {
         category: 'survival',
         key: `death ${posStr}`,
         text: `Died near ${posStr}. Be cautious returning there—equip armor/weapon, bring food, and avoid hazards.`,
+        ...meta,
       });
     } else if (type === 'survival_emergency') {
       const threat = attacker || 'hostile mob';
@@ -411,12 +608,14 @@ class AutoLearner extends EventEmitter {
         category: 'survival',
         key: `emergency ${threat}`,
         text: `Survived low-HP emergency (${Math.round(health ?? 0)}/20) near ${posStr} (${threat}) by ${actionTaken || 'fleeing and eating'}.`,
+        ...meta,
       });
     } else if (type === 'combat_win' && attacker) {
       this.recordLesson({
         category: 'survival',
         key: `combat win ${attacker}`,
         text: `Handled ${attacker} threat using ${actionTaken || 'melee weapon + shield'}.`,
+        ...meta,
       });
     }
   }
@@ -424,8 +623,11 @@ class AutoLearner extends EventEmitter {
   /**
    * Automatically capture fast tool shortcuts and failure fixes from live executions.
    */
-  observeToolOutcome({ instruction, toolName, args, result }) {
+  observeToolOutcome({ instruction, toolName, args, result, task = null }) {
     if (!this.enabled || !result) return;
+    const baseMeta = task
+      ? lessonMetaForTask(task, instruction)
+      : { mode: 'any', dimension: null, kind: classifyTaskKind(instruction) };
 
     if (result.ok === false) {
       const code = result.errorCode || 'ERROR';
@@ -434,65 +636,87 @@ class AutoLearner extends EventEmitter {
           category: 'failures',
           key: `tool tier ${args?.blockType || ''}`,
           text: `${result.error} — craft/equip the required pickaxe tier first before attempting to mine it.`,
+          ...baseMeta,
+          kind: 'mine',
         });
       } else if (code === 'NO_REACHABLE_BLOCKS' || code === 'RESOURCE_NOT_FOUND') {
         this.recordLesson({
           category: 'failures',
           key: `unreachable ${args?.blockType || 'resource'}`,
           text: `When collect_blocks returns ${code} for "${args?.blockType || 'resource'}", call explore_area(distance=32) to move to new terrain instead of retrying the same spot.`,
+          ...baseMeta,
+          kind: 'gather',
         });
       } else if (code === 'MISSING_INGREDIENTS') {
         this.recordLesson({
           category: 'failures',
           key: `missing ingredients ${args?.itemName || ''}`,
           text: `Check plan_crafting_dependencies and gather missing ingredients (1 log = 4 planks, 2 planks = 4 sticks) before calling craft_item("${args?.itemName || 'item'}").`,
+          ...baseMeta,
+          kind: 'craft',
         });
       } else if (code === 'INVENTORY_FULL') {
         this.recordLesson({
           category: 'failures',
           key: 'inventory full',
           text: 'When inventory is full, return_to_base and call store_items(itemName="excess") before gathering more blocks.',
+          ...baseMeta,
+          kind: 'store',
         });
       } else if (code === 'CRAFTING_TABLE_REQUIRED') {
         this.recordLesson({
           category: 'failures',
           key: 'crafting table required',
           text: 'Craft or place a crafting_table (4 planks) before running 3x3 craft_item recipes.',
+          ...baseMeta,
+          kind: 'craft',
         });
       } else if (code === 'FURNACE_REQUIRED' || code === 'MISSING_FUEL') {
         this.recordLesson({
           category: 'failures',
           key: `smelt prereq ${code.toLowerCase()}`,
           text: 'Ensure a furnace (8 cobblestone) and fuel (coal, charcoal, or planks/logs) exist in inventory before calling smelt_item.',
+          ...baseMeta,
+          kind: 'smelt',
         });
       } else if (code === 'HAZARD_DETECTED') {
         this.recordLesson({
           category: 'failures',
           key: `hazard ${result.error}`,
           text: `Mining safety: ${result.error}. Approach from another side or skip.`,
+          ...baseMeta,
+          kind: 'mine',
         });
       } else if (code === 'MISSING_BUILD_MATERIALS') {
         this.recordLesson({
           category: 'failures',
           key: `build materials ${args?.template || 'structure'}`,
           text: `Building "${args?.template || 'structure'}" requires gathering materials first (check inspect_build_area before build_blueprint).`,
+          ...baseMeta,
+          kind: 'build',
         });
       }
       return;
     }
 
     // Record successful combat / survival tool patterns
+    const survivalMeta = task
+      ? { ...baseMeta, kind: 'survival' }
+      : { mode: 'survival', dimension: null, kind: 'survival' };
     if (toolName === 'flee') {
       this.recordLesson({
         category: 'survival',
         key: 'flee base',
         text: 'When HP drops dangerously low, call flee immediately to return toward base before eating.',
+        ...survivalMeta,
       });
     } else if (toolName === 'attack_entity' && result.outcome === 'stopped_or_defeated') {
       this.observeSurvivalEvent({
         type: 'combat_win',
         attacker: result.target,
         actionTaken: 'attack_entity with equipped weapon/shield',
+        gameMode: baseMeta.mode === 'any' ? 'survival' : baseMeta.mode,
+        dimension: baseMeta.dimension,
       });
     }
   }
@@ -510,6 +734,8 @@ class AutoLearner extends EventEmitter {
       ...task.progress,
       review,
     };
+    const meta = lessonMetaForTask(task);
+    const kindLabel = TASK_KIND_LABELS[meta.kind] || 'general';
 
     // Persist verified summary/check silently (terminal receives structured task_reviewed event)
     this.recordLesson({
@@ -517,6 +743,7 @@ class AutoLearner extends EventEmitter {
       key: `summary ${review.goalPattern} ${todayStamp()}`,
       text: `[${review.verified.toUpperCase()}] ${review.summary} | Check: ${review.checkNote}`,
       emitLearned: false,
+      ...meta,
     });
 
     // 1. Learn fast winning workflow strictly from clean, low-damage, verified runs
@@ -543,7 +770,8 @@ class AutoLearner extends EventEmitter {
       this.recordLesson({
         category: 'shortcuts',
         key: `shortcut ${review.goalPattern}`,
-        text: `For "${task.instruction}": fastest path was ${chain}${review.elapsedSec ? ` (${review.elapsedSec}s)` : ''}.`,
+        text: `For ${kindLabel} tasks: fastest path was ${chain}${review.elapsedSec ? ` (${review.elapsedSec}s)` : ''}.`,
+        ...meta,
       });
     }
 
@@ -552,7 +780,8 @@ class AutoLearner extends EventEmitter {
       this.recordLesson({
         category: 'failures',
         key: `recover ${rec.errorCode || rec.failedTool} ${rec.fixTool}`,
-        text: `When "${rec.failedTool}" failed (${rec.errorCode || rec.error || 'error'}), fixed it by running ${rec.fixTool}(${rec.fixArgs ? JSON.stringify(rec.fixArgs) : ''}).`,
+        text: `When ${rec.failedTool} failed (${rec.errorCode || rec.error || 'error'}), fixed it with ${rec.fixTool}(${rec.fixArgs ? JSON.stringify(rec.fixArgs) : ''}).`,
+        ...meta,
       });
     }
 
@@ -561,7 +790,8 @@ class AutoLearner extends EventEmitter {
       this.recordLesson({
         category: 'failures',
         key: `no action check ${review.goalPattern}`,
-        text: `Check caught "${task.instruction}" finishing without a verified objective result — ${review.checkNote}`,
+        text: `Check: a ${kindLabel} task finished without a verified objective result — ${review.checkNote}`,
+        ...meta,
       });
     }
 
@@ -573,7 +803,9 @@ class AutoLearner extends EventEmitter {
       this.recordLesson({
         category: 'survival',
         key: `task survival ${review.goalPattern}`,
-        text: `During "${task.instruction}", maintained survival (HP delta ${review.hpDelta >= 0 ? `+${review.hpDelta}` : review.hpDelta}) using ${survTools.length > 0 ? survTools.join(' -> ') : 'cautious recovery'}.`,
+        text: `During ${kindLabel} tasks, maintained survival (HP delta ${review.hpDelta >= 0 ? `+${review.hpDelta}` : review.hpDelta}) using ${survTools.length > 0 ? survTools.join(' -> ') : 'cautious recovery'}.`,
+        ...meta,
+        kind: 'survival',
       });
     }
 
@@ -585,6 +817,8 @@ class AutoLearner extends EventEmitter {
           category: 'notes',
           key: `chest ${chestPos.x} ${chestPos.y} ${chestPos.z}`,
           text: `Verified working storage chest at (${chestPos.x}, ${chestPos.y}, ${chestPos.z}).`,
+          ...meta,
+          kind: 'note',
         });
         break;
       }
@@ -593,6 +827,8 @@ class AutoLearner extends EventEmitter {
           category: 'notes',
           key: `utility ${t.args.blockType} ${t.args.x} ${t.args.y} ${t.args.z}`,
           text: `Placed ${t.args.blockType} at (${t.args.x}, ${t.args.y}, ${t.args.z}).`,
+          ...meta,
+          kind: 'note',
         });
       }
     }
@@ -674,6 +910,7 @@ class AutoLearner extends EventEmitter {
       return null;
     }
     const goalPattern = normalizeEntryKey(task.instruction).replace(/\b\d+\b/g, '<n>').slice(0, 50);
+    const meta = lessonMetaForTask(task);
 
     const sanitizeErrorDetail = (msg) =>
       String(msg || '')
@@ -682,14 +919,15 @@ class AutoLearner extends EventEmitter {
         .trim()
         .slice(0, 140);
 
-    const detail = lastFailed
-      ? `${lastFailed.name} failed (${lastFailed.errorCode || 'error'})${lastFailed.error ? `: ${sanitizeErrorDetail(lastFailed.error)}` : ''}`
-      : sanitizeErrorDetail(task.errorMessage) || 'execution failed';
+    const text = lastFailed
+      ? `When ${lastFailed.name} failed (${lastFailed.errorCode || 'error'}), check prerequisites/location before retrying${lastFailed.error ? `: ${sanitizeErrorDetail(lastFailed.error)}` : ''}.`
+      : `When a task fails (${task.errorCode || 'error'}), check prerequisites/location before retrying${task.errorMessage ? `: ${sanitizeErrorDetail(task.errorMessage)}` : ''}.`;
 
     return this.recordLesson({
       category: 'failures',
       key: `task fail ${lastFailed ? `${lastFailed.name} ${lastFailed.errorCode || 'err'}` : `${goalPattern} ${task.errorCode || 'err'}`}`,
-      text: `Task "${task.instruction}" failed: ${detail} — check prerequisites/location before retrying.`,
+      text,
+      ...meta,
     });
   }
 
@@ -852,6 +1090,7 @@ class AutoLearner extends EventEmitter {
   async _reflectWithLLM(task, review) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 25000);
+    const meta = lessonMetaForTask(task);
     try {
       const compactTrace = (task._toolHistory || []).slice(-12).map((t) => ({
         tool: t.name,
@@ -898,6 +1137,7 @@ class AutoLearner extends EventEmitter {
           key: `summary ${review.goalPattern} ${todayStamp()}`,
           text: `[AI REVIEW] ${aiSummary || review.summary} | Check: ${aiCheck || review.checkNote}`,
           emitLearned: false,
+          ...meta,
         });
       }
 
@@ -912,6 +1152,7 @@ class AutoLearner extends EventEmitter {
           key: item.key ? `ai ${item.key}` : null,
           text: String(item.text).slice(0, 220),
           emitLearned: true,
+          ...meta,
         });
         if (saved) savedLessons.push(saved);
       }
@@ -960,6 +1201,11 @@ class AutoLearner extends EventEmitter {
     const lowerQuery = String(query || '').toLowerCase();
     const queryTokens = tokenize(query);
     const mentionsDeath = /\b(death|die|died|corpse|grave|hazard|recover)\b/i.test(lowerQuery);
+    const mode = stateSnapshot?.gameMode !== undefined && stateSnapshot?.gameMode !== null
+      ? normalizeGameMode(stateSnapshot.gameMode)
+      : null;
+    const dimension = stateSnapshot?.dimension ? String(stateSnapshot.dimension).toLowerCase() : null;
+    const taskKind = classifyTaskKind(query);
     const scored = [];
 
     const categoryWeights = {
@@ -978,10 +1224,14 @@ class AutoLearner extends EventEmitter {
         }
         // Markdown lessons are portable across worlds/sessions; skip coordinate-locked entries or creative survival recipes.
         if (/"(?:x|y|z|min[XYZ]|max[XYZ]|origin[XYZ]|center[XYZ])"\s*:\s*-?\d|"(?:planId|projectId)"\s*:|\bat\s*\(?-?\d+\s*,\s*-?\d+\s*,\s*-?\d+/i.test(entry.text)) continue;
-        if ((stateSnapshot?.gameMode === 'creative' || stateSnapshot?.gameMode === 1) &&
-            (cat === 'survival' || /\b(?:collect_blocks|craft_item|smelt_item|hunt_food|eat_food)\(/.test(entry.text))) continue;
-        const textLower = entry.text.toLowerCase();
-        const entryStems = new Set(tokenize(entry.text).flatMap((t) => [t, stemToken(t)]));
+        if (cat !== 'notes' && lessonAgeDays(entry.date) > 365) continue;
+        if (!isLessonModeCompatible(entry, mode)) continue;
+        if (entry.meta?.dimension && dimension && entry.meta.dimension !== dimension) continue;
+
+        const entryKind = entry.meta?.kind || null;
+        const kindHaystack = entryKind ? ` ${entryKind} ${(KIND_QUERY_TOKENS[entryKind] || []).join(' ')}` : '';
+        const textLower = `${entry.text}${kindHaystack}`.toLowerCase();
+        const entryStems = new Set(tokenize(`${entry.text}${kindHaystack}`).flatMap((t) => [t, stemToken(t)]));
         let matchScore = 0;
         for (const t of queryTokens) {
           const stem = stemToken(t);
@@ -989,16 +1239,23 @@ class AutoLearner extends EventEmitter {
             matchScore += 4;
           }
         }
+        const kindMatch = Boolean(entryKind && taskKind !== 'general' && entryKind === taskKind);
+        const kindMismatch = Boolean(entryKind && taskKind !== 'general' && entryKind !== taskKind &&
+          !['note', 'summary', 'workflow', 'failure', 'survival'].includes(entryKind));
+        if (cat === 'shortcuts' && kindMismatch && matchScore === 0) continue;
+
         const isDeathNote = /^died near\b/i.test(entry.text);
         const includeFailureFallback =
           cat === 'failures' &&
-          (entry.count >= 2 || stateSnapshot?.gameMode === 'creative' || stateSnapshot?.gameMode === 1);
+          (entry.count >= 2 || mode === 'creative');
         const baseScore =
           (categoryWeights[cat] || 1) +
           Math.min(4, entry.count - 1) +
           (cat === 'survival' || cat === 'notes' ? 2 : 0) -
           (cat === 'failures' && matchScore === 0 ? 2 : 0) -
-          (isDeathNote && !mentionsDeath ? 2 : 0);
+          (isDeathNote && !mentionsDeath ? 2 : 0) +
+          (kindMatch ? 3 : 0) -
+          (kindMismatch ? 1 : 0);
 
         if (matchScore > 0 || cat === 'survival' || cat === 'notes' || includeFailureFallback) {
           scored.push({

@@ -1,6 +1,6 @@
 'use strict';
 
-const { projectsFor } = require('../memory/build-projects');
+const { projectsFor, resumeRequest } = require('../memory/build-projects');
 const { runComponent } = require('../planning/project-runner');
 const { activeComponents, pendingComponents, ownedZone, intentScore, selectNextComponent, isFlatFloorOnlyProject } = require('../memory/project-state');
 const { verifyProject, reopenChangedComponents, verificationInstruction } = require('../planning/construction-verifier');
@@ -12,16 +12,37 @@ function createProjectTools({ config, memoryManager, logger }) {
     parameters: { type: 'object', properties: { projectId: { type: 'string' } }, additionalProperties: false },
     async execute({ projectId }, { bot, task, abortSignal }) {
       if (task?.progress) task.progress.localProjectPending = false;
+      const resumeIntent = [task?.instruction, task?.progress?.resumeRequest, task?.progress?.command]
+        .some(text => text && resumeRequest(text));
       const id = projectId || task?.progress?.projectId;
       const project = projects?.get(id);
-      if (!project) return { ok: false, complete: false, errorCode: 'PROJECT_NOT_FOUND', error: 'No saved project with this ID in the current server/player scope. Inspect the original structure; do not create a different house.' };
+      if (!project) return {
+        ok: false,
+        complete: false,
+        errorCode: 'PROJECT_NOT_FOUND',
+        error: resumeIntent
+          ? 'No saved project with this ID in the current server/player scope. Inspect the original structure or recover its coordinates; do not invent a new build site.'
+          : 'No saved project is attached to this task. Build the requested structure with build_blueprint/build_schematic at the chosen site instead of continuing a project.',
+      };
       if (project.dimension !== (bot.game?.dimension || 'overworld') || project.version !== (bot.version || 'unknown')) return { ok: false, complete: false, errorCode: 'PROJECT_WORLD_MISMATCH', error: 'Return to the original world dimension and Minecraft version before continuing.' };
       if (!Number.isFinite(intentScore(project, task?.instruction || project.instruction))) {
-        const correct = projects.findResume('resume ' + (task?.instruction || project.instruction), { dimension: bot.game?.dimension, version: bot.version });
-        return { ok: false, complete: false, errorCode: 'PROJECT_DESIGN_MISMATCH', error: 'The saved geometry does not match the requested structure. Resume the matching saved design instead of this mislabeled project.', suggestedProjectId: correct?.id || null };
+        const correct = resumeIntent
+          ? projects.findResume('resume ' + (task?.instruction || project.instruction), { dimension: bot.game?.dimension, version: bot.version })
+          : null;
+        if (task?.progress) task.progress.suggestedProjectId = correct?.id || null;
+        return {
+          ok: false,
+          complete: false,
+          errorCode: 'PROJECT_DESIGN_MISMATCH',
+          error: resumeIntent
+            ? 'The saved geometry does not match the requested structure. Resume the matching saved design instead of this mislabeled project.'
+            : 'This saved project does not match the current objective. Build the requested design at its requested site instead of continuing an unrelated project.',
+          suggestedProjectId: correct?.id || null,
+        };
       }
       if (task) {
         task.progress ||= {}; task.progress.projectId = id; task.progress.resumeExistingProject = true;
+        task.progress.suggestedProjectId = null;
       }
       if (reopenChangedComponents(project, bot)) projects.save(project);
       const component = selectNextComponent(project, {

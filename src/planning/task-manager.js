@@ -7,6 +7,7 @@ const { projectsFor, scopeFor, resumeRequest } = require('../memory/build-projec
 const { liveContext, sameContext } = require('../bot/runtime-context');
 const { pendingComponents } = require('../memory/project-state');
 const { reopenChangedComponents } = require('./construction-verifier');
+const { isLeaveProjectRequested } = require('./build-site-anchor');
 
 /**
  * Coordinates task queuing, priority ordering, persistent recovery across server
@@ -93,6 +94,10 @@ class TaskManager extends EventEmitter {
     }
 
     const executionContext = this.syncContext();
+    if (isLeaveProjectRequested(cleanInstruction)) {
+      this.projects?.abandonActive?.(executionContext.dimension);
+      this.memoryManager?.clearActiveBuildSite?.();
+    }
     let project = this.projects?.findResume(cleanInstruction, { dimension: executionContext.dimension, version: this.connectionManager?.getBot()?.version });
     if (project && this.connectionManager?.getBot()?.entity) reopenChangedComponents(project, this.connectionManager.getBot());
     if (!project && resumeRequest(cleanInstruction) && this.memoryManager) {

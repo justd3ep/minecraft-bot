@@ -1,7 +1,5 @@
 # Dependencies
 node_modules/
-dashboard/node_modules/
-dashboard/dist/
 
 # Environment
 .env
@@ -19,6 +17,9 @@ data/brain-skills/
 data/voyager-skills/
 logs/*.log
 logs/*.log.*
+
+# Local-only test suite (kept on disk, not published)
+tests/
 
 # OS / IDE
 .DS_Store
