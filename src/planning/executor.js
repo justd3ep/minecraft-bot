@@ -149,7 +149,7 @@ class TaskExecutor {
       assertTaskContext(task, getBot(), this.config);
       // Hydrate persistent unfinished build anchor so interrupted/rerun builds never relocate
       const startBotForAnchor = getBot();
-      hydrateTaskBuildAnchor({
+      if (task.requestedBy !== 'survival-starter') hydrateTaskBuildAnchor({
         task,
         memoryManager: this.memoryManager,
         dimension: startBotForAnchor?.game?.dimension || 'overworld',
@@ -226,6 +226,7 @@ class TaskExecutor {
               position: snapshot?.position || null,
               dimension: snapshot?.dimension || bot?.game?.dimension || 'overworld',
               stateSnapshot: snapshot,
+              task,
             })
           : null;
 
@@ -236,6 +237,7 @@ class TaskExecutor {
               stateSnapshot: snapshot,
               memoryContext: memCtx,
               requestedBy: task.requestedBy,
+              requiredSkillIds: task.progress.requiredSkillIds || [],
               abortSignal,
             });
         assertTaskContext(task, getBot(), this.config);

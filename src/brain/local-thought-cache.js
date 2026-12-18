@@ -469,7 +469,7 @@ class LocalThoughtCache {
         targetItem: playerName,
         thoughtSummary: `Follow player ${playerName} directly without waiting on API planning.`,
         successCount: 1,
-        steps: [{ title: `Follow ${playerName}`, tool: 'follow_player', args: { playerName } }],
+        steps: [{ title: `Follow ${playerName}`, tool: 'follow_player', args: { username: playerName } }],
       };
     }
     return null;

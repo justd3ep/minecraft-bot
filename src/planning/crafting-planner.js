@@ -27,6 +27,7 @@ const SMELTING_SOURCES = {
   cooked_porkchop: ['porkchop'],
   cooked_chicken: ['chicken'],
   cooked_mutton: ['mutton'],
+  cooked_rabbit: ['rabbit'],
   cooked_cod: ['cod'],
   cooked_salmon: ['salmon'],
   baked_potato: ['potato'],

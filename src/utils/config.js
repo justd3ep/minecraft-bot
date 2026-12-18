@@ -2,13 +2,15 @@
 
 const path = require('path');
 const dotenv = require('dotenv');
+const { buildTeamConfig, validateTeamConfig } = require('../team/config');
 
 /**
  * Load environment variables from .env in project root without throwing if missing.
  */
 function loadEnv(envPath) {
-  const resolved = envPath || path.resolve(process.cwd(), '.env');
-  dotenv.config({ path: resolved });
+  const resolved = envPath || process.env.BOT_ENV_FILE || path.resolve(process.cwd(), '.env');
+  const result = dotenv.config({ path: resolved });
+  if (result.error && (envPath || process.env.BOT_ENV_FILE)) throw new Error('Cannot read the explicitly selected BOT_ENV_FILE; startup stopped.');
 }
 
 function parseBool(value, defaultValue) {
@@ -57,6 +59,7 @@ function buildConfig(overrides = {}) {
     : extractedPort;
 
   const config = {
+    team: buildTeamConfig(env),
     minecraft: {
       host: rawHost,
       port: parseNumber(explicitPort, 25565, { min: 1, max: 65535 }),
@@ -193,6 +196,13 @@ function buildConfig(overrides = {}) {
       autoEatEnabled: parseBool(env.AUTO_EAT_ENABLED, true),
       autoDefendEnabled: parseBool(env.AUTO_DEFEND_ENABLED, true),
       allowFoodHunting: parseBool(env.ALLOW_FOOD_HUNTING, true),
+      survivalBootstrapEnabled: parseBool(env.SURVIVAL_BOOTSTRAP_ENABLED, true),
+      survivalAutoStartEnabled: parseBool(env.SURVIVAL_AUTO_START_ENABLED, true),
+      survivalFoodReserve: parseNumber(env.SURVIVAL_FOOD_RESERVE, 24, { min: 8, max: 128 }),
+      survivalCookedFoodReserve: parseNumber(env.SURVIVAL_COOKED_FOOD_RESERVE, 20, { min: 2, max: 64 }),
+      survivalSearchRadius: parseNumber(env.SURVIVAL_SEARCH_RADIUS, 64, { min: 8, max: 128 }),
+      survivalExploreRadius: parseNumber(env.SURVIVAL_EXPLORE_RADIUS, 128, { min: 8, max: 256 }),
+      hostileDetectionRadius: parseNumber(env.HOSTILE_DETECTION_RADIUS, 32, { min: 16, max: 64 }),
       protectedItems: parseList(env.PROTECTED_ITEMS, [
         'diamond',
         'diamond_pickaxe',
@@ -282,8 +292,18 @@ function getPublicConfig(config) {
  * Validate required runtime settings and return warnings/errors without crashing tests.
  */
 function validateConfig(config) {
-  const errors = [];
+  const errors = config.team ? validateTeamConfig(config.team) : [];
   const warnings = [];
+
+  // Team roles never create the standalone LLM/task/survival runtime. Stage 1
+  // only enrolls workers; no Minecraft login or copied task restoration occurs.
+  if (config.team && config.team.role !== 'standalone') {
+    if (!config.minecraft.host) errors.push('MC_HOST must be configured.');
+    if (config.minecraft.auth !== 'offline') errors.push('Team mode currently requires offline Minecraft authentication.');
+    if (config.team.role === 'worker' && config.team.usernameMode === 'manual' && !/^[A-Za-z0-9_]{1,16}$/.test(config.minecraft.username)) errors.push('Manual worker MC_USERNAME is invalid.');
+    if (config.team.role === 'boss' && config.team.executionEnabled && !config.minecraft.version) errors.push('Set MC_VERSION explicitly before enabling team execution.');
+    return { valid: errors.length === 0, errors, warnings };
+  }
 
   if (!config.minecraft.host) {
     errors.push('MC_HOST must be configured.');

@@ -591,7 +591,7 @@ class SmartBrain {
 
     if (!isNonSurvivalMode(this.bot)) {
       const hasCreeperThreat = immediateThreats.some(
-        (t) => String(t.name || '').toLowerCase() === 'creeper' && t.distance <= 4.5
+        (t) => String(t.name || '').toLowerCase() === 'creeper' && t.distance <= 8
       );
       if ((this.bot?.health ?? 20) <= criticalHp || hazard?.inLava || hazard?.inFire || hasCreeperThreat) {
         if (this.activities.has(ACTIVITIES.SURVIVAL)) {
@@ -599,7 +599,7 @@ class SmartBrain {
         }
       }
 
-      if (projectiles.length > 0 || hurtBy) {
+      if (immediateThreats.length > 0 || projectiles.length > 0 || hurtBy) {
         if (this.activities.has(ACTIVITIES.DEFEND)) {
           candidates.add(ACTIVITIES.DEFEND);
         }

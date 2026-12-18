@@ -216,6 +216,9 @@ class MemoryManager {
       },
       remainingBlocks: Number.isFinite(site.remainingBlocks) ? site.remainingBlocks : null,
       committed: Boolean(site.committed),
+      taskId: site.taskId || null,
+      projectId: site.projectId || null,
+      instruction: site.instruction || null,
       updatedAt: site.updatedAt || nowIso(),
     };
     this.rememberFact({
@@ -848,7 +851,13 @@ class MemoryManager {
     if (!row) return null;
     this.db.prepare('UPDATE prompt_plan_cache SET hits = hits + 1, last_used_at = ? WHERE id = ?').run(nowIso(), row.id);
     try {
-      return { toolName: row.tool_name, args: JSON.parse(row.args_json), hits: (row.hits || 0) + 1 };
+      const args = sanitizeCachedToolArgs(row.tool_name, JSON.parse(row.args_json));
+      if (!args) return null;
+      const { requestedTemplates } = require('./project-state');
+      const requested = requestedTemplates(instruction);
+      const builds = row.tool_name === 'build_blueprint' ? [args] : (args.steps || []).filter(step => step.tool === 'build_blueprint').map(step => step.args);
+      if (requested.length && builds.some(build => !requested.includes(build.template))) return null;
+      return { toolName: row.tool_name, args, hits: (row.hits || 0) + 1 };
     } catch (_err) {
       return null;
     }
@@ -961,7 +970,7 @@ class MemoryManager {
     };
   }
 
-  getRelevantContext({ query = '', position = null, dimension = 'overworld', stateSnapshot = null } = {}) {
+  getRelevantContext({ query = '', position = null, dimension = 'overworld', stateSnapshot = null, task = null } = {}) {
     const tokens = tokenizeQuery(query);
 
     const scoreTextMatch = (text) => {
@@ -976,7 +985,12 @@ class MemoryManager {
 
     const savedBase = this.getBaseLocation();
     const base = savedBase?.dimension === dimension ? savedBase : null;
-    const activeBuildSite = this.getActiveBuildSite(dimension);
+    const { shouldResumePersistedBuild } = require('../planning/build-site-anchor');
+    const { resumeRequest } = require('./build-projects');
+    const { intentScore, requestedTemplates } = require('./project-state');
+    const contextTask = task || { instruction: query };
+    const savedSite = task?.progress?.activeBuildSite || this.getActiveBuildSite(dimension);
+    const activeBuildSite = shouldResumePersistedBuild(contextTask, savedSite) ? savedSite : null;
 
     // Top 5 relevant locations
     const allLocations = this.db
@@ -1098,7 +1112,13 @@ class MemoryManager {
       facts,
       players,
       recentTasks,
-      projects: this.projects ? this.projects.recent(20).filter((project) => project.dimension === dimension).slice(0, 5).map((project) => this.projects.summary(project)) : [],
+      projects: this.projects ? this.projects.recent(20).filter(project => {
+        if (project.dimension !== dimension || project.status === 'abandoned') return false;
+        if (task?.progress?.projectId) return project.id === task.progress.projectId;
+        if (!resumeRequest(query)) return false;
+        const requested = requestedTemplates(query), saved = requestedTemplates(project.instruction);
+        return Number.isFinite(intentScore(project, query)) && (!requested.length || requested.some(kind => saved.includes(kind)));
+      }).slice(0, 5).map(project => this.projects.summary(project)) : [],
       ...(this.experienceBrain?.enabled ? { experienceBrain: this.experienceBrain.getRelevantContext({ query, position, dimension, stateSnapshot }) } : {}),
     };
   }

@@ -19,6 +19,7 @@ const { verifyAdditions } = require('../planning/addition-verifier');
 const { getStructureObjective } = require('../ai/objective');
 const { validateArchitecture } = require('../builder/architecture-validator');
 const { isCreative, ensureBuildItem, reachBuildTarget, prepareCreativeBreak } = require('../bot/creative');
+const { summarizeToolMaterials } = require('../utils/game-mode');
 const {
   sameOrigin,
   isRelocationRequested,
@@ -652,7 +653,7 @@ function createBuildingTools({ config, memoryManager, logger }) {
           lint: blueprint.lint || null,
           architecture: validateArchitecture(blueprint),
           area,
-          materials: materialCheck,
+          materials: summarizeToolMaterials(materialCheck),
         };
       },
     },

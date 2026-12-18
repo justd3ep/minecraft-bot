@@ -1,12 +1,11 @@
 'use strict';
 
-const { Vec3 } = require('vec3');
-const { goals } = require('mineflayer-pathfinder');
 const { checkCombatPermission, evaluateSurvivalState, HOSTILE_MOB_TYPES, FOOD_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { findBestFoodInInventory } = require('../bot/events');
-const { stopPathfinder } = require('../bot/plugins');
 const { pickupDropsNear } = require('./mining');
+const { fleeThreats } = require('../survival/escape');
+const { urgentThreats, RANGED_MOBS } = require('../survival/threats');
 
 const WEAPON_PRIORITY = [
   'netherite_sword',
@@ -99,6 +98,7 @@ function createCombatTools({ config, memoryManager }) {
       },
       async execute(_args, { bot }) {
         const gear = await equipBestWeaponAndShield(bot);
+
         if (!gear.equippedWeapon && !gear.equippedShield && !gear.offHand) {
           return {
             ok: false,
@@ -120,7 +120,7 @@ function createCombatTools({ config, memoryManager }) {
         },
         additionalProperties: false,
       },
-      async execute({ foodName }, { bot }) {
+      async execute({ foodName }, { bot, abortSignal }) {
         if (String(bot?.game?.gameMode || '').toLowerCase() === 'creative') {
           return {
             ok: true,
@@ -159,6 +159,7 @@ function createCombatTools({ config, memoryManager }) {
         const maxBites = 4;
 
         while ((bot.food ?? 20) < 18 && bites < maxBites) {
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
           let nextItem = null;
           if (foodName) {
             const norm = normalizeMinecraftName(foodName);
@@ -168,6 +169,7 @@ function createCombatTools({ config, memoryManager }) {
           }
           if (!nextItem) break;
           await bot.equip(nextItem, 'hand');
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
           await bot.consume();
           eatenItems.push(nextItem.name);
           bites += 1;
@@ -177,6 +179,7 @@ function createCombatTools({ config, memoryManager }) {
 
         if (eatenItems.length === 0) {
           await bot.equip(item, 'hand');
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
           await bot.consume();
           eatenItems.push(item.name);
         }
@@ -259,6 +262,11 @@ function createCombatTools({ config, memoryManager }) {
 
         const gear = await equipBestWeaponAndShield(bot);
 
+        if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Combat cancelled.' };
+        const explosive = urgentThreats(bot, survivalBefore).find(h => h.name === 'creeper');
+        if (explosive) return { ok: false, errorCode: 'EXPLOSIVE_THREAT', error: 'Evade the nearby creeper before melee combat.' };
+        bot.pvp.forceStop();
+
         const attackOutcome = await new Promise((resolve) => {
           let settled = false;
           const finish = (payload) => {
@@ -272,41 +280,49 @@ function createCombatTools({ config, memoryManager }) {
           };
 
           const onStopped = () => {
+            const alive = bot.entities?.[target.id] && bot.entities[target.id].isValid !== false;
             finish({
-              ok: true,
+              ok: !alive,
+              ...(alive ? { errorCode: 'COMBAT_INTERRUPTED', error: 'Combat stopped while the target was still present.' } : {}),
               target: target.username || target.name || 'entity',
               weaponUsed: gear.equippedWeapon || 'hand',
-              outcome: 'stopped_or_defeated',
+              outcome: alive ? 'stopped' : 'target_gone',
               healthRemaining: bot.health,
             });
           };
 
           const onAbort = () => {
-            bot.pvp.forceStop();
             finish({ ok: false, errorCode: 'CANCELLED', error: 'Combat cancelled.' });
+            bot.pvp.forceStop();
           };
 
           const guardTimer = setInterval(() => {
             const s = evaluateSurvivalState(bot, config);
-            if (s.isCriticalHealth && !isFoodMob) {
-              bot.pvp.forceStop();
+            const creeperNearby = urgentThreats(bot, s).some(h => h.name === 'creeper');
+            if (!isFoodMob && (s.isLowHealth || creeperNearby)) {
               finish({
                 ok: false,
-                errorCode: 'RETREATED_LOW_HEALTH',
-                error: `Aborted combat at critical health (${s.health}/20).`,
+                errorCode: creeperNearby ? 'EXPLOSIVE_THREAT' : 'RETREATED_LOW_HEALTH',
+                error: `Aborted combat for low health or a nearby creeper (${s.health}/20).`,
               });
+              bot.pvp.forceStop();
+              return;
             }
-          }, 500);
+            if (gear.equippedShield && RANGED_MOBS.has(targetName) && bot.entity.position.distanceTo(target.position) > 3.5) {
+              Promise.resolve(bot.lookAt?.(target.position.offset(0, 1.4, 0), true)).catch(() => {});
+              bot.activateItem?.(true);
+            }
+          }, 150);
 
           const timeoutTimer = setTimeout(() => {
-            bot.pvp.forceStop();
             finish({
-              ok: true,
+              ok: false, errorCode: 'COMBAT_TIMEOUT', error: 'Target was not verified defeated before the combat deadline.',
               target: target.username || target.name || 'entity',
               weaponUsed: gear.equippedWeapon || 'hand',
               outcome: 'combat_timeout',
               healthRemaining: bot.health,
             });
+            bot.pvp.forceStop();
           }, 25000);
 
           if (abortSignal) {
@@ -314,12 +330,18 @@ function createCombatTools({ config, memoryManager }) {
           }
 
           bot.on('stoppedAttacking', onStopped);
-          bot.pvp.attack(target);
+          Promise.resolve(bot.pvp.attack(target)).then(() => {
+            if (settled || abortSignal?.aborted) bot.pvp.forceStop();
+          }).catch(err => {
+            finish({ ok: false, errorCode: 'COMBAT_FAILED', error: err.message });
+            bot.pvp.forceStop();
+          });
         });
 
         if (attackOutcome.ok && isFoodMob) {
           await pickupDropsNear(bot, target.position || bot.entity.position, 6);
         }
+        bot.deactivateItem?.();
         return attackOutcome;
       },
     },
@@ -365,6 +387,7 @@ function createCombatTools({ config, memoryManager }) {
         const preferred = mobType ? normalizeMinecraftName(mobType) : null;
         const gear = await equipBestWeaponAndShield(bot);
         const hunted = [];
+        let attackTimedOut = false;
 
         for (let i = 0; i < count; i++) {
           if (abortSignal?.aborted) break;
@@ -373,6 +396,7 @@ function createCombatTools({ config, memoryManager }) {
             if (!e || e === bot.entity || !e.position) return false;
             if (bot.entity.position.distanceTo(e.position) > maxDistance) return false;
             const eName = normalizeMinecraftName(e.name || '');
+            if (!FOOD_MOB_TYPES.has(eName) || !checkCombatPermission(e, config, { forFood: true }).allowed) return false;
             if (preferred) return eName === preferred;
             return FOOD_MOB_TYPES.has(eName);
           });
@@ -397,6 +421,7 @@ function createCombatTools({ config, memoryManager }) {
               done();
             };
             const timer = setTimeout(() => {
+              attackTimedOut = true;
               bot.pvp.forceStop();
               done();
             }, 15000);
@@ -405,24 +430,29 @@ function createCombatTools({ config, memoryManager }) {
             bot.pvp.attack(target);
           });
 
-          await pickupDropsNear(bot, target.position || mobPos, 6);
-          hunted.push(mobLabel);
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Food hunting cancelled.', hunted };
+          await pickupDropsNear(bot, target.position || mobPos, 6, abortSignal);
+          // stoppedAttacking also fires for timeouts/unreachable targets. It is
+          // not evidence of a kill or food collected.
+          if (!attackTimedOut && (!bot.entities?.[target.id] || target.isValid === false || target.health === 0)) hunted.push(mobLabel);
+          if (attackTimedOut) break;
         }
 
         if (hunted.length === 0) {
           return {
             ok: false,
-            errorCode: 'NO_FOOD_MOBS_FOUND',
-            error: `No ${preferred || 'food animals (sheep, cow, pig, chicken, rabbit, goat)'} found within ${maxDistance} blocks.`,
+            errorCode: attackTimedOut ? 'FOOD_HUNT_TIMEOUT' : 'NO_FOOD_MOBS_FOUND',
+            error: attackTimedOut ? 'Food hunt timed out without a verified kill.' : `No verified food animal kill within ${maxDistance} blocks.`,
           };
         }
 
         let ateItem = null;
-        if (eatAfter && bot.food < 20) {
+        if (!abortSignal?.aborted && eatAfter && bot.food < 20) {
           const foodItem = findBestFoodInInventory(bot);
           if (foodItem) {
             try {
               await bot.equip(foodItem, 'hand');
+              if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Food hunting cancelled.', hunted };
               await bot.consume();
               ateItem = foodItem.name;
             } catch (_err) {
@@ -453,56 +483,8 @@ function createCombatTools({ config, memoryManager }) {
         },
         additionalProperties: false,
       },
-      async execute({ distance = 24, preferBase = true }, { bot }) {
-        if (bot.pvp) bot.pvp.forceStop();
-        stopPathfinder(bot);
-
-        const pos = bot.entity.position;
-        const survival = evaluateSurvivalState(bot, config);
-        const threat = survival.nearbyHostiles[0];
-
-        let targetVec;
-        const base = preferBase && memoryManager ? memoryManager.getBaseLocation() : null;
-        if (base && pos.distanceTo(new Vec3(base.x, base.y, base.z)) <= config.safety.maxNavigationDistance) {
-          targetVec = new Vec3(base.x, base.y, base.z);
-        } else if (threat) {
-          const dx = pos.x - threat.position.x;
-          const dz = pos.z - threat.position.z;
-          const len = Math.max(0.1, Math.sqrt(dx * dx + dz * dz));
-          targetVec = new Vec3(
-            Math.round(pos.x + (dx / len) * distance),
-            pos.y,
-            Math.round(pos.z + (dz / len) * distance)
-          );
-        } else {
-          targetVec = new Vec3(Math.round(pos.x + distance), pos.y, Math.round(pos.z));
-        }
-
-        let timer = null;
-        try {
-          bot.setControlState('sprint', true);
-          await Promise.race([
-            bot.pathfinder.goto(new goals.GoalNearXZ(targetVec.x, targetVec.z, 3)),
-            new Promise((_, reject) => {
-              timer = setTimeout(() => reject(new Error('Flee path timed out')), 8000);
-            }),
-          ]);
-        } catch (_err) {
-          stopPathfinder(bot);
-        } finally {
-          if (timer) clearTimeout(timer);
-          bot.setControlState('sprint', false);
-        }
-
-        return {
-          ok: true,
-          fledTo: {
-            x: Math.round(bot.entity.position.x * 10) / 10,
-            y: Math.round(bot.entity.position.y * 10) / 10,
-            z: Math.round(bot.entity.position.z * 10) / 10,
-          },
-          health: bot.health,
-        };
+      async execute({ distance = 24, preferBase = true }, { bot, abortSignal }) {
+        return fleeThreats(bot, config, memoryManager, { distance, preferBase }, abortSignal);
       },
     },
   ];

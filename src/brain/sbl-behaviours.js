@@ -4,6 +4,7 @@ const { Vec3 } = require('vec3');
 const { HOSTILE_MOB_TYPES, evaluateSurvivalState } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { isNonSurvivalMode } = require('../utils/creative');
+const { urgentThreats } = require('../survival/threats');
 const {
   MEMORY_TYPES,
   MEMORY_STATUS,
@@ -41,14 +42,7 @@ function createDefaultSensors() {
       if (list.length > 0) {
         brain.setMemory(MEMORY_TYPES.NEARBY_HOSTILES, list, 1500);
         const hurtBy = brain.getMemory(MEMORY_TYPES.HURT_BY_ENTITY);
-        const immediate = list.filter((h) => {
-          const name = normalizeMinecraftName(h.name || '');
-          // Neutral endermen > 4.5m are not immediate threats unless actively hurting us
-          if (name === 'enderman' && h.distance > 4.5 && hurtBy?.id !== h.id) {
-            return false;
-          }
-          return h.distance <= 6.5;
-        });
+        const immediate = urgentThreats(bot, survival, { attackerId: hurtBy?.id });
         if (immediate.length > 0) {
           brain.setMemory(MEMORY_TYPES.IMMEDIATE_THREATS, immediate, 1500);
         } else {
@@ -310,14 +304,14 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
 
   const evadeCreeperOrHazardBehaviour = new ExtendedBehaviour({
     name: 'EvadeCreeperOrHazard',
-    cooldownMs: 2500,
+    cooldownMs: 250,
     runForMs: 700,
     startCondition: ({ bot, brain }) => {
       if (isNonSurvivalMode(bot)) return false;
       const hazard = brain.getMemory(MEMORY_TYPES.IN_FLUID_OR_HAZARD);
       if (hazard?.inLava || hazard?.inFire) return true;
       const threats = brain.getMemory(MEMORY_TYPES.IMMEDIATE_THREATS) || [];
-      return threats.some((t) => String(t.name || '').toLowerCase() === 'creeper' && t.distance <= 4.5);
+      return threats.some((t) => String(t.name || '').toLowerCase() === 'creeper' && t.distance <= 8);
     },
     whenStarting: async ({ bot, brain }) => {
       const hazard = brain.getMemory(MEMORY_TYPES.IN_FLUID_OR_HAZARD);
@@ -326,29 +320,13 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
       }
       const threats = brain.getMemory(MEMORY_TYPES.IMMEDIATE_THREATS) || [];
       const creeper = threats.find((t) => String(t.name || '').toLowerCase() === 'creeper');
-      if (creeper && bot.entity?.position && typeof bot.lookAt === 'function' && typeof bot.setControlState === 'function') {
-        const entity = bot.entities?.[creeper.id];
-        if (entity?.position) {
-          const away = bot.entity.position.minus(entity.position);
-          const targetLook = bot.entity.position.plus(new Vec3(away.x, 0, away.z));
-          await bot.lookAt(targetLook, true);
-          bot.setControlState('sprint', true);
-          bot.setControlState('forward', true);
-          logger?.warn?.(`[SmartBrain] Evading nearby creeper (${creeper.distance}m).`);
-          return;
-        }
+      if (creeper && survivalManager) {
+        brain.setMemory(MEMORY_TYPES.ACTIVE_THREAT_RESPONSE, 'evade_creeper', 1500);
+        await survivalManager.handleAttacked(bot, { attacker: bot.entities?.[creeper.id], proactive: true });
+        return;
       }
       if (survivalManager && hazard?.inLava) {
         await survivalManager.handleCriticalHealth(bot);
-      }
-    },
-    whenStopping: ({ bot }) => {
-      if (typeof bot.clearControlStates === 'function') {
-        try {
-          bot.clearControlStates();
-        } catch (_err) {
-          // Ignore
-        }
       }
     },
   });
@@ -373,7 +351,7 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
     runForMs: 900,
     cooldownMs: 1400,
     startCondition: ({ bot, brain }) => {
-      if (isNonSurvivalMode(bot) || bot.targetDigBlock || bot.pvp?.target) return false;
+      if (isNonSurvivalMode(bot) || bot.targetDigBlock || bot.pvp?.target || bot._survivalRoutineActive) return false;
       const projectiles = brain.getMemory(MEMORY_TYPES.INCOMING_PROJECTILES) || [];
       const hurtBy = brain.getMemory(MEMORY_TYPES.HURT_BY_ENTITY);
       if (projectiles.length === 0 && !hurtBy) return false;
@@ -397,6 +375,10 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
         }
       }
       if (typeof bot.activateItem === 'function') {
+        const hurt = brain.getMemory(MEMORY_TYPES.HURT_BY_ENTITY);
+        const projectile = (brain.getMemory(MEMORY_TYPES.INCOMING_PROJECTILES) || [])[0];
+        const source = bot.entities?.[hurt?.id] || bot.entities?.[projectile?.id];
+        if (source?.position && bot.lookAt) await bot.lookAt(source.position.offset(0, 1, 0), true);
         bot.activateItem(true);
         raisedShield = true;
         brain.setMemory(MEMORY_TYPES.ACTIVE_THREAT_RESPONSE, 'shield_block', 1200);
@@ -439,6 +421,17 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
     },
   });
 
+  const respondToNearbyThreat = new ExtendedBehaviour({
+    name: 'RespondToNearbyThreat', cooldownMs: 500, runForMs: 250,
+    startCondition: ({ bot, brain, config }) => !isNonSurvivalMode(bot) && config?.safety?.autoDefendEnabled &&
+      Boolean(survivalManager) && !survivalManager._emergencyRunning &&
+      (brain.getMemory(MEMORY_TYPES.IMMEDIATE_THREATS) || []).length > 0,
+    whenStarting: async ({ bot, brain }) => {
+      const target = (brain.getMemory(MEMORY_TYPES.IMMEDIATE_THREATS) || [])[0];
+      if (target) await survivalManager.handleAttacked(bot, { attacker: bot.entities?.[target.id], proactive: true });
+    },
+  });
+
   return {
     core: new AllApplicableBehaviours([floatToSurfaceBehaviour, reactToUnreachableBehaviour], {
       name: 'SmartBrainCore',
@@ -448,7 +441,7 @@ function createDefaultActivities({ survivalManager = null, logger = null } = {})
       { name: 'SmartBrainSurvival' }
     ),
     defend: new FirstApplicableBehaviour(
-      [blockWithShieldBehaviour, retaliateCloseThreatBehaviour],
+      [respondToNearbyThreat, blockWithShieldBehaviour, retaliateCloseThreatBehaviour],
       { name: 'SmartBrainDefend' }
     ),
   };

@@ -1,11 +1,13 @@
 'use strict';
 
+const { shouldResumePersistedBuild } = require('../planning/build-site-anchor');
+
 function buildWorldModel({ stateSnapshot = null, memoryContext = null, task = null, usage = null } = {}) {
   const dimension = stateSnapshot?.dimension || memoryContext?.baseLocation?.dimension || 'overworld';
   const remembered = memoryContext || {};
   const sameDimension = (entry) => !entry?.dimension || entry.dimension === dimension;
-  const activeBuild = remembered.activeBuildSite && sameDimension(remembered.activeBuildSite)
-    ? remembered.activeBuildSite : null;
+  const candidate = task?.progress?.activeBuildSite || remembered.activeBuildSite;
+  const activeBuild = candidate && sameDimension(candidate) && (!task || shouldResumePersistedBuild(task, candidate)) ? candidate : null;
   const plan = Array.isArray(task?.plan) ? task.plan : [];
   const done = plan.filter(step => step.status === 'done').length;
   const unresolved = plan.filter(step => !['done', 'skipped'].includes(step.status));

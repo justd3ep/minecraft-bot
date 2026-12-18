@@ -5,6 +5,7 @@ const { BlueprintEngine, isReplaceableGroundCover, isNaturalSiteObstacle, isFixt
 const { matchesBlock, parseProperties } = require('../builder/schematic-library');
 const { executeStructureEdits } = require('./structure-inspector');
 const { clearCreativeTargets } = require('./creative-clear');
+const { clearSurvivalTargets } = require('./survival-clear');
 const { isCreative } = require('../bot/creative');
 const { checkBlockBreakPermission, isNaturalTerrainBlock } = require('../utils/safety');
 const { projectTargets } = require('./construction-verifier');
@@ -24,7 +25,7 @@ function priorProjectBlocks(project) {
 
 async function runBlueprint(bot, data, { config, memoryManager, logger, abortSignal, allowedProtectionNames = [], clearMode = 'none', deadlineAt = null, maxPlacements = null, project = null } = {}) {
   const origin = new Vec3(data.origin.x, data.origin.y, data.origin.z), blueprint = data.blueprint;
-  const ignoreProperties = data.mode === 'survival_best_effort';
+  const ignoreProperties = !isCreative(bot) && data.mode === 'survival_best_effort';
   const maxBlocks = config?.safety?.maxBuildBlocks || 400;
   if ((blueprint.blocks || []).length > maxBlocks) {
     return { ok: false, complete: false, errorCode: 'BLUEPRINT_TOO_LARGE', error: `Blueprint requires ${blueprint.blocks.length} blocks, exceeding MAX_BUILD_BLOCKS (${maxBlocks}).`, remainingBlocks: blueprint.blocks.length };
@@ -113,7 +114,14 @@ async function runBlueprint(bot, data, { config, memoryManager, logger, abortSig
 
 async function runComponent(bot, component, context) {
   let data = component.data;
-  const owned = context.project ? projectTargets(context.project) : null;
+  if (component.kind === 'schematic') {
+    const unsupported = data.blueprint?.unsupported || [];
+    const hasEntities = data.blueprint?.compatibility?.hasEntities ?? (unsupported.includes('entity data') || unsupported.includes('entity or block-entity data'));
+    if (hasEntities && !data.allowPartial) return { ok: false, complete: false, errorCode: 'SCHEMATIC_PREFLIGHT_FAILED', error: 'Saved schematic includes non-block entities that player placement cannot reproduce. Explicit allowPartial is needed for a blocks-only build; the original design was retained.' };
+  }
+  const owned = context.project
+    ? projectTargets(context.project, { onlyClearOrCompleted: component.kind === 'clear' })
+    : null;
   const isOwned = p => !owned || owned.get(`${p.x},${p.y},${p.z}`)?.componentId === component.id;
   if (owned && data.blueprint && data.origin) data = { ...data, blueprint: { ...data.blueprint,
     blocks: data.blueprint.blocks.filter(b => isOwned({ x: data.origin.x + b.dx, y: data.origin.y + b.dy, z: data.origin.z + b.dz })),
@@ -123,7 +131,8 @@ async function runComponent(bot, component, context) {
   if (component.kind === 'clear') {
     const targets = [], b = data.bounds;
     for (let y = b.maxY; y >= b.minY; y--) for (let z = b.minZ; z <= b.maxZ; z++) for (let x = b.minX; x <= b.maxX; x++) { const p = new Vec3(x, y, z); if (isOwned(p)) targets.push(p); }
-    return clearCreativeTargets(bot, targets, { ...context, maxBlocks: context.config?.safety?.projectBatchPlacements || 512,
+    const clearTargets = isCreative(bot) ? clearCreativeTargets : clearSurvivalTargets;
+    return clearTargets(bot, targets, { ...context, maxBlocks: isCreative(bot) ? context.config?.safety?.projectBatchPlacements || 512 : Math.min(32, context.config?.safety?.projectBatchPlacements || 32),
       onlyBlocks: data.onlyBlocks, authorizedStructureBreak: data.authorizedStructureBreak,
       canBreak: block => !data.authorizedStructureBreak && /(?:chest|barrel|furnace|smoker|crafting_table|anvil|_bed|_door|_sign)/.test(block.name) ? { allowed: false, reason: 'Preserved station/fixture' } : { allowed: true } });
   }

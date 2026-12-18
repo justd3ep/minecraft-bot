@@ -116,6 +116,9 @@ class ToolRegistry {
   }
 
   async _executeTool(name, rawArgs, context = {}) {
+    if (this.config?.team?.role && this.config.team.role !== 'standalone') {
+      return { ok: false, tool: name, errorCode: 'TEAM_EXECUTION_DISABLED', error: 'Team tools require the guarded assignment executor; standalone tool execution is disabled for team roles.' };
+    }
     if (context.bot && liveContext(context.bot, this.config).scope !== scopeFor(this.config)) {
       return { ok: false, tool: name, errorCode: 'TASK_CONTEXT_CHANGED', error: 'Connection settings changed. Reconnect before executing work on the new server.' };
     }
@@ -322,9 +325,11 @@ class ToolRegistry {
     });
 
     let timer = null;
+    let execution = null;
     try {
+      execution = Promise.resolve(tool.execute(validation.value, toolContext));
       const result = await Promise.race([
-        Promise.resolve(tool.execute(validation.value, toolContext)),
+        execution,
         cancelled,
         new Promise((_, reject) => {
           timer = setTimeout(() => {
@@ -388,6 +393,11 @@ class ToolRegistry {
         parentSignal.removeEventListener('abort', onParentAbort);
       }
       toolAbortController.signal.removeEventListener('abort', onAbort);
+      // Local background actions must drain before a new human task starts.
+      // The normal cancellation race alone only stops waiting for the tool.
+      if ((context.waitForToolSettlement || context.task?.progress?.modeHandoffPending || context.task?.progress?.directMovementHandoffPending) && toolAbortController.signal.aborted && execution) {
+        await execution.catch(() => {});
+      }
     }
   }
 }

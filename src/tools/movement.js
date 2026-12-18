@@ -8,6 +8,7 @@ const { stopPathfinder } = require('../bot/plugins');
 const { isCreative, flyTo, flyNear } = require('../bot/creative');
 const { runWithMovementLock } = require('../planning/movement-arbiter');
 const { escapeEnclosure } = require('../planning/enclosure-escape');
+const { resolvePlayerTarget, describePlayerTracking, waitForPlayerTarget } = require('../bot/player-tracker');
 
 const botExploreMemory = new WeakMap();
 const botFollowCleanup = new WeakMap();
@@ -29,11 +30,16 @@ function attachFollowMonitor(bot, player, distance, config, { memoryManager = nu
   let lastEscapeAt = 0;
   let flyingFallback = false;
   let escaping = false;
+  let reacquiring = false;
+  const controller = new AbortController();
+  const mode = bot.game?.gameMode, dimension = bot.game?.dimension;
 
   const tryRecoverContinuousFollow = async (reason) => {
+    if (controller.signal.aborted) return;
+    if (reacquiring) return;
     if (!player?.entity?.position || !bot.entity?.position) return;
     await tryOpenAdjacentClosedDoor(bot, activatedDoors);
-    if (reason !== 'noPath') return;
+    if (reason !== 'noPath' && reason !== 'timeout') return;
     const now = Date.now();
     if (isCreative(bot) && !flyingFallback && now - lastNoPathAt >= 3500) {
       if (bot.entity.position.distanceTo(player.entity.position) <= Math.max(distance + 1.5, 3)) return;
@@ -44,6 +50,7 @@ function attachFollowMonitor(bot, player, distance, config, { memoryManager = nu
           range: Math.max(distance, 2),
           timeoutMs: Math.min(12000, config.safety.toolExecutionTimeoutMs),
           maxDistance: config.safety.maxNavigationDistance,
+          abortSignal: controller.signal,
         });
         return;
       } catch (_err) {
@@ -60,8 +67,9 @@ function attachFollowMonitor(bot, player, distance, config, { memoryManager = nu
           config,
           memoryManager,
           logger,
+          abortSignal: controller.signal,
         });
-        if (res.escaped) {
+        if (res.escaped && !controller.signal.aborted) {
           bot.pathfinder?.setGoal?.(new goals.GoalFollow(player.entity, distance), true);
         }
       } catch (_err) {
@@ -73,24 +81,48 @@ function attachFollowMonitor(bot, player, distance, config, { memoryManager = nu
   };
 
   const onPathUpdate = (res) => {
-    if (res?.status === 'noPath' || res?.status === 'partial') {
+    if (res?.status === 'noPath' || res?.status === 'partial' || res?.status === 'timeout') {
       void tryRecoverContinuousFollow(res.status);
     }
   };
-  const onStop = () => stopFollowMonitor(bot);
+  const onStop = () => { stopPathfinder(bot); stopFollowMonitor(bot); };
+  const onGame = () => { if (bot.game?.gameMode !== mode || bot.game?.dimension !== dimension) onStop(); };
 
   const doorCheckTimer = setInterval(() => {
+    const target = resolvePlayerTarget(bot, player.username);
+    if (!target.position) { logger?.debug?.(`Follow stopped: ${playerLocationError(player.username, target.reason).error}`); onStop(); return; }
+    if (!target.entity && !reacquiring) {
+      reacquiring = true;
+      stopPathfinder(bot);
+      void approachPlayer(bot, player.username, distance, { config, memoryManager, logger, abortSignal: controller.signal }).then(result => {
+        if (controller.signal.aborted) return;
+        const current = resolvePlayerTarget(bot, player.username);
+        if (!result.ok || !current.entity) { onStop(); return; }
+        player.entity = current.entity;
+        bot.pathfinder?.setGoal?.(new goals.GoalFollow(current.entity, distance), true);
+      }).catch(() => { if (!controller.signal.aborted) onStop(); }).finally(() => { reacquiring = false; });
+      return;
+    }
+    if (target.entity && target.entity !== player.entity) {
+      player.entity = target.entity;
+      bot.pathfinder?.setGoal?.(new goals.GoalFollow(target.entity, distance), true);
+    }
     void tryOpenAdjacentClosedDoor(bot, activatedDoors);
   }, 1200);
   if (typeof doorCheckTimer.unref === 'function') doorCheckTimer.unref();
 
   bot.on('path_update', onPathUpdate);
   bot.once?.('end', onStop);
+  bot.on('game', onGame);
+  bot._followingPlayerName = player.username;
   botFollowCleanup.set(bot, () => {
+    controller.abort();
     clearInterval(doorCheckTimer);
+    bot._followingPlayerName = null;
     if (typeof bot.removeListener === 'function') {
       bot.removeListener('path_update', onPathUpdate);
       bot.removeListener('end', onStop);
+      bot.removeListener('game', onGame);
     }
   });
 }
@@ -203,6 +235,7 @@ async function _navigateWithRecoveryInner(bot, goal, { timeoutMs = 35000, abortS
       if (results.status === 'noPath') {
         fail('NO_PATH', 'Pathfinder could not find a safe route to the destination.');
       }
+      if (results.status === 'timeout') fail('PATH_SEARCH_TIMEOUT', 'Path search exhausted its adaptive budget before finding a route.');
     };
 
     const onAbort = () => fail('CANCELLED', 'Navigation cancelled.');
@@ -432,6 +465,57 @@ async function travelToPosition(bot, target, { arriveRange = 3, config = {}, mem
   return { ok: true, legsCompleted };
 }
 
+function playerLocationError(username, reason) {
+  return { ok: false, errorCode: reason === 'offline' ? 'PLAYER_OFFLINE' : reason === 'not_reacquired' ? 'PLAYER_NOT_REACQUIRED' : 'PLAYER_LOCATION_UNKNOWN',
+    error: reason === 'offline' ? `Player "${username}" left the server.`
+      : reason === 'not_reacquired' ? `Reached ${username}'s last observed area, but the server has not sent their current position. Send current coordinates.`
+        : `No recent position received for "${username}" in this dimension. Send coordinates (come to x y z), or enter the server's entity tracking range; facing the bot is unnecessary.` };
+}
+
+async function approachPlayer(bot, username, distance, { config, memoryManager, logger, abortSignal }) {
+  const deadline = Date.now() + (config.safety.toolExecutionTimeoutMs || 45000);
+  let escaped = false;
+  for (let leg = 0; leg < 16 && Date.now() < deadline; leg++) {
+    if (abortSignal?.aborted) throw Object.assign(new Error('Player navigation cancelled.'), { code: 'CANCELLED' });
+    const player = resolvePlayerTarget(bot, username);
+    if (!player.position) return playerLocationError(username, player.reason);
+    const target = new Vec3(player.position.x, player.position.y, player.position.z);
+    const safety = checkNavigationSafety(bot, target, config);
+    if (!safety.allowed) return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
+    const gap = bot.entity.position.distanceTo(target);
+    if (gap <= distance + 0.35) {
+      if (player.live) { stopPathfinder(bot); return { ok: true, mode: 'arrived', player: player.username, distanceFromPlayer: Number(gap.toFixed(2)) }; }
+      // Give nearby entity tracking packets a bounded chance to arrive.
+      await new Promise(resolve => setTimeout(resolve, 250));
+      const current = resolvePlayerTarget(bot, username);
+      if (!current.live) return playerLocationError(username, 'not_reacquired');
+      continue;
+    }
+    const origin = bot.entity.position;
+    const horizontal = Math.hypot(target.x - origin.x, target.z - origin.z);
+    const intermediate = horizontal > 32;
+    const point = intermediate ? new Vec3(origin.x + (target.x - origin.x) * 32 / horizontal, origin.y, origin.z + (target.z - origin.z) * 32 / horizontal) : target;
+    const remainingMs = Math.max(1, deadline - Date.now());
+    try {
+      if (isCreative(bot)) {
+        await moveCreativeSafely(bot, point, { range: Math.max(distance, 1.5), timeoutMs: remainingMs, abortSignal,
+          maxDistance: config.safety.maxNavigationDistance, config, memoryManager, logger });
+      } else {
+        await tryOpenAdjacentClosedDoor(bot, new Set());
+        const goal = intermediate ? new goals.GoalNearXZ(point.x, point.z, 2) : new goals.GoalNear(point.x, point.y, point.z, distance);
+        await navigateWithRecovery(bot, goal, { timeoutMs: remainingMs, abortSignal });
+      }
+    } catch (error) {
+      if (abortSignal?.aborted || error.code === 'CANCELLED') throw error;
+      if (escaped || !['NO_PATH', 'BOT_STUCK', 'PATH_SEARCH_TIMEOUT'].includes(error.code)) throw error;
+      escaped = true;
+      const recovery = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
+      if (!recovery.escaped) throw error;
+    }
+  }
+  return { ok: false, errorCode: 'PLAYER_NAVIGATION_TIMEOUT', error: `Could not reach the current position of "${username}" within the navigation budget.` };
+}
+
 function createMovementTools({ config, memoryManager, logger } = {}) {
   return [
     {
@@ -456,6 +540,7 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
         additionalProperties: false,
       },
       async execute({ x, y, z, range = 1.5 }, { bot, abortSignal }) {
+        stopFollowMonitor(bot);
         const target = new Vec3(x, y, z);
         const safety = checkNavigationSafety(bot, target, config);
         if (!safety.allowed) {
@@ -524,76 +609,27 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
         additionalProperties: false,
       },
       async execute({ username, distance = 2.5, comeOnce = false }, { bot, abortSignal }) {
-        const player = Object.values(bot.players || {}).find(
-          (p) => p?.username?.toLowerCase() === username.trim().toLowerCase()
-        );
-        if (!player || !player.entity) {
-          return {
-            ok: false,
-            errorCode: 'PLAYER_NOT_VISIBLE',
-            error: `Player "${username}" is either offline or too far away to locate.`,
-          };
+        bot._playerNavigationActive = (bot._playerNavigationActive || 0) + 1;
+        try {
+        stopFollowMonitor(bot);
+        let player = resolvePlayerTarget(bot, username);
+        if (!player.position) player = await waitForPlayerTarget(bot, username, { abortSignal });
+        if (abortSignal?.aborted) throw Object.assign(new Error('Player navigation cancelled.'), { code: 'CANCELLED' });
+        if (!player.position) {
+          const tracking = describePlayerTracking(bot, username);
+          const failure = { ...playerLocationError(username, player.reason), tracking };
+          logger?.warn?.(`[Navigation] follow_player ${username}: ${failure.errorCode}; ${JSON.stringify(tracking)}`);
+          return failure;
         }
-
-        const safety = checkNavigationSafety(bot, player.entity.position, config);
-        if (!safety.allowed) {
-          return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
+        logger?.info?.(`[Navigation] ${comeOnce ? 'Come to' : 'Follow'} ${player.username}: ${player.live ? 'live entity' : 'recent observed position'} at (${Math.floor(player.position.x)}, ${Math.floor(player.position.y)}, ${Math.floor(player.position.z)}).`);
+        if (comeOnce || !player.live) {
+          const arrival = await approachPlayer(bot, username, distance, { config, memoryManager, logger, abortSignal });
+          if (!arrival.ok || comeOnce) return arrival;
+          player = resolvePlayerTarget(bot, username);
+          if (!player.entity) return playerLocationError(username, 'not_reacquired');
         }
-
-        if (comeOnce) {
-          stopFollowMonitor(bot);
-          const target = player.entity.position;
-          const goal = new goals.GoalNear(target.x, target.y, target.z, distance);
-          await tryOpenAdjacentClosedDoor(bot, new Set());
-          try {
-            await navigateWithRecovery(bot, goal, {
-              timeoutMs: config.safety.toolExecutionTimeoutMs,
-              abortSignal,
-            });
-          } catch (navErr) {
-            if (abortSignal?.aborted || navErr?.code === 'CANCELLED') {
-              throw navErr;
-            }
-            if (!isCreative(bot)) {
-              if (!['NO_PATH', 'BOT_STUCK'].includes(navErr?.code)) throw navErr;
-              const esc = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
-              if (!esc?.escaped) throw navErr;
-              await navigateWithRecovery(bot, goal, {
-                timeoutMs: config.safety.toolExecutionTimeoutMs,
-                abortSignal,
-              });
-            } else {
-              await tryOpenAdjacentClosedDoor(bot, new Set());
-              try {
-                await flyNear(bot, target, {
-                  range: Math.max(distance, 2),
-                  timeoutMs: config.safety.toolExecutionTimeoutMs,
-                  abortSignal,
-                  maxDistance: config.safety.maxNavigationDistance,
-                });
-              } catch (_flightErr) {
-                const esc = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
-                if (!esc?.escaped) throw navErr;
-                try {
-                  await flyNear(bot, target, {
-                    range: Math.max(distance, 2),
-                    timeoutMs: config.safety.toolExecutionTimeoutMs,
-                    abortSignal,
-                    maxDistance: config.safety.maxNavigationDistance,
-                  });
-                } catch (_retryFlightErr) {
-                  throw navErr;
-                }
-              }
-            }
-          }
-          return {
-            ok: true,
-            mode: 'arrived',
-            player: player.username,
-          };
-        }
-
+        const safety = checkNavigationSafety(bot, player.position, config);
+        if (!safety.allowed) return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
         await tryOpenAdjacentClosedDoor(bot, new Set());
         bot.pathfinder.setGoal(new goals.GoalFollow(player.entity, distance), true);
         attachFollowMonitor(bot, player, distance, config, { memoryManager, logger });
@@ -603,6 +639,7 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
           player: player.username,
           followDistance: distance,
         };
+        } finally { bot._playerNavigationActive = Math.max(0, bot._playerNavigationActive - 1); }
       },
     },
     {

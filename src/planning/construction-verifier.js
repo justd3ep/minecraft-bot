@@ -19,11 +19,18 @@ function targetMatches(actual, p, bot) {
   return matchesBlock(actual, p, { ignoreProperties: p.ignoreProperties }) && checkFixtureSupport(bot, new Vec3(p.x, p.y, p.z), p.block).ok;
 }
 
-function projectTargets(project) {
+function projectTargets(project, { onlyClearOrCompleted = false } = {}) {
   const targets = new Map();
   let componentId;
   const put = target => targets.set(key(target), { ...target, componentId });
-  for (const component of activeComponents(project)) {
+  const active = activeComponents(project).filter(c => !onlyClearOrCompleted || c.kind === 'clear' || c.complete === true);
+  // Site-prep 'clear' components apply first so non-superseded builds/edits
+  // retain cell ownership even when clear_area is recorded afterward.
+  const ordered = [
+    ...active.filter(c => c.kind === 'clear'),
+    ...active.filter(c => c.kind !== 'clear'),
+  ];
+  for (const component of ordered) {
     componentId = component.id;
     const d = component.data;
     if (d.blueprint && d.origin) {

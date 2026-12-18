@@ -1,5 +1,11 @@
 'use strict';
 
+function isCompletionStatement(instruction) {
+  const text = String(instruction || '').trim();
+  if (/^(?:please\s+)?(?:make|build|construct|check|inspect|verify|ensure|finish|complete|repair|fix|resume|continue|can\s+you|could\s+you)\b/i.test(text)) return false;
+  return /^[^?!.]{1,100}\b(?:is|was|has\s+been|already)\s+(?:already\s+)?(?:done|finished|complete|completed|built)\s*[.!]*$/i.test(text);
+}
+
 function isUndoExplanation(text) {
   return /\b(?:how to|how do i|how can i|explain how to|tell me how to)\b.*\b(?:undo|rollback|revert|roll\s+back)\b/i.test(text);
 }
@@ -15,6 +21,7 @@ function isUndoBuildObjective(instruction) {
 
 function getStructureObjective(instruction) {
   const text = String(instruction || '').trim();
+  if (isCompletionStatement(text)) return null;
   if (isUndoExplanation(text)) return null;
   if (isUndoBuildObjective(text)) return null;
   // A leading inspection/question clause does not cancel a later action:
@@ -48,6 +55,7 @@ function getTaskStructureObjective(task) {
 
 function isGameplayObjective(instruction) {
   const text = String(instruction || '').trim();
+  if (isCompletionStatement(text)) return false;
   if (isUndoExplanation(text)) return false;
   if (isUndoBuildObjective(text)) return true;
   if (getStructureObjective(text)) return true;
@@ -97,6 +105,7 @@ function isVerifiedSchematic(result) {
 }
 
 module.exports = {
+  isCompletionStatement,
   isUndoBuildObjective,
   getStructureObjective,
   getTaskStructureObjective,

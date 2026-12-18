@@ -290,7 +290,7 @@ function evaluateSurvivalState(bot, config) {
       const isHostile = entity.type === 'hostile' || HOSTILE_MOB_TYPES.has(name);
       if (!isHostile) continue;
       const distance = bot.entity.position.distanceTo(entity.position);
-      if (distance <= 16) {
+      if (distance <= (config.safety.hostileDetectionRadius ?? 32)) {
         nearbyHostiles.push({
           id: entity.id,
           name: entity.name || 'hostile',

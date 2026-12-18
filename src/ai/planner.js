@@ -8,6 +8,9 @@ const { getActiveBuildSite, formatActiveBuildHint } = require('../planning/build
 const { LocalThoughtCache } = require('../brain/local-thought-cache');
 const { verifyTaskCompletion } = require('../planning/completion-verifier');
 const { buildCompactPromptState } = require('../bot/events');
+const { normalizeGameMode } = require('../utils/game-mode');
+const { SkillLoader } = require('../skills/skill-loader');
+const path = require('path');
 
 function compactSkillReminder(skills, maxChars = 1100) {
   const lines = [];
@@ -45,6 +48,23 @@ class Planner {
     this._fallbackThoughtCache = null;
   }
 
+  survivalGuidance(stateSnapshot, bot) {
+    const raw = bot?.game?.gameMode ?? stateSnapshot?.gameMode;
+    if (raw === undefined || raw === null || normalizeGameMode(raw) !== 'survival') return null;
+    let skill = this.skillLoader?.getSkill?.('early-survival');
+    if (!skill) {
+      this._survivalSkillLoader ||= new SkillLoader(this.skillLoader?.skillsDir || this.config?.storage?.skillsDir || path.resolve(__dirname, '../../skills'));
+      skill = this._survivalSkillLoader.getSkill('early-survival');
+    }
+    if (!skill?.enabled || !skill.body) {
+      if (!this._survivalSkillWarning) this.logger?.warn?.('Standing Survival guidance is missing or disabled: skills/early-survival/SKILL.md.');
+      this._survivalSkillWarning = true;
+      return null;
+    }
+    return { id: skill.id, name: skill.name, description: skill.description,
+      body: `STANDING SURVIVAL GUIDANCE: Keep the current objective/project. Apply only unmet prerequisites from live inventory. The starter's completion milestone applies only to the automatic starter task.\n${skill.body}` };
+  }
+
   getLocalThoughtCache() {
     if (this.memoryManager?.experienceBrain?.localThoughts) {
       return this.memoryManager.experienceBrain.localThoughts;
@@ -68,7 +88,7 @@ class Planner {
       !/\b(new\s+(?:spot|site|location)|somewhere\s+else|start\s+over|abandon|cancel|repair|fix|dragon|nether)\b/i.test(text)
     ) {
       const dim = stateSnapshot?.dimension || 'overworld';
-      const activeSite = getActiveBuildSite({ memoryManager: this.memoryManager, dimension: dim });
+      const activeSite = getActiveBuildSite({ task: { instruction }, memoryManager: this.memoryManager, dimension: dim });
       if (
         activeSite?.tool === 'build_schematic' &&
         activeSite.planId &&
@@ -123,7 +143,7 @@ class Planner {
     onThought = null,
     onChecklistUpdate = null,
   }) {
-    if (!task || task._localThoughtAttempted) return null;
+    if (!task || task._localThoughtAttempted || task.progress?.requiredSkillIds?.length) return null;
     const registry = this.toolCaller?.registry;
     if (!registry || typeof registry.executeTool !== 'function') return null;
 
@@ -409,7 +429,15 @@ class Planner {
    * Decompose a natural-language instruction into an ordered task plan.
    * Uses fast local decomposition by default to save an LLM round-trip, or OpenRouter when AI_LLM_DECOMPOSE=true.
    */
-  async decomposeObjective({ instruction, stateSnapshot = null, memoryContext = null, requestedBy = null, abortSignal = null }) {
+  async decomposeObjective({ instruction, stateSnapshot = null, memoryContext = null, requestedBy = null, abortSignal = null, requiredSkillIds = [] }) {
+    // A pinned Markdown workflow supplies its checklist without a second model request.
+    const playbookSteps = requiredSkillIds.flatMap(id => {
+      const skill = this.skillLoader?.getSkill(id);
+      return skill?.enabled ? String(skill.body).split(/\r?\n/).filter(line => /^\d+\.\s/.test(line)) : [];
+    });
+    if (playbookSteps.length) return playbookSteps.map((line, index) => ({
+      index, title: line.replace(/^\d+\.\s*/, '').slice(0, 120), type: 'general', status: index === 0 ? 'in_progress' : 'pending',
+    }));
     const localMatch = this.matchLocalThoughtProcess({ instruction, stateSnapshot, requestedBy });
     if (localMatch && Array.isArray(localMatch.steps) && localMatch.steps.length > 0) {
       return localMatch.steps.map((s, idx) => ({
@@ -485,7 +513,7 @@ class Planner {
     onChecklistUpdate = null,
   }) {
     this.preload();
-    const systemPrompt = this._preloadedSystemPrompt;
+    let systemPrompt = this._preloadedSystemPrompt;
 
     const memoryContext = this.memoryManager
       ? this.memoryManager.getRelevantContext({
@@ -493,6 +521,7 @@ class Planner {
           position: stateSnapshot?.position || bot?.entity?.position || null,
           dimension: stateSnapshot?.dimension || bot?.game?.dimension || 'overworld',
           stateSnapshot,
+          task,
         })
       : null;
     const { buildWorldModel } = require('../brain/world-model');
@@ -507,12 +536,33 @@ class Planner {
     const skillQuery = conversationHistory?.length && currentStepTitle
       ? `${task.instruction} ${currentStepTitle}`
       : task.instruction;
-    const matchedSkills = this.skillLoader
+    const relevantSkills = this.skillLoader
       ? this.skillLoader.getRelevantSkills(skillQuery, {
           maxSkills: fastMode ? 2 : 3,
           maxCharsPerSkill: fastMode ? 1700 : 2000,
         })
       : [];
+    const requiredSkills = (task.progress?.requiredSkillIds || [])
+      .map(id => this.skillLoader?.getSkill?.(id))
+      .filter(skill => skill?.enabled && skill.body)
+      .map(skill => ({ id: skill.id, name: skill.name, description: skill.description, body: skill.body.slice(0, fastMode ? 1700 : 2000) }));
+    const survivalGuidance = this.survivalGuidance(stateSnapshot, bot);
+    const liveMode = bot?.game?.gameMode ?? stateSnapshot?.gameMode;
+    if (liveMode !== undefined && normalizeGameMode(liveMode) !== 'survival') {
+      for (let i = requiredSkills.length - 1; i >= 0; i--) if (requiredSkills[i].id === 'early-survival') requiredSkills.splice(i, 1);
+    }
+    if (survivalGuidance) {
+      const prior = requiredSkills.findIndex(s => s.id === survivalGuidance.id);
+      if (prior >= 0) requiredSkills.splice(prior, 1);
+      requiredSkills.unshift(survivalGuidance);
+      systemPrompt += `\n\n${survivalGuidance.body}`;
+    }
+    const requiredIds = new Set(requiredSkills.map(skill => skill.id));
+    const matchedSkills = [...requiredSkills, ...relevantSkills.filter(skill => !requiredIds.has(skill.id) &&
+      (skill.id !== 'early-survival' || survivalGuidance))].slice(0, fastMode ? 2 : 3);
+    const promptSkill = skill => survivalGuidance && skill.id === survivalGuidance.id && task.requestedBy !== 'survival-starter'
+      ? { ...skill, body: 'The complete early-survival skill is pinned in the system message for every request. Apply only unmet prerequisites while preserving the current objective.' }
+      : skill;
 
     const toolCategories = this.selectToolCategories({
       instruction: task.instruction,
@@ -520,6 +570,9 @@ class Planner {
       recoveryHint,
       stateSnapshot,
     });
+    if ((survivalGuidance || task.progress?.modeChange?.to === 'survival') && Array.isArray(toolCategories)) {
+      for (const category of ['combat', 'crafting', 'mining']) if (!toolCategories.includes(category)) toolCategories.push(category);
+    }
 
     const messages = Array.isArray(conversationHistory) ? [...conversationHistory] : [];
 
@@ -552,9 +605,10 @@ class Planner {
           memoryContext,
           worldModel,
           learnedLessons,
-          matchedSkills,
+          matchedSkills: matchedSkills.map(promptSkill),
           taskPlan: task.plan,
           activeBuildSite: activeBuild,
+          task,
         }),
       });
     } else {
@@ -570,12 +624,13 @@ class Planner {
       const updateLines = [
         `CYCLE UPDATE (step ${task.currentStep + 1}/${Math.max(1, task.plan.length)}):`,
         `CURRENT OBJECTIVE: "${task.instruction}"`,
+        task.progress?.modeChange ? `BUILD MODE HANDOFF: ${JSON.stringify(task.progress.modeChange)}. Keep the same project/design/site. Survival: acquire missing tools/materials/food and resume. Creative: skip gathering and continue the saved build.` : '',
         `LIVE CONTEXT: ${JSON.stringify(task.progress?.executionContext || {})}. Prior commands and learned examples are history, not pending instructions. Only execute the current objective.`,
         `LIVE GAME MODE: ${stateSnapshot?.gameMode ?? bot?.game?.gameMode ?? 'unknown'}. Capabilities: ${JSON.stringify(stateSnapshot?.capabilities || {})}. Creative has unlimited obtainable items, flight, and tool-free breaking; do not mine resources or collect food for construction.`,
         task.progress?.projectId ? `SAVED PROJECT: ${JSON.stringify(memoryContext?.projects?.find(project => project.id === task.progress.projectId) || { id: task.progress.projectId })}. Continue at the original coordinates; do not select a new house/site.` : '',
         activeBuild ? formatActiveBuildHint(activeBuild) : '',
         checklistSummary,
-        matchedSkills.length ? `CURRENT SKILL GUIDANCE:\n${compactSkillReminder(matchedSkills)}` : '',
+        matchedSkills.length ? `CURRENT SKILL GUIDANCE:\n${requiredSkills.length ? requiredSkills.map(promptSkill).map(skill => `${skill.name}:\n${skill.body}`).join('\n') + '\n' + compactSkillReminder(matchedSkills.filter(skill => !requiredIds.has(skill.id)), 600) : compactSkillReminder(matchedSkills)}` : '',
         `WORLD MODEL: ${JSON.stringify({ checklist: worldModel.checklist, activeBuild: worldModel.activeBuild, knownLocations: worldModel.knownLocations })}`,
         memoryContext?.experienceBrain ? `EXPERIENCE BRAIN (observed evidence; adapt to current state): ${JSON.stringify(memoryContext.experienceBrain)}` : '',
         stateSnapshot
@@ -666,6 +721,7 @@ class Planner {
     const registry = this.toolCaller?.registry;
     const cachedPlan = (
       this.config?.ai?.enablePromptCache !== false &&
+      !task.progress?.requiredSkillIds?.length &&
       !task.progress?.localProjectPending &&
       !task.progress?.projectId &&
       !task.progress?.resumeExistingProject &&
@@ -732,7 +788,7 @@ class Planner {
       cycleResult = {
         status: 'budget_exhausted',
         localContinuation: true,
-        messages: [...messages, { role: 'user', content: 'LOCAL SAVED-PROJECT RESULT: ' + JSON.stringify({ projectId: result.projectId, complete: result.complete, remainingBlocks: result.remainingBlocks, pendingComponents: result.pendingComponents, errorCode: result.errorCode }) }],
+        messages: [...messages, { role: 'user', content: 'LOCAL SAVED-PROJECT RESULT: ' + JSON.stringify({ projectId: result.projectId, complete: result.complete, remainingBlocks: result.remainingBlocks, pendingComponents: result.pendingComponents, errorCode: result.errorCode, missingMaterials: result.missingMaterials, error: result.error }) }],
         executedTools: [{ name: 'continue_project', args, result }],
       };
     } else if (!cycleResult) {

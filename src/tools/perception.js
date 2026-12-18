@@ -54,14 +54,14 @@ function createPerceptionTools({ config, memoryManager }) {
           radius: {
             type: 'integer',
             minimum: 4,
-            maximum: 32,
-            default: 16,
-            description: 'Search radius in blocks (4 to 32).',
+            maximum: 64,
+            default: 32,
+            description: 'Search radius in loaded blocks (4 to 64). Explore to load more terrain.',
           },
         },
         additionalProperties: false,
       },
-      async execute({ radius = 16 }, { bot }) {
+      async execute({ radius = 32 }, { bot }) {
         const pos = bot.entity.position;
         const interestingBlockNames = [
           'oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log',

@@ -3,31 +3,8 @@
 const { getStructureObjective } = require('../ai/objective');
 const { isCreative, flyTo } = require('../bot/creative');
 const { travelToPosition } = require('../tools/movement');
-const { explicitNew, leavingProject } = require('../memory/build-projects');
-
-const DISTINCT_STRUCTURE_WORDS = [
-  'bridge',
-  'tower',
-  'castle',
-  'skyscraper',
-  'city',
-  'arch',
-  'dome',
-  'sphere',
-  'cylinder',
-  'cone',
-  'pyramid',
-  'wall',
-  'road',
-  'fountain',
-  'lamppost',
-  'bench',
-  'obelisk',
-  'lighthouse',
-  'windmill',
-  'statue',
-  'portal',
-];
+const { explicitNew, leavingProject, resumeRequest } = require('../memory/build-projects');
+const { requestedTemplates } = require('../memory/project-state');
 
 function sameOrigin(a, b) {
   return Boolean(
@@ -69,48 +46,52 @@ function hasDistantTargetCoordinates(instruction, savedSite) {
   return sawFar && !sawNear;
 }
 
+function buildSiteMatchesRequest(instruction, savedSite) {
+  const requested = requestedTemplates(instruction);
+  if (!requested.length) return true;
+  const template = requestedTemplates(savedSite?.template);
+  const label = [savedSite?.blueprintName, savedSite?.filename, savedSite?.instruction]
+    .filter(Boolean).join(' ').replace(/[_-]+/g, ' ').replace(/([a-z])(\d)/gi, '$1 $2');
+  const saved = template.length ? template : requestedTemplates(label);
+  return saved.length > 0 && requested.some(kind => saved.includes(kind));
+}
+
 function shouldResumePersistedBuild(task, savedSite) {
-  if (!savedSite || !savedSite.origin) return false;
-  if (savedSite.remainingBlocks !== undefined && savedSite.remainingBlocks <= 0) return false;
-
-  const instruction = String(task?.instruction || '');
-  if (isRelocationRequested(instruction)) return false;
+  if (!savedSite?.origin) return false;
+  if (Number.isFinite(savedSite.remainingBlocks) && savedSite.remainingBlocks <= 0) return false;
+  const instruction = String(task?.progress?.command || task?.instruction || '');
   if (hasDistantTargetCoordinates(instruction, savedSite)) return false;
-  if ((task?.rerunAttempt || 0) > 0) return true;
-
-  const explicitResume = /\b(resume|continue|keep\s+building|keep\s+going|finish|complete|back\s+to)\b/i.test(instruction);
-  if (!savedSite.committed) {
-    return explicitResume;
-  }
-
-  if (explicitResume) return true;
-
-  const obj = getStructureObjective(instruction);
-  if (obj !== 'build' && obj !== 'repair') return false;
-
-  const lower = instruction.toLowerCase();
-  const savedLabel = [savedSite.blueprintName, savedSite.template, savedSite.filename]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase();
-
-  for (const kind of DISTINCT_STRUCTURE_WORDS) {
-    if (new RegExp(`\\b${kind}s?\\b`, 'i').test(lower) && !savedLabel.includes(kind)) {
-      return false;
-    }
-  }
-  return true;
+  if (!buildSiteMatchesRequest(instruction, savedSite)) return false;
+  const projectId = task?.progress?.projectId;
+  if (projectId && savedSite.projectId && projectId !== savedSite.projectId) return false;
+  const sameTask = Boolean(task?.id && savedSite.taskId === task.id && (!savedSite.instruction || savedSite.instruction === instruction));
+  if (isRelocationRequested(instruction) && !sameTask) return false;
+  const owned = Boolean(sameTask || (projectId && savedSite.projectId === projectId) ||
+    (!savedSite.taskId && savedSite.instruction === instruction && task?.progress?.activeBuildSite === savedSite));
+  // Historical builds become active only for their own task or a resume request.
+  if (owned && (getStructureObjective(instruction) || task?.progress?.inferredConstruction)) return true;
+  return resumeRequest(instruction) || ((task?.rerunAttempt || 0) > 0 && Boolean(getStructureObjective(instruction)));
 }
 
 function hydrateTaskBuildAnchor({ task = null, memoryManager = null, dimension = 'overworld' } = {}) {
-  if (task && isRelocationRequested(task.instruction)) {
+  if (task && isRelocationRequested(task.progress?.command || task.instruction) &&
+      !shouldResumePersistedBuild(task, task.progress?.activeBuildSite)) {
     if (task.progress) task.progress.activeBuildSite = null;
     memoryManager?.clearActiveBuildSite?.();
     return null;
   }
   if (task?.progress?.activeBuildSite) {
-    if (hasDistantTargetCoordinates(task.instruction, task.progress.activeBuildSite)) return null;
-    return task.progress.activeBuildSite;
+    const bound = task.progress.activeBuildSite;
+    if ((!bound.dimension || bound.dimension === dimension) && shouldResumePersistedBuild(task, bound)) return bound;
+    task.progress.activeBuildSite = null;
+    // Persisted model turns/checklists may contain instructions generated from
+    // this invalid anchor. Replan the current request without replaying them.
+    task.progress.conversationHistory = [];
+    if (task.progress.selectedBuildSite && sameOrigin(bound.origin, {
+      x: task.progress.selectedBuildSite.originX, y: task.progress.selectedBuildSite.originY, z: task.progress.selectedBuildSite.originZ,
+    })) delete task.progress.selectedBuildSite;
+    task.plan = [];
+    task.currentStep = 0;
   }
   if (!memoryManager || typeof memoryManager.getActiveBuildSite !== 'function') {
     return null;
@@ -144,6 +125,9 @@ function anchorPendingBuildSite({ task = null, memoryManager = null, dimension =
     ...(existing || {}),
     ...site,
     dimension,
+    taskId: task?.id || site.taskId || existing?.taskId || null,
+    projectId: task?.progress?.projectId || site.projectId || existing?.projectId || null,
+    instruction: task?.progress?.command || task?.instruction || site.instruction || existing?.instruction || null,
     committed: Boolean(existing?.committed || site.committed),
     origin: {
       x: Math.floor(site.origin.x),
@@ -181,6 +165,9 @@ function recordBuildProgress({ task = null, memoryManager = null, dimension = 'o
     ...(existing && sameOrigin(existing.origin, site.origin) ? existing : {}),
     ...site,
     dimension,
+    taskId: task?.id || site.taskId || existing?.taskId || null,
+    projectId: task?.progress?.projectId || site.projectId || existing?.projectId || null,
+    instruction: task?.progress?.command || task?.instruction || site.instruction || existing?.instruction || null,
     committed,
     origin: {
       x: Math.floor(site.origin.x),
@@ -256,6 +243,7 @@ module.exports = {
   isLeaveProjectRequested,
   isRelocationRequested,
   hasDistantTargetCoordinates,
+  buildSiteMatchesRequest,
   shouldResumePersistedBuild,
   hydrateTaskBuildAnchor,
   getActiveBuildSite,

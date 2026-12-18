@@ -52,7 +52,7 @@ function formatBlockEntry(mc, name, properties = {}, blocks, air, unsupported, p
   if (propKeys.length || def.boundingBox !== 'block' || !mc.itemsByName[cleanName] || /^(sand|red_sand|gravel|.*_concrete_powder)$/.test(cleanName)) {
     unsupported.add(cleanName);
   }
-  if (hasNbt) unsupported.add('entity or block-entity data');
+  if (hasNbt) unsupported.add('block-entity data');
   blocks.push({
     dx: pos.x,
     dy: pos.y,
@@ -67,6 +67,8 @@ function formatBlockEntry(mc, name, properties = {}, blocks, air, unsupported, p
 }
 
 function buildCompatibilityReport({ filename, format, dimensions, blocks, air, unsupported }) {
+  const hasEntities = unsupported.includes('entity data');
+  const hasBlockEntities = unsupported.includes('block-entity data');
   return {
     filename,
     format,
@@ -76,7 +78,9 @@ function buildCompatibilityReport({ filename, format, dimensions, blocks, air, u
     solidBlockCount: blocks.length,
     airBlockCount: air.length,
     requiresBestEffortInSurvival: unsupported.length > 0,
-    hasEntitiesOrNbt: unsupported.includes('entity or block-entity data'),
+    hasEntities,
+    hasBlockEntities,
+    hasEntitiesOrNbt: hasEntities || hasBlockEntities,
     unsupportedStates: unsupported,
   };
 }
@@ -118,7 +122,12 @@ async function loadSchematic(filename, version) {
   const file = await fs.realpath(path.join(root, filename));
   if (path.dirname(file) !== root) throw new Error('Schematic must be inside the local library.');
   if ((await fs.stat(file)).size > 4 * 1024 * 1024) throw new Error('Schematic file exceeds 4 MiB.');
-  let bytes = await fs.readFile(file);
+  return parseSchematicBuffer(filename, await fs.readFile(file), version);
+}
+
+async function parseSchematicBuffer(filename, sourceBytes, version) {
+  if (!Buffer.isBuffer(sourceBytes) || sourceBytes.length > 4 * 1024 * 1024) throw new Error('Schematic source must be a buffer of at most 4 MiB.');
+  let bytes = sourceBytes;
   if (bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = zlib.gunzipSync(bytes, { maxOutputLength: 16 * 1024 * 1024 });
   const tree = nbt.parseUncompressed(bytes);
   let data = nbt.simplify(tree);
@@ -136,7 +145,7 @@ async function loadSchematic(filename, version) {
     const blocks = [];
     const air = [];
     const unsupported = new Set();
-    if (Array.isArray(data.entities) && data.entities.length > 0) unsupported.add('entity or block-entity data');
+    if (Array.isArray(data.entities) && data.entities.length > 0) unsupported.add('entity data');
     for (const cell of data.blocks || []) {
       const [dx, dy, dz] = (cell.pos || [0, 0, 0]).map(Number);
       const palEntry = data.palette[cell.state];
@@ -165,8 +174,11 @@ async function loadSchematic(filename, version) {
     const blocks = [];
     const air = [];
     const unsupported = new Set();
-    if ((region.Entities?.length || 0) > 0 || (region.TileEntities?.length || 0) > 0) {
-      unsupported.add('entity or block-entity data');
+    if ((region.Entities?.length || 0) > 0) {
+      unsupported.add('entity data');
+    }
+    if ((region.TileEntities?.length || 0) > 0) {
+      unsupported.add('block-entity data');
     }
     for (let y = 0; y < height; y++) {
       for (let z = 0; z < length; z++) {
@@ -196,8 +208,11 @@ async function loadSchematic(filename, version) {
     const blocks = [];
     const air = [];
     const unsupported = new Set();
-    if ((data.Entities?.length || 0) > 0 || (data.TileEntities?.length || 0) > 0) {
-      unsupported.add('entity or block-entity data');
+    if ((data.Entities?.length || 0) > 0) {
+      unsupported.add('entity data');
+    }
+    if ((data.TileEntities?.length || 0) > 0) {
+      unsupported.add('block-entity data');
     }
     for (let y = 0; y < height; y++) {
       for (let z = 0; z < length; z++) {
@@ -255,7 +270,8 @@ async function loadSchematic(filename, version) {
       skipPlacement: item.skipPlacement,
     });
   });
-  if ((data.Entities?.length || 0) || (data.BlockEntities?.length || 0) || (data.Blocks?.BlockEntities?.length || 0)) unsupported.add('entity or block-entity data');
+  if ((data.Entities?.length || 0) || (data.Blocks?.Entities?.length || 0)) unsupported.add('entity data');
+  if ((data.BlockEntities?.length || 0) || (data.Blocks?.BlockEntities?.length || 0)) unsupported.add('block-entity data');
   const dimensions = { width, height, length };
   const result = { name: filename, template: 'schematic', format: `sponge_v${data.Version}`, source: 'WorldEdit Sponge / PrismarineJS', dimensions, blocks, air, unsupported: [...unsupported] };
   result.compatibility = buildCompatibilityReport({ filename, format: result.format, ...result });
@@ -286,4 +302,4 @@ function parseProperties(state) {
   return body ? Object.fromEntries(body.split(',').map(pair => pair.split('='))) : {};
 }
 
-module.exports = { LIBRARY, loadSchematic, matchesBlock, parseProperties, AIR };
+module.exports = { LIBRARY, loadSchematic, parseSchematicBuffer, decodeLitematicaBlockStates, matchesBlock, parseProperties, AIR };

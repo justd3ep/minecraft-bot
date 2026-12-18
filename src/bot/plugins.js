@@ -5,6 +5,7 @@ const { plugin: collectBlock } = require('mineflayer-collectblock');
 const { plugin: pvp } = require('mineflayer-pvp');
 const { plugin: toolPlugin } = require('mineflayer-tool');
 const { isCreative } = require('./creative');
+const { installAdaptivePathfinding } = require('./adaptive-pathfinding');
 
 const modeMovementListeners = new WeakMap();
 
@@ -110,6 +111,7 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
   bot.pathfinder.setMovements(movements);
   bot.pathfinder.thinkTimeout = 2000;
   bot.pathfinder.tickTimeout = 40;
+  installAdaptivePathfinding(bot);
 
   if (bot.collectBlock) {
     bot.collectBlock.movements = movements;

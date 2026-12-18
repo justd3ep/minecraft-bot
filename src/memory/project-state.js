@@ -152,6 +152,9 @@ function intentScore(project, instruction) {
   const custom = designs.some(c => !c.data.blueprint.template || ['custom', 'schematic'].includes(c.data.blueprint.template));
   const matched = requested.filter(name => generated.includes(name)).length;
   const ownIntent = requestedTemplates(project.instruction);
+  const customLabels = designs.flatMap(component => requestedTemplates(String(component.data.blueprint.name || '').replace(/[_-]+/g, ' ')));
+  if (requested.length && custom && (ownIntent.length || customLabels.length) && !matched &&
+      !requested.some(kind => ownIntent.includes(kind) || customLabels.includes(kind))) return -Infinity;
   const mislabeled = ownIntent.length && generated.length && !custom && !ownIntent.some(name => generated.includes(name));
   if (requested.length && generated.length && !custom && !matched) return -Infinity;
   if (mislabeled) return -Infinity;

@@ -12,6 +12,7 @@
     "cli": "node src/index.js --cli",
     "dev": "node --watch src/index.js",
     "test": "node --test tests/*.test.js",
+    "test:team": "node --test tests/team-*.test.js",
     "test:connection": "node scripts/test-connection.js",
     "benchmark:live": "node scripts/benchmark-live.js",
     "test:objective": "node scripts/run-goal.js",

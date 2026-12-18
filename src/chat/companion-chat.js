@@ -1,7 +1,7 @@
 'use strict';
 
 const { buildCompactPromptState } = require('../bot/events');
-const { isGameplayObjective } = require('../ai/objective');
+const { isGameplayObjective, isCompletionStatement } = require('../ai/objective');
 const { redactSecrets } = require('../utils/logger');
 const { ConversationMemory } = require('./conversation-memory');
 
@@ -101,6 +101,9 @@ function classifyMessageIntent(rawMessage, { mode = 'auto' } = {}) {
   }
   if (mode === 'task') {
     return { intent: 'task', reason: 'forced_task', isGreeting: false, isGoodbye: false };
+  }
+  if (isCompletionStatement(text)) {
+    return { intent: 'chat', reason: 'completion_statement', isGreeting: false, isGoodbye: false };
   }
 
   if (GREETING_PATTERN.test(text)) {

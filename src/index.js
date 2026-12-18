@@ -1,29 +1,37 @@
 'use strict';
 
 const { defaultConfig, validateConfig } = require('./utils/config');
-const { createLogger } = require('./utils/logger');
-const { MemoryManager } = require('./memory/memory-manager');
-const { AutoLearner } = require('./memory/auto-learner');
-const { ExperienceBrain } = require('./memory/experience-brain');
-const { createDefaultSmartBrain } = require('./brain/sbl-behaviours');
-const { SkillLoader } = require('./skills/skill-loader');
-const { BotConnectionManager } = require('./bot/connection');
-const { OpenRouterClient } = require('./ai/openrouter');
-const { ToolCaller } = require('./ai/tool-caller');
-const { Planner } = require('./ai/planner');
-const { createDefaultToolRegistry } = require('./tools');
-const { RecoveryEngine } = require('./planning/recovery');
-const { SurvivalManager } = require('./survival/survival-manager');
-const { TaskExecutor } = require('./planning/executor');
-const { TaskManager } = require('./planning/task-manager');
-const { ChatHandler } = require('./chat/chat-handler');
-const { TerminalPrompt } = require('./cli/terminal-prompt');
 
-/**
- * Assemble and run the Autonomous AI Minecraft Player runtime.
- */
 async function createApplication(customConfig = null) {
   const config = customConfig || defaultConfig;
+  if (config.team && config.team.role !== 'standalone') {
+    return require('./team/runtime').createTeamApplication(config);
+  }
+  return createStandaloneApplication(config);
+}
+
+/** Assemble the independent bot only after role selection. */
+async function createStandaloneApplication(config) {
+  const { createLogger } = require('./utils/logger');
+  const { MemoryManager } = require('./memory/memory-manager');
+  const { AutoLearner } = require('./memory/auto-learner');
+  const { ExperienceBrain } = require('./memory/experience-brain');
+  const { createDefaultSmartBrain } = require('./brain/sbl-behaviours');
+  const { SkillLoader } = require('./skills/skill-loader');
+  const { BotConnectionManager } = require('./bot/connection');
+  const { OpenRouterClient } = require('./ai/openrouter');
+  const { ToolCaller } = require('./ai/tool-caller');
+  const { Planner } = require('./ai/planner');
+  const { createDefaultToolRegistry } = require('./tools');
+  const { RecoveryEngine } = require('./planning/recovery');
+  const { SurvivalManager } = require('./survival/survival-manager');
+  const { SurvivalRoutine } = require('./survival/survival-routine');
+  const { SurvivalStarter } = require('./survival/survival-starter');
+  const { TaskExecutor } = require('./planning/executor');
+  const { TaskManager } = require('./planning/task-manager');
+  const { ChatHandler } = require('./chat/chat-handler');
+  const { TerminalPrompt } = require('./cli/terminal-prompt');
+
   const logger = createLogger({
     logDir: config.logging.dir,
     level: config.logging.level,
@@ -166,6 +174,10 @@ async function createApplication(customConfig = null) {
     logger: logger.childModule('tasks'),
   });
   survivalManager.taskManager = taskManager;
+  const survivalRoutine = new SurvivalRoutine({ config, registry, survivalManager, taskManager, memoryManager, logger: logger.childModule('survival') });
+  survivalManager.routine = survivalRoutine;
+  taskManager.survivalRoutine = survivalRoutine;
+  const survivalStarter = new SurvivalStarter({ config, taskManager, skillLoader, logger: logger.childModule('survival') });
 
   chatHandler = new ChatHandler({
     config,
@@ -194,6 +206,7 @@ async function createApplication(customConfig = null) {
   connectionManager.on('bot_ready', ({ bot, isReconnect }) => {
     experienceBrain.attachBot(bot);
     chatHandler.attachToBot(bot);
+    survivalRoutine.attach(bot);
     // Only auto-resume interrupted tasks on mid-session server reconnects (not fresh npm start)
     if (isReconnect && config.minecraft.resumeTasksOnReconnect) {
       const resumed = taskManager.resumePersistedTasks({ includeManual: false });
@@ -201,9 +214,12 @@ async function createApplication(customConfig = null) {
         logger.info(`Reconnected! Resuming ${resumed.length} unfinished task(s).`);
       }
     }
+    survivalStarter.attach(bot, { isReconnect });
   });
 
   connectionManager.on('disconnected', () => {
+    survivalStarter.detach();
+    survivalRoutine.detach();
     experienceBrain.detachBot();
     taskManager.pauseCurrentTask('Server connection lost; waiting to reconnect.', { resumeOnReconnect: true });
   });
@@ -221,7 +237,7 @@ async function createApplication(customConfig = null) {
   connectionManager.on('bot_hurt', async ({ attacker, health }) => {
     const bot = connectionManager.getBot();
     if (!bot || !bot.entity) return;
-    if (smartBrain?.enabled) {
+    if (smartBrain?.enabled && smartBrain.bot === bot) {
       smartBrain.notifyHurt({ attacker, health });
       return;
     }
@@ -275,6 +291,8 @@ async function createApplication(customConfig = null) {
     planner,
     recovery,
     taskManager,
+    survivalRoutine,
+    survivalStarter,
     connectionManager,
     chatHandler,
     terminalPrompt: null,
@@ -311,10 +329,13 @@ async function createApplication(customConfig = null) {
     },
     async shutdown() {
       logger.info('Shutting down Minecraft AI agent...');
+      survivalStarter.detach();
       if (terminalPrompt) {
         terminalPrompt.stop();
       }
       taskManager.cancelAllTasks('Application shutting down');
+      survivalRoutine.detach();
+      await survivalRoutine.running;
       experienceBrain.close();
       connectionManager.disconnect();
       memoryManager.close();

@@ -204,8 +204,9 @@ function classifyTaskKind(instruction) {
 
 function parseLessonMeta(rawText) {
   const text = String(rawText || '');
-  const match = text.match(/\s*<!--\s*meta\s+([^>]*?)\s*-->\s*$/i);
+  const match = text.match(/\s*<!--\s*meta\s+([^>]*?)\s*-->(?:\s*\(seen \d+x\))?\s*$/i);
   if (!match) return { text: text.trim(), meta: null };
+  const trailingCount = match[0].match(/\(seen \d+x\)\s*$/i)?.[0] || '';
   const meta = {};
   for (const pair of match[1].split(/[;\s]+/)) {
     const [key, value] = pair.split('=');
@@ -214,8 +215,9 @@ function parseLessonMeta(rawText) {
     else if (key === 'dim') meta.dimension = value.toLowerCase();
     else if (key === 'kind') meta.kind = value.toLowerCase();
   }
+  const stripped = `${text.slice(0, match.index).trim()}${trailingCount ? ` ${trailingCount}` : ''}`.trim();
   return {
-    text: text.slice(0, match.index).trim(),
+    text: stripped,
     meta: Object.keys(meta).length > 0 ? meta : null,
   };
 }
@@ -279,20 +281,23 @@ function lessonAgeDays(date) {
   return Number.isFinite(parsed) ? (Date.now() - parsed) / 86400000 : 0;
 }
 
-function isLessonModeCompatible(entry, mode) {
+function isLessonModeCompatible(entry, mode, category = null) {
   if (!mode) return true;
+  const cat = entry.category || category || null;
   const meta = entry.meta || {};
-  if (!meta.mode || meta.mode === 'any' || meta.mode === mode) return true;
   const kind = meta.kind || 'note';
 
-  if (mode === 'creative' && meta.mode === 'survival') {
-    // Survival logistics/health lessons do not transfer to unlimited materials.
-    if (entry.category === 'survival') return false;
+  if (mode === 'creative') {
+    if (cat === 'survival') return false;
     if (['gather', 'craft', 'smelt', 'farm', 'combat', 'survival', 'store'].includes(kind)) return false;
-    if (/\b(?:collect_blocks|craft_item|smelt_item|hunt_food|eat_food|equip_item|store_items|retrieve_items)\s*\(/i.test(entry.text)) return false;
-    return true;
+    if (/\b(?:collect_blocks|craft_item|smelt_item|hunt_food|eat_food|equip_item|store_items|retrieve_items|flee\b|gather(?:ing)?\s+materials|pickaxe\s+tier|mining\s+tool|crafting_table|furnace\b|fuel\b|explore_area\b|inventory\s+is\s+full|dangerously\s+low|low[- ]hp|died\s+near)\b/i.test(entry.text)) {
+      return false;
+    }
+    if (!meta.mode || meta.mode === 'any' || meta.mode === mode) return true;
+    return meta.mode === 'survival';
   }
 
+  if (!meta.mode || meta.mode === 'any' || meta.mode === mode) return true;
   if (mode !== 'creative' && meta.mode === 'creative') {
     // Creative building technique can transfer; infinite-material workflows cannot.
     return kind === 'build' || kind === 'note';
@@ -429,7 +434,10 @@ class AutoLearner extends EventEmitter {
 
         const dateMatch = body.match(/^\[(\d{4}-\d{2}-\d{2})\]\s*(.+)$/);
         const date = dateMatch ? dateMatch[1] : todayStamp();
-        let text = dateMatch ? dateMatch[2] : body;
+        const rawEntry = dateMatch ? dateMatch[2] : body;
+
+        const parsedMeta = parseLessonMeta(rawEntry);
+        let text = parsedMeta.text;
 
         const countMatch = text.match(/\s*\(seen (\d+)x\)\s*$/);
         const count = countMatch ? Number(countMatch[1]) : 1;
@@ -455,14 +463,16 @@ class AutoLearner extends EventEmitter {
           continue;
         }
 
-        const parsedMeta = parseLessonMeta(text);
-        text = parsedMeta.text;
         const inferredMeta = inferLegacyLessonMeta(currentCategory, text);
         const meta = {
           mode: parsedMeta.meta?.mode || inferredMeta.mode,
           dimension: parsedMeta.meta?.dimension || null,
           kind: parsedMeta.meta?.kind || inferredMeta.kind,
         };
+        if (currentCategory === 'failures' && /SCHEMATIC_PREFLIGHT_FAILED.*entity\/block-entity NBT cannot be reproduced/i.test(text)) {
+          this._droppedLegacy += 1;
+          continue;
+        }
 
         nextSections[currentCategory].push({
           key: normalizeEntryKey(text),
@@ -495,7 +505,7 @@ class AutoLearner extends EventEmitter {
       } else {
         for (const item of items) {
           const suffix = item.count > 1 ? ` (seen ${item.count}x)` : '';
-          lines.push(`- [${item.date}] ${item.text}${formatLessonMeta(item.meta)}${suffix}`);
+          lines.push(`- [${item.date}] ${item.text}${suffix}${formatLessonMeta(item.meta)}`);
         }
       }
       lines.push('');
@@ -1225,7 +1235,7 @@ class AutoLearner extends EventEmitter {
         // Markdown lessons are portable across worlds/sessions; skip coordinate-locked entries or creative survival recipes.
         if (/"(?:x|y|z|min[XYZ]|max[XYZ]|origin[XYZ]|center[XYZ])"\s*:\s*-?\d|"(?:planId|projectId)"\s*:|\bat\s*\(?-?\d+\s*,\s*-?\d+\s*,\s*-?\d+/i.test(entry.text)) continue;
         if (cat !== 'notes' && lessonAgeDays(entry.date) > 365) continue;
-        if (!isLessonModeCompatible(entry, mode)) continue;
+        if (!isLessonModeCompatible(entry, mode, cat)) continue;
         if (entry.meta?.dimension && dimension && entry.meta.dimension !== dimension) continue;
 
         const entryKind = entry.meta?.kind || null;

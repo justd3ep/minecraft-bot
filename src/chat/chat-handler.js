@@ -571,6 +571,7 @@ class ChatHandler extends EventEmitter {
     if (followMatch && bot?.entity) {
       const targetUser = followMatch[1].toLowerCase() === 'me' && !isRemoteOperator ? requestedBy : followMatch[1];
       if (targetUser.toLowerCase() !== 'me') {
+        await this.taskManager?.pauseForMovementCommand?.();
         const res = await this.registry.executeTool(
           'follow_player',
           { username: targetUser, comeOnce: false },
@@ -581,11 +582,20 @@ class ChatHandler extends EventEmitter {
       }
     }
 
+    const coordinateCome = clean.match(/^come\s+(?:to\s+)?(-?\d+(?:\.\d+)?)[,\s]+(-?\d+(?:\.\d+)?)[,\s]+(-?\d+(?:\.\d+)?)$/i);
+    if (coordinateCome && bot?.entity) {
+      await this.taskManager?.pauseForMovementCommand?.();
+      const res = await this.registry.executeTool('move_to', { x: Number(coordinateCome[1]), y: Number(coordinateCome[2]), z: Number(coordinateCome[3]) }, { bot, config: this.config, memoryManager: this.memoryManager });
+      replyInGame(res.ok ? 'Reached the supplied coordinates.' : res.error);
+      return { handled: true, mode: 'instant', command: 'come_to_coordinates', res };
+    }
+
     const comeMatch = clean.match(/^come\s+(?:to\s+)?([A-Za-z0-9_]{1,16})$/i);
     if (comeMatch && bot?.entity) {
       const word = comeMatch[1].toLowerCase();
       if (word !== 'here' && (word !== 'me' || !isRemoteOperator)) {
         const targetUser = word === 'me' ? requestedBy : comeMatch[1];
+        await this.taskManager?.pauseForMovementCommand?.();
         const res = await this.registry.executeTool(
           'follow_player',
           { username: targetUser, comeOnce: true },
@@ -597,6 +607,7 @@ class ChatHandler extends EventEmitter {
     }
 
     if (lower === 'come here' && !isRemoteOperator && bot?.entity) {
+      await this.taskManager?.pauseForMovementCommand?.();
       const res = await this.registry.executeTool(
         'follow_player',
         { username: requestedBy, comeOnce: true },

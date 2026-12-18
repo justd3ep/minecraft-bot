@@ -136,11 +136,33 @@ function checkMaterialPolicy({ required = {}, available = {}, target = null } = 
     materialsMatter: profile.materialsMatter,
     requiresGathering: profile.materialsMatter,
     hasAllMaterials: Object.keys(missing).length === 0,
+    ...(profile.creative ? {
+      creativeCatalogAvailable: Object.keys(missing).length === 0,
+      note: Object.keys(missing).length === 0
+        ? 'Creative mode: all required items are available from the creative catalog; physical inventory counts (0) are ignored.'
+        : 'Creative mode: one or more item names were not found in the creative item catalog.',
+    } : {}),
     required: { ...required },
     available: normalizedAvailable,
     missing,
     source: profile.creative ? 'creative_inventory' : profile.spectator ? 'spectator_unavailable' : 'survival_inventory',
   };
+}
+
+/**
+ * Strip misleading physical inventory zero counts in tool-facing Creative summaries
+ * while keeping full `available` maps inside low-level material policy checks.
+ */
+function summarizeToolMaterials(materials) {
+  if (!materials || typeof materials !== 'object') return materials;
+  if ((materials.creative || materials.mode === 'creative') && materials.hasAllMaterials) {
+    return {
+      ...materials,
+      available: {},
+      availableSummary: 'Creative catalog provides all required blocks automatically; physical inventory counts are ignored.',
+    };
+  }
+  return materials;
 }
 
 function describeMaterialPolicy(target, missing = {}) {
@@ -159,6 +181,7 @@ module.exports = {
   gameModeFrom,
   getModeProfile,
   checkMaterialPolicy,
+  summarizeToolMaterials,
   describeMaterialPolicy,
   REWARD_PROFILES,
 };

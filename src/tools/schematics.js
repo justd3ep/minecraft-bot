@@ -9,8 +9,11 @@ const { validateArchitecture } = require('../builder/architecture-validator');
 const { BlueprintEngine, isReplaceableGroundCover, isNaturalSiteObstacle, isFixtureAliasMatch } = require('../planning/blueprint-engine');
 const { summarizeInventory } = require('./inventory');
 const { isCreative } = require('../bot/creative');
+const { summarizeToolMaterials } = require('../utils/game-mode');
 const { projectsFor } = require('../memory/build-projects');
 const { clearCreativeTargets } = require('../planning/creative-clear');
+const { runComponent } = require('../planning/project-runner');
+const { ownedZone } = require('../memory/project-state');
 const { checkBlockBreakPermission, isNaturalTerrainBlock } = require('../utils/safety');
 const {
   sameOrigin,
@@ -20,6 +23,15 @@ const {
   clearUncommittedAnchor,
   ensureNearBuildOrigin,
 } = require('../planning/build-site-anchor');
+
+function getNbtFlags(blueprint) {
+  const compat = blueprint?.compatibility;
+  const unsupported = blueprint?.unsupported || [];
+  const legacyBoth = unsupported.includes('entity or block-entity data');
+  const hasEntities = Boolean(compat?.hasEntities ?? (unsupported.includes('entity data') || legacyBoth));
+  const hasBlockEntities = Boolean(compat?.hasBlockEntities ?? (unsupported.includes('block-entity data') || legacyBoth));
+  return { hasEntities, hasBlockEntities };
+}
 
 function inspectPlan(bot, plan, memoryManager, config = null) {
   const missing = [];
@@ -189,11 +201,12 @@ function createSchematicTools({ config, memoryManager, logger }) {
             },
           });
         }
+        const { hasEntities, hasBlockEntities } = getNbtFlags(blueprint);
         const footprint = Math.max(1, blueprint.dimensions.width * blueprint.dimensions.length);
         const severeAirGap = !isCreative(bot) && report.area.airBelowCount > Math.floor(footprint * 0.15);
         const strictBuildable = !blueprint.unsupported.length && !report.conflicts.length && (isCreative(bot) || report.area.airBelowCount === 0) && report.materials.hasAllMaterials;
         const survivalBestEffortBuildable = !report.conflicts.length && !severeAirGap && report.materials.hasAllMaterials;
-        const creativeBuildable = isCreative(bot) && !blueprint.unsupported.includes('entity or block-entity data') && !report.conflicts.length && !report.area.hazardCount && report.materials.hasAllMaterials;
+        const creativeBuildable = isCreative(bot) && !hasEntities && !report.conflicts.length && !report.area.hazardCount && report.materials.hasAllMaterials;
         const hint = mode === 'strict' && blueprint.unsupported.length
           ? 'Re-inspect with mode="survival_best_effort" to build this multi-state schematic in survival.'
           : report.conflicts.length
@@ -204,7 +217,11 @@ function createSchematicTools({ config, memoryManager, logger }) {
                 ? (isCreative(bot)
                   ? 'Check creative item names and inventory API access; these materials are unavailable in the creative catalog.'
                   : 'Gather missing materials or try a procedural build_blueprint (wooden_house / house / shelter) matching inventory.')
-                : null;
+                : mode === 'creative' && hasEntities
+                  ? 'Schematic contains non-block entities (e.g. armor stands or item frames) that player placement cannot spawn; pass allowPartial=true to build_schematic to place all blocks without entities.'
+                  : mode === 'creative' && hasBlockEntities
+                    ? 'Block-entity NBT (such as container contents or custom sign text) is omitted; all blocks can still be placed normally via build_schematic.'
+                    : null;
         return {
           ok: true,
           planId,
@@ -221,7 +238,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
           missingCount: report.missing.length,
           conflictCount: report.conflicts.length,
           conflicts: report.conflicts.slice(0, 15),
-          materials: report.materials,
+          materials: summarizeToolMaterials(report.materials),
           area: report.area,
           compatibility: blueprint.compatibility || null,
           architecture: validateArchitecture(blueprint),
@@ -234,7 +251,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
         type: 'object',
         properties: {
           planId: { type: 'string' },
-          allowPartial: { type: 'boolean', default: false, description: 'In survival_best_effort mode, place available materials now instead of failing on missing exotic items.' },
+          allowPartial: { type: 'boolean', default: false, description: 'In creative or survival_best_effort mode, place all buildable blocks when non-block entities or missing exotic items exist.' },
           clearArea: { type: 'boolean', default: false, description: 'If true, nukes all non-protected, non-hazard obstacles (e.g. dirt, trees, stones, stray blocks) inside the schematic bounds before building.' },
         },
         required: ['planId'],
@@ -282,6 +299,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
           }
         }
         if (!plan || plan.version !== bot.version || plan.dimension !== bot.game?.dimension) return { ok: false, errorCode: 'INVALID_BUILD_PLAN', error: 'Inspect the schematic in this world first.' };
+        if (component) { component.data.allowPartial = Boolean(allowPartial); projects.save(project); }
         const activeSite = getActiveBuildSite({ task, memoryManager, dimension });
         if (activeSite && (activeSite.remainingBlocks === undefined || activeSite.remainingBlocks > 0) && activeSite.origin && !sameOrigin(plan.origin, activeSite.origin)) {
           return {
@@ -298,12 +316,17 @@ function createSchematicTools({ config, memoryManager, logger }) {
         await ensureNearBuildOrigin(bot, plan.origin, { config, abortSignal });
         const isBestEffort = plan.mode === 'survival_best_effort';
         const creativePlan = plan.mode === 'creative';
-        if (creativePlan && !isCreative(bot)) {
-          return {
-            ok: false,
-            errorCode: 'CREATIVE_REQUIRED',
-            error: 'Creative mode ended; re-inspect the plan using survival constraints.',
-          };
+        if (component && creativePlan !== isCreative(bot)) {
+          const { hasEntities } = getNbtFlags(plan.blueprint);
+          if (hasEntities && !allowPartial) return { ok: false, errorCode: 'SCHEMATIC_PREFLIGHT_FAILED', error: 'Saved schematic contains non-block entities; player placement cannot reproduce them. The original design was retained.' };
+          // Execution capabilities follow the live player; the saved design and
+          // plan ID do not need re-importing or a second, conflicting project.
+          const result = await runComponent(bot, { ...component, data: { ...component.data, allowPartial } }, {
+            config, memoryManager, logger, abortSignal, project, clearMode: clearArea ? 'nuke' : 'none',
+            allowedProtectionNames: project.components.filter(c => c.data.blueprint && c.data.origin).map(c => ownedZone(c.data)),
+          });
+          projects.update(project.id, component.id, result, task);
+          return { ...result, planId, projectId: project.id, mode: isCreative(bot) ? 'creative' : 'strict', pendingComponents: projects.get(project.id).components.filter(c => !c.complete && !c.supersededBy).length };
         }
         let report = inspectPlan(bot, plan, memoryManager, config);
         const ownZonePrefix = `build_${plan.blueprint.name}_${plan.origin.x}_${plan.origin.y}_${plan.origin.z}`.toLowerCase();
@@ -325,20 +348,22 @@ function createSchematicTools({ config, memoryManager, logger }) {
             }
           }
         }
+        const { hasEntities, hasBlockEntities } = getNbtFlags(plan.blueprint);
         const footprint = Math.max(1, plan.blueprint.dimensions.width * plan.blueprint.dimensions.length);
         const severeAirGap = !isCreative(bot) && (report.area.airBelowCount > Math.floor(footprint * 0.15) || report.area.solidGroundCount === 0);
         const missingMaterialsNow = !report.materials.hasAllMaterials && !(isBestEffort && allowPartial);
+        const blocksOnEntities = creativePlan && hasEntities && !allowPartial;
         if (
           (!isBestEffort && !creativePlan && plan.blueprint.unsupported.length) ||
-          (creativePlan && plan.blueprint.unsupported.includes('entity or block-entity data')) ||
+          blocksOnEntities ||
           report.conflicts.length ||
           severeAirGap ||
           report.area.hazardCount ||
           missingMaterialsNow
         ) {
           const failureReasons = [];
-          if (creativePlan && plan.blueprint.unsupported.includes('entity or block-entity data')) {
-            failureReasons.push('entity/block-entity NBT cannot be reproduced by player placement');
+          if (blocksOnEntities) {
+            failureReasons.push('non-block entity data cannot be spawned by player placement (pass allowPartial=true to place all blocks without entities)');
           }
           if (!isBestEffort && !creativePlan && plan.blueprint.unsupported.length) {
             failureReasons.push('design uses directional/state blocks (re-inspect with mode="survival_best_effort")');
@@ -383,7 +408,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
             unsupported: plan.blueprint.unsupported,
             conflictCount: report.conflicts.length,
             conflicts: report.conflicts.slice(0, 15),
-            materials: report.materials,
+            materials: summarizeToolMaterials(report.materials),
             area: report.area,
           };
         }
@@ -465,7 +490,7 @@ function createSchematicTools({ config, memoryManager, logger }) {
         }
         const remaining = after.missing.length + after.mismatches.length;
         const partialOk = remaining > 0 && (result.placed > 0 || correctedStates > 0) && !after.conflicts.length &&
-          (result.status === 'in_progress' || (isBestEffort && allowPartial && result.errorCode !== 'CANCELLED'));
+          (result.status === 'in_progress' || ((isBestEffort || creativePlan) && allowPartial && result.errorCode !== 'CANCELLED'));
         const finished = result.ok && !remaining && !after.conflicts.length;
         if (finished) {
           recordBuildProgress({ task, memoryManager, dimension, complete: true });
@@ -505,6 +530,11 @@ function createSchematicTools({ config, memoryManager, logger }) {
           remainingBlocks: remaining,
           conflictCount: after.conflicts.length,
           missingMaterials: after.materials.missing,
+          ...((hasEntities || hasBlockEntities) ? {
+            omittedNbtWarning: hasEntities
+              ? 'Entities and block-entity NBT (e.g. container contents/sign text) were omitted during player placement.'
+              : 'Block-entity NBT (e.g. container contents/sign text) was omitted; blocks themselves were placed normally.',
+          } : {}),
         };
         if (component) {
           projects.update(project.id, component.id, outcome, task);

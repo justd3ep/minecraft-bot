@@ -355,7 +355,9 @@ class BlueprintEngine {
       missing: policy.missing,
       source: policy.source,
       mode: policy.mode,
+      creative: policy.creative,
       materialsMatter: policy.materialsMatter,
+      ...(policy.creative ? { creativeCatalogAvailable: policy.creativeCatalogAvailable, note: policy.note } : {}),
     };
   }
 

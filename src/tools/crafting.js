@@ -7,6 +7,7 @@ const { stopPathfinder } = require('../bot/plugins');
 const { CraftingPlanner, SMELTING_SOURCES, FUEL_ITEMS } = require('../planning/crafting-planner');
 const { summarizeInventory, countItem } = require('./inventory');
 const { isCreativeMode, ensureCreativeItem } = require('../utils/creative');
+const { craftConfirmed } = require('../bot/crafting');
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -32,7 +33,7 @@ async function gotoWithTimeout(bot, pos, range = 3, timeoutMs = 8000) {
   }
 }
 
-async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
+async function findOrPlaceUtilityBlock(bot, blockName, memoryManager, abortSignal = null) {
   const id = bot.registry.blocksByName[blockName]?.id;
   if (id === undefined) return null;
 
@@ -51,10 +52,12 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
 
   let lastGotoErr = null;
   for (const pos of candidatePositions) {
+    if (abortSignal?.aborted) return null;
     const block = bot.blockAt(pos);
     if (!block || block.name !== blockName) continue;
     try {
       await gotoWithTimeout(bot, block.position, 3, 4500);
+      if (abortSignal?.aborted) return null;
       return block;
     } catch (err) {
       lastGotoErr = err;
@@ -93,6 +96,7 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
   ];
 
   for (const offset of candidateOffsets) {
+    if (abortSignal?.aborted) return null;
     const placePos = basePos.plus(offset);
     if (placePos.equals(basePos) || placePos.equals(basePos.offset(0, 1, 0))) continue;
     const targetBlock = bot.blockAt(placePos);
@@ -105,6 +109,7 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager) {
     ) {
       try {
         await bot.equip(item, 'hand');
+        if (abortSignal?.aborted) return null;
         await bot.placeBlock(belowBlock, new Vec3(0, 1, 0));
         await sleep(80);
         const placed = bot.blockAt(placePos);
@@ -197,7 +202,7 @@ function createCraftingTools({ memoryManager }) {
         required: ['itemName'],
         additionalProperties: false,
       },
-      async execute({ itemName, count = 1 }, { bot }) {
+      async execute({ itemName, count = 1 }, { bot, abortSignal }) {
         const target = normalizeMinecraftName(itemName);
         const item = bot.registry.itemsByName[target];
         if (!item) {
@@ -234,7 +239,7 @@ function createCraftingTools({ memoryManager }) {
             };
           }
 
-          craftingTable = await findOrPlaceUtilityBlock(bot, 'crafting_table', memoryManager);
+          craftingTable = await findOrPlaceUtilityBlock(bot, 'crafting_table', memoryManager, abortSignal);
           if (!craftingTable) {
             if (isCreativeMode(bot)) {
               const supplied = await ensureCreativeItem(bot, target, count);
@@ -299,10 +304,11 @@ function createCraftingTools({ memoryManager }) {
         const before = countItem(bot, target);
 
         try {
-          await bot.craft(recipe, iterations, craftingTable || undefined);
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Crafting cancelled.' };
+          await craftConfirmed(bot, recipe, iterations, craftingTable, abortSignal);
         } catch (craftErr) {
           const afterPartial = countItem(bot, target);
-          if (afterPartial > before) {
+          if (afterPartial > before && !/^CRAFT_(RESULT|SYNC)/.test(craftErr.code || '') && craftErr.code !== 'CANCELLED') {
             return {
               ok: true,
               craftedItem: target,
@@ -326,6 +332,11 @@ function createCraftingTools({ memoryManager }) {
           throw craftErr;
         }
         const after = countItem(bot, target);
+        if (after <= before) return {
+          ok: false, errorCode: 'CRAFT_OUTPUT_UNVERIFIED',
+          error: `Crafting ${target} produced no verified inventory gain. Check crafting synchronization before retrying; ingredient consumption is not success.`,
+          craftedItem: target, craftedGain: 0, totalInInventory: after, usedCraftingTable: Boolean(craftingTable),
+        };
 
         return {
           ok: true,
@@ -359,11 +370,12 @@ function createCraftingTools({ memoryManager }) {
             maximum: 64,
             default: 1,
           },
+          resumeExisting: { type: 'boolean', default: false, description: 'Include matching food/items already cooking or waiting in the furnace after an interrupted batch.' },
         },
         required: ['outputItem'],
         additionalProperties: false,
       },
-      async execute({ outputItem, inputItem, count = 1 }, { bot, abortSignal }) {
+      async execute({ outputItem, inputItem, count = 1, resumeExisting = false }, { bot, abortSignal }) {
         const targetOutput = normalizeMinecraftName(outputItem);
         const candidateInputs = inputItem
           ? [normalizeMinecraftName(inputItem)]
@@ -377,7 +389,7 @@ function createCraftingTools({ memoryManager }) {
           };
         }
 
-        const chosenInputName = candidateInputs.find((name) => countItem(bot, name) > 0);
+        const chosenInputName = candidateInputs.find((name) => countItem(bot, name) > 0) || (resumeExisting ? candidateInputs[0] : null);
         if (!chosenInputName) {
           if (isCreativeMode(bot)) {
             const supplied = await ensureCreativeItem(bot, targetOutput, count);
@@ -399,11 +411,11 @@ function createCraftingTools({ memoryManager }) {
         }
 
         const availableInput = countItem(bot, chosenInputName);
-        const smeltCount = Math.min(count, availableInput);
+        let smeltCount = Math.min(count, availableInput);
 
         // Locate fuel in inventory
         const fuelEntry = FUEL_ITEMS.find((f) => countItem(bot, f.name) > 0);
-        if (!fuelEntry) {
+        if (!fuelEntry && !resumeExisting) {
           return {
             ok: false,
             errorCode: 'MISSING_FUEL',
@@ -411,7 +423,7 @@ function createCraftingTools({ memoryManager }) {
           };
         }
 
-        const furnaceBlock = await findOrPlaceUtilityBlock(bot, 'furnace', memoryManager);
+        const furnaceBlock = await findOrPlaceUtilityBlock(bot, 'furnace', memoryManager, abortSignal);
         if (!furnaceBlock) {
           return {
             ok: false,
@@ -421,17 +433,30 @@ function createCraftingTools({ memoryManager }) {
         }
 
         const inputType = bot.registry.itemsByName[chosenInputName]?.id;
-        const fuelType = bot.registry.itemsByName[fuelEntry.name]?.id;
-        const fuelNeeded = Math.min(
-          countItem(bot, fuelEntry.name),
-          Math.max(1, Math.ceil(smeltCount / fuelEntry.itemsPerFuel))
-        );
-
+        if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Smelting cancelled.' };
         const furnace = await bot.openFurnace(furnaceBlock);
         let collected = 0;
         try {
-          await furnace.putFuel(fuelType, null, fuelNeeded);
-          await furnace.putInput(inputType, null, smeltCount);
+          const matches = (item, name) => !item || (item.name ? normalizeMinecraftName(item.name) === name : item.type === bot.registry.itemsByName[name]?.id);
+          const existingInput = furnace.inputItem();
+          const existingOutput = furnace.outputItem();
+          if (!matches(existingInput, chosenInputName) || !matches(existingOutput, targetOutput)) return { ok: false, errorCode: 'FURNACE_BUSY', error: 'Furnace contains another recipe; its items were left untouched.' };
+          const inputCount = existingInput?.count || 0;
+          const outputCount = existingOutput?.count || 0;
+          if (resumeExisting) smeltCount = Math.min(count, availableInput + inputCount + outputCount);
+          if (smeltCount === 0) return { ok: false, errorCode: 'MISSING_SMELT_INPUT', error: 'No matching input or output remains in this furnace or inventory.' };
+          const toCook = Math.max(0, smeltCount - outputCount);
+          const existingFuel = furnace.fuelItem?.();
+          const storedFuel = existingFuel && FUEL_ITEMS.find(f => f.name === existingFuel.name || (existingFuel.type != null && bot.registry.itemsByName[f.name]?.id === existingFuel.type));
+          const fuelCapacity = (storedFuel?.itemsPerFuel || 0) * (existingFuel?.count || 0) + (Number(furnace.fuelSeconds) || 0) / 10;
+          const deficit = Math.max(0, toCook - fuelCapacity);
+          const fuelNeeded = deficit > 0 && fuelEntry ? Math.min(countItem(bot, fuelEntry.name), Math.ceil(deficit / fuelEntry.itemsPerFuel)) : 0;
+          if (deficit > 0 && !fuelEntry) return { ok: false, errorCode: 'MISSING_FUEL', error: 'Cooking needs more coal, charcoal, planks or logs.' };
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Smelting cancelled.' };
+          if (fuelNeeded > 0) await furnace.putFuel(bot.registry.itemsByName[fuelEntry.name]?.id, null, fuelNeeded);
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Smelting cancelled.' };
+          const toInsert = Math.min(availableInput, Math.max(0, toCook - inputCount));
+          if (toInsert > 0) await furnace.putInput(inputType, null, toInsert);
 
           const maxWaitMs = Math.min(85000, smeltCount * 11500 + 5000);
           const startedAt = Date.now();
@@ -439,6 +464,7 @@ function createCraftingTools({ memoryManager }) {
           while (collected < smeltCount && Date.now() - startedAt < maxWaitMs) {
             if (abortSignal?.aborted) break;
             const out = furnace.outputItem();
+            if (!matches(out, targetOutput)) return { ok: false, errorCode: 'FURNACE_BUSY', error: 'Furnace output changed to another recipe.' };
             if (out && out.count > 0) {
               const taken = await furnace.takeOutput();
               collected += taken?.count || out.count;
@@ -457,6 +483,16 @@ function createCraftingTools({ memoryManager }) {
             }
             await sleep(1000);
           }
+          return {
+            ok: collected > 0 && !abortSignal?.aborted,
+            ...(abortSignal?.aborted ? { errorCode: 'CANCELLED', error: 'Smelting paused; matching furnace contents can be resumed.' } : {}),
+            smeltedInput: chosenInputName,
+            outputItem: targetOutput,
+            requestedCount: smeltCount,
+            collectedCount: collected,
+            fuelUsed: fuelNeeded ? `${fuelEntry.name} x${fuelNeeded}` : 'existing furnace fuel',
+            totalInInventory: countItem(bot, targetOutput),
+          };
         } finally {
           try {
             furnace.close();
@@ -464,16 +500,6 @@ function createCraftingTools({ memoryManager }) {
             // Ignore close error
           }
         }
-
-        return {
-          ok: collected > 0,
-          smeltedInput: chosenInputName,
-          outputItem: targetOutput,
-          requestedCount: smeltCount,
-          collectedCount: collected,
-          fuelUsed: `${fuelEntry.name} x${fuelNeeded}`,
-          totalInInventory: countItem(bot, targetOutput),
-        };
       },
     },
   ];

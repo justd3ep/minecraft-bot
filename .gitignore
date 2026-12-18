@@ -19,7 +19,23 @@ logs/*.log
 logs/*.log.*
 
 # Local-only test suite (kept on disk, not published)
-tests/
+tests/*
+!tests/team-coordination.test.js
+!tests/team-reservations.test.js
+!tests/team-construction.test.js
+!tests/team-recovery.test.js
+!tests/team-fixtures.cjs
+!tests/adaptive-pathfinding.test.js
+!tests/survival-routine.test.js
+!tests/survival-starter.test.js
+!tests/mode-build-handoff.test.js
+!tests/player-navigation.test.js
+!tests/mode-survival-adapters.test.js
+!tests/crafting-confirmation.test.js
+!tests/survival-defence.test.js
+!tests/smart-brain.test.js
+!tests/mining-access.test.js
+!tests/skill-model-integration.test.js
 
 # OS / IDE
 .DS_Store

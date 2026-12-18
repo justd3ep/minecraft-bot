@@ -13,11 +13,13 @@ const {
 } = require('../planning/veinminer-pattern');
 const { countItem, summarizeInventory } = require('./inventory');
 const { isCreative, prepareCreativeBreak, reachBuildTarget, flyTo, listExposedNeighbors } = require('../bot/creative');
+const { navigateMiningGoal, miningTravelBudget } = require('./mining-navigation');
 
 const NATURAL_ACCESS_BLOCKS = new Set([
   'dirt', 'grass_block', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium',
   'sand', 'red_sand', 'gravel', 'mud', 'clay', 'stone', 'cobblestone',
-  'deepslate', 'tuff', 'netherrack', 'snow_block', 'oak_leaves', 'birch_leaves',
+  'deepslate', 'tuff', 'granite', 'diorite', 'andesite', 'calcite', 'dripstone_block',
+  'blackstone', 'basalt', 'end_stone', 'netherrack', 'snow_block', 'oak_leaves', 'birch_leaves',
   'spruce_leaves', 'jungle_leaves', 'acacia_leaves', 'dark_oak_leaves',
   'mangrove_leaves', 'cherry_leaves',
 ]);
@@ -34,7 +36,10 @@ function getBotUnreachableMap(bot) {
   }
   const now = Date.now();
   for (const [k, expiresAt] of map.entries()) {
-    if (expiresAt <= now) map.delete(k);
+    const pos = new Vec3(...k.split(',').map(Number));
+    const newlyReachable = bot.entity?.position && bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) <= 4.3 &&
+      typeof bot.blockAt === 'function' && isBlockExposed(bot, pos);
+    if (expiresAt <= now || newlyReachable) map.delete(k);
   }
   return map;
 }
@@ -60,6 +65,10 @@ function scoreBlockCandidate(bot, pos, botPos, isLogBlock) {
     verticalPenalty = 28 + (dy - 3.5) * 8;
   } else if (isLogBlock && dy < -3) {
     verticalPenalty = 10 + Math.abs(dy + 3) * 3;
+  } else if (!isLogBlock && dy < -3) {
+    // Scanning loaded chunks sees buried ores through solid terrain. A deep ore
+    // is an access project, not a nearby exposed pickup.
+    verticalPenalty = 12 + Math.abs(dy + 3) * 3;
   } else if (!isLogBlock && pos.y <= -60) {
     // Near bedrock floor, ores are often pinned behind unbreakable bedrock
     verticalPenalty = 8;
@@ -295,33 +304,49 @@ async function equipBestToolForBlock(bot, block, { requireHarvest = true } = {})
 }
 
 async function tunnelTowardTarget(bot, targetPos, config, memoryManager, abortSignal) {
-  for (let step = 0; step < 12; step++) {
-    if (abortSignal?.aborted) throw new Error('Cancelled');
+  const original = bot.pathfinder?.movements;
+  const accessMovements = original && Object.assign(Object.create(original), { canDig: false, allowParkour: false, allow1by1towers: false, maxDropDown: 1, scafoldingBlocks: [] });
+  if (accessMovements) bot.pathfinder.setMovements?.(accessMovements);
+  let steps = 0;
+  try {
+  for (; steps < 32; steps++) {
+    if (abortSignal?.aborted) throw Object.assign(new Error('Mining access cancelled.'), { code: 'CANCELLED' });
     const currentPos = bot.entity.position;
-    const dist = currentPos.distanceTo(targetPos.offset(0.5, 0.5, 0.5));
-    if (dist <= 4.2) return;
+    const dist = currentPos.offset(0, bot.entity.eyeHeight || 1.62, 0).distanceTo(targetPos.offset(0.5, 0.5, 0.5));
+    if (dist <= 4.2) return { steps };
 
     const dx = targetPos.x + 0.5 - currentPos.x;
     const dy = targetPos.y - Math.floor(currentPos.y);
     const dz = targetPos.z + 0.5 - currentPos.z;
 
-    let stepX = 0;
-    let stepZ = 0;
-    if (Math.abs(dx) >= Math.abs(dz)) {
-      stepX = dx > 0 ? 1 : -1;
-    } else {
-      stepZ = dz > 0 ? 1 : -1;
-    }
-
     const feet = currentPos.floored();
-    const stepY = Math.abs(dx) < 1.2 && Math.abs(dz) < 1.2 ? (dy > 0 ? 1 : dy < 0 ? -1 : 0) : 0;
-    const nextFeet = feet.offset(stepX, stepY, stepZ);
-
-    const blocksToClear = [nextFeet.offset(0, 1, 0), nextFeet];
-    if (stepY > 0) blocksToClear.unshift(feet.offset(0, 2, 0));
-
+    const stepY = Math.sign(dy);
+    const directions = Math.abs(dx) >= Math.abs(dz)
+      ? [[Math.sign(dx) || 1, 0], [0, Math.sign(dz) || 1], [0, -(Math.sign(dz) || 1)], [-(Math.sign(dx) || 1), 0]]
+      : [[0, Math.sign(dz) || 1], [Math.sign(dx) || 1, 0], [-(Math.sign(dx) || 1), 0], [0, -(Math.sign(dz) || 1)]];
+    let selected;
+    for (const [stepX, stepZ] of directions) {
+      const nextFeet = feet.offset(stepX, stepY, stepZ);
+      const support = bot.blockAt(nextFeet.offset(0, -1, 0));
+      if (!support || support.boundingBox !== 'block' || /lava|water|magma|cactus|campfire/.test(support.name)) continue;
+      const blocksToClear = [nextFeet.offset(0, 1, 0), nextFeet];
+      if (stepY < 0) blocksToClear.unshift(nextFeet.offset(0, 2, 0));
+      if (stepY > 0) blocksToClear.unshift(feet.offset(0, 2, 0));
+      if (blocksToClear.some(p => p.equals(targetPos))) continue;
+      const valid = blocksToClear.every(p => {
+        const block = bot.blockAt(p);
+        if (!block || /water|lava/.test(block.name)) return false;
+        if (block.boundingBox === 'empty') return true;
+        if (!NATURAL_ACCESS_BLOCKS.has(block.name) && !block.name.endsWith('_ore')) return false;
+        if (!checkBlockBreakPermission(bot, block, config, memoryManager).allowed || hasAdjacentHazard(bot, p)) return false;
+        if (/^(sand|red_sand|gravel)$|_concrete_powder$|anvil/.test(bot.blockAt(p.offset(0, 1, 0))?.name || '')) return false;
+        return ![[1,0,0],[-1,0,0],[0,1,0],[0,0,1],[0,0,-1]].some(d => /water|lava/.test(bot.blockAt(p.offset(...d))?.name || ''));
+      });
+      if (valid) { selected = { nextFeet, blocksToClear }; break; }
+    }
+    if (!selected) throw Object.assign(new Error('No safe supported staircase/tunnel step toward the ore; find another entrance.'), { code: 'MINING_ACCESS_BLOCKED' });
+    const { nextFeet, blocksToClear } = selected;
     for (const digPos of blocksToClear) {
-      if (digPos.equals(targetPos)) continue;
       const blk = bot.blockAt(digPos);
       if (!blk || blk.boundingBox === 'empty') continue;
       const perm = checkBlockBreakPermission(bot, blk, config, memoryManager);
@@ -329,17 +354,16 @@ async function tunnelTowardTarget(bot, targetPos, config, memoryManager, abortSi
       const hazard = hasAdjacentHazard(bot, digPos);
       if (hazard) throw new Error(hazard);
 
-      await equipBestToolForBlock(bot, blk, { requireHarvest: true });
-      await bot.lookAt(digPos.offset(0.5, 0.5, 0.5), true);
-      await bot.dig(blk, true);
+      await digSingleBlockWithAbort(bot, blk, abortSignal);
+      if (bot.blockAt(digPos)?.type === blk.type) throw Object.assign(new Error('Server did not confirm the mining access block removal.'), { code: 'MINING_ACCESS_BLOCKED' });
     }
-
-    // Walk onto cleared space
-    const walkTarget = nextFeet.offset(0.5, 0, 0.5);
-    await bot.lookAt(walkTarget.offset(0, 1, 0), true);
-    bot.setControlState('forward', true);
-    await sleep(320);
-    bot.setControlState('forward', false);
+    await navigateMiningGoal(bot, new goals.GoalNear(nextFeet.x, nextFeet.y, nextFeet.z, 0.6), abortSignal, { maxMs: 3000, stallMs: 2200 });
+    if (bot.entity.position.distanceTo(currentPos) < 0.25) throw Object.assign(new Error('No verified movement into the cleared mining access step.'), { code: 'MINING_ACCESS_BLOCKED' });
+  }
+  throw Object.assign(new Error('Mining access batch reached 32 steps; continue from the current position.'), { code: 'MINING_ACCESS_INCOMPLETE' });
+  } finally {
+    stopPathfinder(bot);
+    if (accessMovements && bot.pathfinder.movements === accessMovements) bot.pathfinder.setMovements?.(original);
   }
 }
 
@@ -408,9 +432,9 @@ function inspectSightline(bot, targetPos) {
     return { blocked: false, blocker: null, aimPoint: targetCenter, blockerAim: null };
   }
   const step = 0.35;
-  const unit = delta.scale(1 / dist);
+  const unit = delta.scaled(1 / dist);
   for (let d = 0.4; d < dist - 0.52; d += step) {
-    const samplePos = eyePos.plus(unit.scale(d)).floored();
+    const samplePos = eyePos.plus(unit.scaled(d)).floored();
     if (samplePos.equals(targetPos)) continue;
     const blk = bot.blockAt(samplePos);
     if (blk && blk.boundingBox !== 'empty' && blk.name !== 'air') {
@@ -431,6 +455,9 @@ function findBlockingBlock(bot, targetPos) {
 
 async function digSingleBlockWithAbort(bot, blk, abortSignal, { aimPoint = null } = {}) {
   const pos = blk.position.clone();
+  if (!isCreative(bot) && bot.entity?.position && pos.equals(bot.entity.position.floored().offset(0, -1, 0))) {
+    throw Object.assign(new Error('Move onto adjacent supported ground before mining the block underfoot.'), { code: 'MINING_UNSAFE_FLOOR' });
+  }
 
   const onAbortDig = () => {
     try {
@@ -450,11 +477,26 @@ async function digSingleBlockWithAbort(bot, blk, abortSignal, { aimPoint = null 
         bot.stopDigging();
         await sleep(60);
       }
+      // A dig started during a jump/fall keeps Mineflayer's airborne (5x)
+      // estimate for its entire duration, even if the bot lands immediately.
+      stopPathfinder(bot);
+      if (!isCreative(bot)) {
+        for (const control of ['jump', 'forward', 'back', 'left', 'right', 'sprint']) bot.setControlState?.(control, false);
+        const inWater = bot.entity?.isInWater || /water/.test(bot._getBlockAtEyeLevel?.()?.name || '');
+        const waitUntil = Date.now() + 1000;
+        while (bot.entity?.onGround === false && !inWater && Date.now() < waitUntil) {
+          if (abortSignal?.aborted) throw Object.assign(new Error('Mining cancelled.'), { code: 'CANCELLED' });
+          await sleep(25);
+        }
+        if (bot.entity?.onGround === false && !inWater) throw Object.assign(new Error('Land on supported ground before mining; refusing an airborne slow dig.'), { code: 'MINING_UNSTABLE_POSITION' });
+      }
       await equipBestToolForBlock(bot, blk, { requireHarvest: true });
       const lookTarget = aimPoint || pos.offset(0.5, 0.5, 0.5);
       await bot.lookAt(lookTarget, true);
 
       try {
+        const started = Date.now();
+        const expectedMs = typeof bot.digTime === 'function' ? bot.digTime(blk) : computeBlockDigMs(bot, blk, bot.heldItem);
         const useRaycastFace = typeof bot.world?.raycast === 'function' && blk.boundingBox === 'block';
         if (useRaycastFace) {
           try {
@@ -472,7 +514,8 @@ async function digSingleBlockWithAbort(bot, blk, abortSignal, { aimPoint = null 
         } else {
           await bot.dig(blk, true);
         }
-        return;
+        return { tool: bot.heldItem?.name || 'hand', expectedMs: Number.isFinite(expectedMs) ? expectedMs : null, elapsedMs: Date.now() - started,
+          onGround: bot.entity?.onGround ?? null, inWater: Boolean(bot.entity?.isInWater) };
       } catch (err) {
         const msg = String(err?.message || '');
         if (digAttempt === 0 && !abortSignal?.aborted && msg.includes('Digging aborted')) {
@@ -489,11 +532,36 @@ async function digSingleBlockWithAbort(bot, blk, abortSignal, { aimPoint = null 
 }
 
 async function moveWithinDigReach(bot, pos, config, memoryManager, abortSignal) {
+  const originalFeet = bot.entity.position.floored();
+  const supportPos = originalFeet.offset(0, -1, 0);
+  const cover = findBlockingBlock(bot, pos);
+  if (pos.equals(supportPos) || cover?.position?.equals(supportPos)) {
+    let moved = false;
+    const feet = originalFeet;
+    for (const distance of [1, 2]) {
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const stand = feet.offset(dx * distance, 0, dz * distance);
+      const floor = bot.blockAt(stand.offset(0, -1, 0));
+      if (!floor || floor.boundingBox !== 'block' || /lava|water|magma|cactus|campfire/.test(floor.name)) continue;
+      if (![stand, stand.offset(0, 1, 0)].every(p => bot.blockAt(p)?.boundingBox === 'empty')) continue;
+      const previous = bot.entity.position.clone();
+      await navigateMiningGoal(bot, new goals.GoalNear(stand.x, stand.y, stand.z, 0.6), abortSignal, { maxMs: 4000 });
+      const newSupport = bot.entity.position.floored().offset(0, -1, 0);
+      moved = previous.distanceTo(bot.entity.position) > 0.25 && !pos.equals(newSupport) && !findBlockingBlock(bot, pos)?.position?.equals(newSupport);
+      if (moved) break;
+    }
+    if (moved) break;
+    }
+    if (!moved) throw Object.assign(new Error('No safe supported position to mine this floor ore from the side.'), { code: 'MINING_UNSAFE_FLOOR' });
+  }
   const dist = bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5));
   if (dist <= 4.3) {
-    if (!findBlockingBlock(bot, pos)) {
+    const blocker = findBlockingBlock(bot, pos);
+    if (!blocker) {
       return;
     }
+    if ((NATURAL_ACCESS_BLOCKS.has(blocker.name) || blocker.name.endsWith('_ore')) &&
+        checkBlockBreakPermission(bot, blocker, config, memoryManager).allowed && !hasAdjacentHazard(bot, blocker.position)) return;
     // Obstructed while within reach: try stepping into a clear view or closer (GoalNear(..., 2))
     if (bot.world && goals.GoalLookAtBlock) {
       let aroundTimer = null;
@@ -533,32 +601,26 @@ async function moveWithinDigReach(bot, pos, config, memoryManager, abortSignal) 
     return;
   }
 
-  let timer = null;
   try {
-    await Promise.race([
-      bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 2)),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Pathfinding to block timed out')), 4500);
-      }),
-    ]);
+    await navigateMiningGoal(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 2), abortSignal, { maxMs: miningTravelBudget(dist) });
   } catch (err) {
     stopPathfinder(bot);
-    const dy = Math.abs(pos.y - Math.floor(bot.entity.position.y));
-    if (!abortSignal?.aborted && dist <= 10 && dy <= 3) {
+    const targetName = bot.blockAt(pos)?.name || '';
+    const accessResource = targetName.endsWith('_ore') || ['stone', 'deepslate', 'cobblestone', 'cobbled_deepslate'].includes(targetName);
+    if (!abortSignal?.aborted && accessResource && dist <= Math.min(64, config.safety.survivalSearchRadius ?? 64)) {
       await tunnelTowardTarget(bot, pos, config, memoryManager, abortSignal);
       const finalDist = bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5));
       if (finalDist <= 4.5) return;
     }
     throw err;
   } finally {
-    if (timer) clearTimeout(timer);
     if (abortSignal?.aborted) {
       stopPathfinder(bot);
     }
   }
 }
 
-async function pickupDropsNear(bot, originPos, maxDistance = 5) {
+async function pickupDropsNear(bot, originPos, maxDistance = 5, abortSignal = null) {
   const drops = Object.values(bot.entities || {})
     .filter((e) => {
       if (!e || !e.position) return false;
@@ -568,6 +630,7 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5) {
     .sort((a, b) => bot.entity.position.distanceTo(a.position) - bot.entity.position.distanceTo(b.position));
 
   for (const drop of drops.slice(0, 3)) {
+    if (abortSignal?.aborted) return;
     if (!bot.entities[drop.id]) continue;
     const dist = bot.entity.position.distanceTo(drop.position);
     if (dist <= 1.6) {
@@ -577,6 +640,7 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5) {
     if (dist <= 4.2) {
       try {
         await bot.lookAt(drop.position, true);
+        if (abortSignal?.aborted) return;
         bot.setControlState('forward', true);
         await sleep(380);
         bot.setControlState('forward', false);
@@ -597,6 +661,7 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5) {
       stopPathfinder(bot);
     } finally {
       if (timer) clearTimeout(timer);
+      stopPathfinder(bot);
     }
   }
 }
@@ -727,13 +792,13 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal, 
     clearedBlockers += 1;
     if (targetNames && targetNames.has(blockerName)) {
       extraTargetBreaks += 1;
-      await pickupDropsNear(bot, blockerPos, 4);
+      await pickupDropsNear(bot, blockerPos, 4, abortSignal);
     }
 
     // Step closer after clearing every 3 blocks so diagonal ceiling/floor corners don't keep blocking
     if (
       clearedBlockers % 3 === 0 &&
-      bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) > 2.6 &&
+      bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) > 4.2 &&
       typeof bot.pathfinder?.goto === 'function'
     ) {
       let advanceTimer = null;
@@ -772,7 +837,7 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal, 
     };
   }
 
-  await digSingleBlockWithAbort(bot, current, abortSignal, { aimPoint: finalSight.aimPoint });
+  const digging = await digSingleBlockWithAbort(bot, current, abortSignal, { aimPoint: finalSight.aimPoint });
 
   // Brief wait for server block break confirmation + item entity spawn
   await sleep(160);
@@ -786,8 +851,8 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal, 
     };
   }
 
-  await pickupDropsNear(bot, pos, 5);
-  return { broken: true, clearedBlockers, extraTargetBreaks };
+  await pickupDropsNear(bot, pos, 5, abortSignal);
+  return { broken: true, clearedBlockers, extraTargetBreaks, digging };
 }
 
 function createMiningTools({ config, memoryManager, logger }) {
@@ -880,6 +945,7 @@ function createMiningTools({ config, memoryManager, logger }) {
           minedBlock: minedName,
           ...(isCreative(bot) ? { dropsExpected: false, source: 'creative_destruction' } : {}),
           position: { x: pos.x, y: pos.y, z: pos.z },
+          digging: digResult.digging,
         };
       },
     },
@@ -907,11 +973,12 @@ function createMiningTools({ config, memoryManager, logger }) {
             maximum: 96,
             default: 48,
           },
+          finishVein: { type: 'boolean', default: true, description: 'Finish the active connected ore vein, up to 32 extra ores within the time/safety budget. False collects only the requested block count.' },
         },
         required: ['blockType'],
         additionalProperties: false,
       },
-      async execute({ blockType, count = 8, maxDistance = 48 }, { bot, abortSignal }) {
+      async execute({ blockType, count = 8, maxDistance = 48, finishVein = true }, { bot, abortSignal }) {
         if (isCreative(bot)) {
           return {
             ok: false,
@@ -965,6 +1032,11 @@ function createMiningTools({ config, memoryManager, logger }) {
         const unreachableMap = getBotUnreachableMap(bot);
         const isLogBlock = targetBlock.endsWith('_log') || targetBlock.endsWith('_stem');
         const candidateSet = new Set(candidates);
+        const completeOreVein = finishVein && targetBlock.endsWith('_ore');
+        const activeVein = new Map();
+        const accessFailures = [];
+        let lastDigging;
+        let veinDiscoveryLimited = false;
         let veinQueue = [];
 
         const quarantineUnreachableCluster = (failedPos, cooldownMs) => {
@@ -982,7 +1054,7 @@ function createMiningTools({ config, memoryManager, logger }) {
               const qKey = `${qPos.x},${qPos.y},${qPos.z}`;
               const nearFailed = qPos.distanceTo(failedPos) <= 4.5;
               const withinDirectReach = currentPos ? currentPos.distanceTo(qPos.offset(0.5, 0.5, 0.5)) <= 4.2 : false;
-              if (nearFailed || !withinDirectReach) {
+              if (nearFailed && !withinDirectReach) {
                 skippedCoords.add(qKey);
                 markCoordUnreachable(bot, qPos, cooldownMs);
               } else {
@@ -994,7 +1066,7 @@ function createMiningTools({ config, memoryManager, logger }) {
         };
 
         try {
-          while (minedCount < count) {
+          while (minedCount < count || (completeOreVein && veinQueue.length > 0 && minedCount < count + 32)) {
             if (abortSignal?.aborted) {
               stopReason = 'CANCELLED';
               break;
@@ -1035,6 +1107,7 @@ function createMiningTools({ config, memoryManager, logger }) {
 
           // 2. When active vein is finished, pick the best reachable seed block and expand its vein
           if (!block) {
+            if (minedCount >= count) break;
             const positions = bot.findBlocks({
               matching: ids,
               maxDistance,
@@ -1086,7 +1159,7 @@ function createMiningTools({ config, memoryManager, logger }) {
               targetNames: candidateSet,
               getBlockName: (p) => bot.blockAt(p)?.name || null,
               searchRadius: isLogBlock ? 2 : 1,
-              maxChain: Math.min(48, remainingNeeded + 8),
+              maxChain: completeOreVein ? 64 : Math.min(48, remainingNeeded + 8),
               isEligible: (p) => {
                 const key = `${p.x},${p.y},${p.z}`;
                 if (skippedCoords.has(key) || unreachableMap.has(key)) return false;
@@ -1104,6 +1177,9 @@ function createMiningTools({ config, memoryManager, logger }) {
             });
 
             if (veinHits.length > 0) {
+              veinDiscoveryLimited = completeOreVein && veinHits.length === 64;
+              activeVein.clear();
+              for (const hit of veinHits) activeVein.set(`${hit.pos.x},${hit.pos.y},${hit.pos.z}`, hit.pos);
               block = bot.blockAt(veinHits[0].pos) || seedBlock;
               veinQueue = veinHits.slice(1).map((h) => h.pos);
             } else {
@@ -1128,6 +1204,7 @@ function createMiningTools({ config, memoryManager, logger }) {
             const digRes = await digBlockReliably(bot, block, config, memoryManager, loopSignal, {
               targetNames: candidateSet,
             });
+            if (digRes.digging) lastDigging = digRes.digging;
             if (digRes.extraTargetBreaks > 0) {
               minedCount += digRes.extraTargetBreaks;
             }
@@ -1165,6 +1242,7 @@ function createMiningTools({ config, memoryManager, logger }) {
               break;
             }
             const cooldownMs = /bedrock/i.test(err?.message || '') ? 300000 : UNREACHABLE_COOLDOWN_MS;
+            if (accessFailures.length < 8) accessFailures.push({ position: { x: block.position.x, y: block.position.y, z: block.position.z }, code: err.code || 'MINING_PATH_FAILED', reason: err.message });
             quarantineUnreachableCluster(block.position, cooldownMs);
             consecutiveFailures += 1;
             if (logger) {
@@ -1194,6 +1272,8 @@ function createMiningTools({ config, memoryManager, logger }) {
             ok: false,
             errorCode: stopReason || 'RESOURCE_NOT_FOUND',
             error: `Could not collect "${targetBlock}" (${stopReason || 'no reachable blocks found within range'}).`,
+            accessFailures,
+            nextAction: accessFailures.length ? 'Use the reported access blocker/current position to continue a safe staircase or find another entrance; a scanned buried ore is not necessarily reachable by walking.' : undefined,
           };
         }
 
@@ -1207,6 +1287,9 @@ function createMiningTools({ config, memoryManager, logger }) {
           totalInInventory: countItem(bot, dropName),
           partial: minedCount < count,
           stopReason,
+          ...(completeOreVein ? { veinComplete: !veinDiscoveryLimited && [...activeVein.values()].every(p => !candidateSet.has(bot.blockAt(p)?.name)), veinDiscoveryLimited, remainingVein: [...activeVein.values()].filter(p => candidateSet.has(bot.blockAt(p)?.name)).map(p => ({ x: p.x, y: p.y, z: p.z })) } : {}),
+          accessFailures,
+          digging: lastDigging,
         };
       },
     },

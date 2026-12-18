@@ -9,9 +9,9 @@ priority: 2
 
 # Food and Crop Tasks
 
-1. **Cooked > raw food:** Raw meat restores little hunger, and raw `chicken` can inflict Hunger; `rotten_flesh`, `spider_eye`, and `poisonous_potato` harm survival. Always prefer `cooked_beef`, `cooked_porkchop`, `cooked_mutton`, `cooked_chicken`, `bread`, or `baked_potato`.
-2. **Fast food acquisition:** When low on edible food, call `hunt_food(count=3, eatAfter=true)` targeting `cow`, `pig`, `sheep`, or `chicken`, then `collect_items` to ensure all meat drops are picked up.
+1. **Prefer cooked food:** Raw meat restores less hunger/saturation; raw chicken can inflict Hunger. Prefer cooked meat, bread, or baked potato. Avoid rotten flesh, spider eye, poisonous potato and pufferfish.
+2. **Gather:** Before food runs out, hunt_food(count=3, eatAfter=false) targeting cow/pig/sheep/chicken, then collect_items and cook. Raw meat is an emergency fallback if waiting to cook risks starvation.
 3. **Batch cooking:** Place/find a `furnace` and run `smelt_item(outputItem="cooked_beef", count=...)` (or `cooked_mutton`, `cooked_porkchop`, `cooked_chicken`) using `coal`, `charcoal`, or planks.
-4. **Crops:** Use `inspect_block` to check the target crop and ground. Use `use_item_on` with a hoe and `followUpItemName="wheat_seeds"` to till and plant a confirmed farmland cell. Harvest only mature crops, then check the actual drops and replant. There is no automatic whole-farm maturity or replanting skill yet.
+4. **Crops:** inspect_block checks crop/ground. use_item_on with a hoe and followUpItemName="wheat_seeds" tills/plants a confirmed cell. Harvest mature crops, verify drops and replant; whole-farm automation is unavailable.
 5. **Wheat/bread backup:** Gather `wheat` or `hay_block` from villages and craft `bread` with `craft_item`. Verify the inventory count.
-6. **Maintain reserves:** Keep at least 8 cooked food items before long trips when available.
+6. **Continuous upkeep:** Keep a target of 20 cooked food items; cook stored meat before hunting more. Refill before a diamond expedition: departure requires >=20 cooked items in inventory, independently of full iron armour/tools. Raw meat and bread do not satisfy this quota. Eat cooked food when saturation is depleted and `food < 20`, or by `food <= 8` (four icons); eat earlier when injured for regeneration. Never postpone a hunger emergency.

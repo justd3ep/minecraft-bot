@@ -3,11 +3,14 @@
 const { evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { capabilities } = require('./creative');
+const { attachPlayerTracking } = require('./player-tracker');
+const { urgentThreats } = require('../survival/threats');
 
 /**
  * Attach event-driven Mineflayer observers without sending raw tick spam to the LLM.
  */
 function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
+  attachPlayerTracking(bot);
   let lastSurvivalCheck = 0;
   let lastStatusBroadcast = 0;
   let survivalActionRunning = false;
@@ -31,10 +34,11 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
 
     // Local auto-eat reflex (fast, zero LLM cost); avoid interrupting active digging unless food <= 6
     const busyDigging = Boolean(bot.targetDigBlock) && (bot.food ?? 20) > 6;
-    if (config.safety.autoEatEnabled && survival.isLowFood && !bot.pvp?.target && !busyDigging) {
-      const edible = findBestFoodInInventory(bot);
+    if (config.safety.autoEatEnabled && survival.isLowFood && !bot.pvp?.target && !busyDigging && !bot._survivalRoutineActive && !urgentThreats(bot, survival).length) {
+      const edible = findBestFoodInInventory(bot, { allowRaw: (bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8 });
       if (edible) {
         survivalActionRunning = true;
+        bot._autoEating = true;
         const learningId = `auto_eat_${Date.now()}`;
         emitter.emit('reflex_action', { phase: 'start', id: learningId, tool: 'auto_eat', args: { itemName: edible.name } });
         let learningResult = { ok: false, errorCode: 'EAT_INTERRUPTED' };
@@ -47,6 +51,7 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
           // Ignore interrupted eat attempt
         } finally {
           survivalActionRunning = false;
+          bot._autoEating = false;
           emitter.emit('reflex_action', { phase: 'finish', id: learningId, result: learningResult });
         }
       }
@@ -293,11 +298,12 @@ function buildCompactPromptState(bot, config) {
   };
 }
 
-function findBestFoodInInventory(bot) {
+function findBestFoodInInventory(bot, { allowRaw = true } = {}) {
   const foodsByName = bot.registry?.foodsByName || {};
   const items = bot.inventory?.items() || [];
   const edible = items.filter((item) => {
-    if (item.name === 'rotten_flesh' || item.name === 'spider_eye' || item.name === 'poisonous_potato') {
+    if (!allowRaw && ['beef', 'porkchop', 'mutton', 'chicken', 'rabbit', 'cod', 'salmon'].includes(item.name)) return false;
+    if (item.name === 'rotten_flesh' || item.name === 'spider_eye' || item.name === 'poisonous_potato' || item.name === 'pufferfish') {
       return false;
     }
     return Boolean(foodsByName[item.name]);

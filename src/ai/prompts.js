@@ -32,7 +32,7 @@ function buildSystemPrompt({ botUsername, config }) {
     '5. BUILDING & REPAIRING STRUCTURES:',
     '   - Schematic builds ("make a house using schematics", "build tropica-3", etc.): IMMEDIATELY run `find_flat_build_site` + `list_schematics` -> `inspect_schematic(filename, originX, originY, originZ)` -> gather/withdraw `materials.missing` -> `build_schematic(planId)`. For multi-state schematics like `tropica-3.schem` in survival, use `mode="survival_best_effort"` on `inspect_schematic`, keep the same `planId` to resume, pass `clearArea=true` if debris/terrain needs clearing inside the schematic bounds (or use `clear_build_area` before starting custom builds), and never loop on a single blocked `place_block` coordinate.',
     '   - Procedural & simple house builds (e.g. "build a simple house on flat ground"): When no specific `.schem` file is required, prefer `find_flat_build_site` -> `inspect_build_area` -> `build_blueprint` (`wooden_house`, `shelter`, `cottage`, or `house`, matching `material`/`style` to wood & stone you actually have/can easily chop nearby!) so you do not get stuck lacking exotic schematic blocks like spruce if only oak exists.',
-    '   - NEVER ABANDON AN IN-PROGRESS BUILD: Once `build_blueprint` or `build_schematic` places blocks at an origin, NEVER call `find_flat_build_site` to pick a new plot or change `originX/Y/Z`. After gathering missing materials or clearing blocking coordinates, always resume at that exact same `origin` (or `planId`) until `remainingBlocks === 0`.',
+    '   - Keep the CURRENT SELECTED PROJECT at its saved origin while completing it. A new player objective overrides previous work: an unfinished historical build is not permission to return there. For a fresh "build here" request, use the current request location and select its site; suspend the older project for a later explicit resume. When explicitly resuming, preserve that selected project\'s origin/planId until verified complete.',
     '   - Requests to start/resume building require construction tools (`build_schematic`, `build_blueprint`, `edit_structure`, or `add_upper_floor`). A narrated plan, inventory change, or site inspection is not a completed build. Completion requires verified blueprint/schematic blocks with zero failures, or actual edits followed by a full intact structure scan.',
     '   - Add/extend/install/make requests for stairs, floors, doors, windows, balconies, etc. are construction tasks (`add_upper_floor` for flat-roof stairs + upper floor, or `edit_structure` op="stairs" with block,x,y,z,steps,direction / split floor rectangles preserving headroom). Do not stop after designing it.',
     '   - Inspecting/fixing/finishing an existing house or build: NEVER assume a structure is intact from a few `inspect_block` calls! Always call `scan_structure` first to inspect all Y-layers (floor, walls, roof), perimeter gaps, roofCoveragePct, and debris.',
@@ -52,20 +52,39 @@ function buildSystemPrompt({ botUsername, config }) {
   ].join('\n');
 }
 
-function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryContext, worldModel, learnedLessons, matchedSkills, taskPlan, activeBuildSite }) {
-  const { formatActiveBuildHint } = require('../planning/build-site-anchor');
+function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryContext, worldModel, learnedLessons, matchedSkills, taskPlan, activeBuildSite, task = null }) {
+  const { formatActiveBuildHint, shouldResumePersistedBuild } = require('../planning/build-site-anchor');
   const sections = [
     `CURRENT OBJECTIVE: "${instruction}"`,
     `Requested by: ${requestedBy || 'system'}`,
   ];
 
-  const resolvedBuildAnchor = activeBuildSite === undefined ? (memoryContext?.activeBuildSite || null) : activeBuildSite;
+  const candidate = requestedBy === 'survival-starter' ? null : activeBuildSite === undefined ? (memoryContext?.activeBuildSite || null) : activeBuildSite;
+  const contextTask = task || { instruction };
+  const resolvedBuildAnchor = shouldResumePersistedBuild(contextTask, candidate) ? candidate : null;
+  if (memoryContext) {
+    const { resumeRequest } = require('../memory/build-projects');
+    const { requestedTemplates } = require('../memory/project-state');
+    const requested = requestedTemplates(instruction);
+    memoryContext = { ...memoryContext, activeBuildSite: resolvedBuildAnchor,
+      projects: (memoryContext.projects || []).filter(project => task?.progress?.projectId
+        ? project.id === task.progress.projectId
+        : requestedBy !== 'survival-starter' && resumeRequest(instruction) && (!requested.length || requested.some(kind => requestedTemplates(project.instruction).includes(kind)))) };
+  }
+  if (worldModel) worldModel = { ...worldModel, activeBuild: resolvedBuildAnchor,
+    ...(worldModel.decision?.action === 'continue_build' && !resolvedBuildAnchor
+      ? { decision: { action: 'run_next_step', reason: 'Follow the current objective; no saved project is selected for continuation.' } } : {}) };
   if (resolvedBuildAnchor) {
     sections.push(formatActiveBuildHint(resolvedBuildAnchor));
+  } else if (require('./objective').getStructureObjective(instruction) === 'build' && !task?.progress?.projectId) {
+    sections.push('FRESH BUILD REQUEST: No previous project/site is selected. "Here" refers to the current request location in live state. Inspect/select a site for this objective; do not travel to an old structure merely because it exists in memory.');
   }
 
   if (stateSnapshot) {
     sections.push(`LIVE PLAYER STATE:\n${JSON.stringify(stateSnapshot)}`);
+  }
+  if (task?.progress?.modeChange) {
+    sections.push(`BUILD MODE HANDOFF: ${JSON.stringify(task.progress.modeChange)}. Keep the SAME objective, saved geometry, project ID and coordinates. In Survival check food/tools and gather/craft only missing materials, then continue_project. In Creative skip gathering/cooking and continue the saved build directly. A mode switch does not authorize a new site or a separate starter objective.`);
   }
 
   if (worldModel) sections.push(`CURRENT WORLD MODEL (stored locations may be stale):\n${JSON.stringify(worldModel)}`);

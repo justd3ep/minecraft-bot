@@ -63,6 +63,11 @@ class BotConnectionManager extends EventEmitter {
   }
 
   async connect() {
+    if (this.config.team?.role && this.config.team.role !== 'standalone') {
+      const error = new Error('Team Minecraft connections require the stage 3 assignment executor; standalone connection startup is disabled for team roles.');
+      error.code = 'TEAM_EXECUTION_DISABLED';
+      throw error;
+    }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

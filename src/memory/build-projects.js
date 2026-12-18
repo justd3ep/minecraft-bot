@@ -2,7 +2,7 @@
 
 const crypto = require('crypto');
 const { Vec3 } = require('vec3');
-const { getStructureObjective } = require('../ai/objective');
+const { getStructureObjective, isCompletionStatement } = require('../ai/objective');
 
 const { scopeFor } = require('../bot/runtime-context');
 const { activeComponents, pendingComponents, componentBounds, reconcileProject, intentScore, requestedTemplates, isUnbuildableComponent } = require('./project-state');
@@ -10,7 +10,7 @@ const canonical = value => Array.isArray(value) ? value.map(canonical) : value &
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex').slice(0, 24);
 const leavingProject = text => /\b(?:leave|abandon|drop|forget|skip)\s+(?:this|that|it)\b|\b(?:leave|abandon|drop|forget|skip|stop\s+working\s+on)\s+(?:this|the|that|old|current)?\s*(?:project|build|work|watch\s*tower|house|home|building|tower|castle|bridge|structure)\b/i.test(String(text || ''));
 const explicitNew = text => leavingProject(text) || /\b(?:new|another|different|second|fresh)\s+(?:\w+\s+){0,3}(?:house|home|building|build|project|structure|site|spot|location|place|plot|tower|castle|bridge)|\bnot\s+the\s+old\s+(?:one|build|house|project)\b|\b(?:new\s+one|new\s+style|new\s+vibe|somewhere\s+else|start\s+(?:over|from scratch)|from\s+scratch)\b/i.test(text);
-const resumeRequest = text => !explicitNew(text) && !(/\b(?:mining|farming|hunting|following)\b/i.test(text) && !/\b(?:build|building|house|project)\b/i.test(text)) && /\b(?:resume|continue|restart|finish|complete|carry\s+on|go\s+on|keep\s+building|(?:make|build|finish|complete)\s+the\s+(?:rest|full)|(?:build|building)\b[^.!?]{0,100}\bagain)\b/i.test(text);
+const resumeRequest = text => !isCompletionStatement(text) && !explicitNew(text) && !(/\b(?:mining|farming|hunting|following)\b/i.test(text) && !/\b(?:build|building|house|project)\b/i.test(text)) && /\b(?:resume|continue|restart|finish|complete|carry\s+on|go\s+on|keep\s+building|(?:make|build|finish|complete)\s+the\s+(?:rest|full)|(?:build|building)\b[^.!?]{0,100}\bagain)\b/i.test(text);
 
 class BuildProjects {
   constructor(memory, config) { this.memory = memory; this.db = memory.db; this.scope = scopeFor(config); this.maxBuildBlocks = config?.safety?.maxBuildBlocks || 4000; }
@@ -71,6 +71,7 @@ class BuildProjects {
       return [...unfinished].sort((a, b) => (intentScore(b, instruction) + words.filter(w => b.instruction.toLowerCase().includes(w)).length * 3) - (intentScore(a, instruction) + words.filter(w => a.instruction.toLowerCase().includes(w)).length * 3))[0] || null;
     }
     if (getStructureObjective(instruction) !== 'build') return null;
+    if (/\b(?:here|near\s+me|at\s+this\s+(?:spot|site|place|location))\b/i.test(instruction)) return null;
     const exact = unfinished.find(p => p.instruction.trim().toLowerCase() === instruction.trim().toLowerCase());
     if (exact) return exact;
     const named = requestedTemplates(instruction);
@@ -90,7 +91,7 @@ class BuildProjects {
     if (project.dimension !== (bot.game?.dimension || 'overworld') || project.version !== (bot.version || 'unknown')) throw Object.assign(new Error('Saved project belongs to a different world dimension or Minecraft version.'), { code: 'PROJECT_WORLD_MISMATCH' });
     const id = hash({ kind, data: data.identity || data });
     let component = activeComponents(project).find(c => c.id === id);
-    if (!component && kind === 'blueprint') {
+    if (!component && ['blueprint', 'schematic'].includes(kind)) {
       const geometry = value => hash({ origin: value.origin, blocks: value.blueprint?.blocks, air: value.blueprint?.air || [] });
       const wanted = geometry(data);
       component = activeComponents(project).find(c => c.kind === kind && geometry(c.data) === wanted);
@@ -114,7 +115,7 @@ class BuildProjects {
       const stored = { ...data }; delete stored.identity; component = { id, kind, data: stored, complete: false }; project.components.push(component);
     }
     project.taskId = task?.id || project.taskId; project.status = 'unfinished'; this.save(project);
-    if (task) { task.progress ||= {}; task.progress.projectId = project.id; task.progress.activeComponentId = id;
+    if (task) { task.progress ||= {}; task.progress.projectId = project.id; task.progress.activeComponentId = component.id;
       task.progress.projectPendingComponents = pendingComponents(project).length; if (task.id && task.status) this.memory.saveTask(task); }
     return { project, component };
   }

@@ -8,6 +8,7 @@ const { liveContext, sameContext } = require('../bot/runtime-context');
 const { pendingComponents } = require('../memory/project-state');
 const { reopenChangedComponents } = require('./construction-verifier');
 const { isLeaveProjectRequested } = require('./build-site-anchor');
+const { getTaskStructureObjective } = require('../ai/objective');
 
 /**
  * Coordinates task queuing, priority ordering, persistent recovery across server
@@ -32,6 +33,7 @@ class TaskManager extends EventEmitter {
     this.projects = projectsFor(memoryManager, config);
     this.runtimeContext = null;
     this.boundBot = null;
+    this.pendingModeHandoff = null;
     connectionManager?.on?.('bot_ready', ({ bot }) => this.attachBot(bot));
     const bot = connectionManager?.getBot?.();
     if (bot?.entity) this.attachBot(bot);
@@ -53,7 +55,13 @@ class TaskManager extends EventEmitter {
     const changed = this.runtimeContext && (this.runtimeContext.scope !== current.scope ||
       ['dimension', 'gameMode'].some(key => this.runtimeContext[key] != null && current[key] != null && this.runtimeContext[key] !== current[key]));
     if (changed) {
-      this.cancelAllTasks('Server, dimension, or game mode changed; old objectives were stopped.');
+      const sameWorld = this.runtimeContext.scope === current.scope && this.runtimeContext.dimension === current.dimension;
+      const buildModes = ['survival', 'creative'];
+      if (sameWorld && buildModes.includes(this.runtimeContext.gameMode) && buildModes.includes(current.gameMode) && this.preserveBuildForModeChange(current)) {
+        this.runtimeContext = current;
+        return current;
+      }
+      this.cancelAllTasks('Server, dimension, or game mode changed; old objectives were stopped.', { keepAutonomy: true });
       this.lastTask = null;
       this.recentThoughts = [];
       this.logger?.info?.('World context changed: discarded old queued work and cached decisions. Send the current objective again.');
@@ -61,6 +69,89 @@ class TaskManager extends EventEmitter {
     this.runtimeContext = current;
     this.projects = projectsFor(this.memoryManager, this.config);
     return current;
+  }
+
+  preserveBuildForModeChange(context) {
+    const isBuild = task => task && (task.progress?.projectId || getTaskStructureObjective(task));
+    const paused = this.survivalRoutine?.pausedTaskId && this.memoryManager?.getTask?.(this.survivalRoutine.pausedTaskId);
+    const task = isBuild(this.activeTask) ? this.activeTask : this.queue.find(isBuild) || (isBuild(paused) ? paused : null);
+    if (!task || ['completed', 'failed', 'cancelled'].includes(task.status)) return false;
+    if (task === this.activeTask && this.activeAbortController?.signal.aborted && !task._pauseRequested && !task.progress?.modeHandoffPending) return false;
+    task.progress ||= {};
+    task.progress.modeHandoffPending = true;
+    this.pendingModeHandoff = { task, from: task.progress.executionContext || this.runtimeContext, target: context };
+    if (this.rerunTimer) { clearTimeout(this.rerunTimer); this.rerunTimer = null; }
+    for (const queued of this.queue) {
+      if (queued.id === task.id) continue;
+      queued.status = 'cancelled';
+      queued.errorMessage = 'Discarded mode-specific queued work; continuing the active building objective.';
+      this.memoryManager?.saveTask(queued);
+    }
+    this.queue = this.queue.filter(queued => queued.id === task.id);
+    if (this.survivalRoutine?.pausedTaskId === task.id) this.survivalRoutine.pausedTaskId = null;
+    if (task === this.activeTask) this.pauseCurrentTask('Game mode changed; keeping the same building objective and site.', { pauseKind: 'game_mode' });
+    else {
+      if (this.activeTask) this.cancelCurrentTask('Game mode changed; stopping mode-specific work before the queued building objective.');
+      if (!this.queue.some(queued => queued.id === task.id)) this.queue.unshift(task);
+      setImmediate(() => this._processNext());
+    }
+    this.recentThoughts = [];
+    this.logger?.info?.(`Game mode changed to ${context.gameMode}: preserving "${task.instruction}" and its original build site.`);
+    return true;
+  }
+
+  prepareModeHandoff(bot) {
+    const pending = this.pendingModeHandoff;
+    if (!pending) return true;
+    if (!bot?.entity) return false;
+    const current = liveContext(bot, this.config);
+    if (current.scope !== pending.from.scope || current.dimension !== pending.from.dimension || !['creative', 'survival'].includes(current.gameMode)) {
+      this.cancelAllTasks('Build handoff cannot cross servers, dimensions, or unsupported game modes.', { keepAutonomy: true });
+      return false;
+    }
+    if ((bot.health ?? 20) <= 0 || (current.gameMode === 'survival' && bot.entity?.onGround === false && !bot.entity.isInWater)) {
+      pending.waitStarted ||= Date.now();
+      if (Date.now() - pending.waitStarted > 10000) {
+        pending.task.status = 'paused';
+        pending.task.errorCode = 'WAITING_FOR_GROUND';
+        pending.task.errorMessage = 'Build preserved; still airborne after switching to Survival. Land safely and resume.';
+        this.queue = this.queue.filter(task => task.id !== pending.task.id);
+        this.memoryManager?.saveTask(pending.task);
+        this.pendingModeHandoff = null;
+        this.emit('task_paused', pending.task);
+      } else if (!this.modeHandoffTimer) {
+        this.modeHandoffTimer = setTimeout(() => { this.modeHandoffTimer = null; this._processNext(); }, 250);
+        this.modeHandoffTimer.unref?.();
+      }
+      return false;
+    }
+    const task = pending.task, progress = task.progress;
+    progress.executionContext = current;
+    progress.modeChange = { from: pending.from.gameMode, to: current.gameMode, projectId: progress.projectId || null };
+    progress.conversationHistory = [];
+    progress.localProjectPending = Boolean(progress.projectId);
+    if (progress.projectId || progress.activeBuildSite) progress.resumeExistingProject = true;
+    progress.cacheAttempted = true;
+    progress.noProgressCycles = 0;
+    delete progress.pauseKind;
+    delete progress.modeHandoffPending;
+    delete progress.directMovementHandoffPending;
+    if (progress.efficiency) { progress.efficiency.observations = 0; progress.efficiency.setupSeen = {}; progress.efficiency.failures = {}; }
+    task.plan = [];
+    task.currentStep = 0;
+    task.status = 'pending';
+    task._pauseRequested = false;
+    task._localThoughtAttempted = true;
+    task._toolHistory = [];
+    task._thoughts = [];
+    delete task._startSnapshot;
+    delete task._endSnapshot;
+    task.errorCode = null;
+    task.errorMessage = null;
+    if (this.lastTask?.id === task.id) this.lastTask.executionContext = current;
+    this.memoryManager?.saveTask(task);
+    this.pendingModeHandoff = null;
+    return true;
   }
 
   recordThought({ task = null, thought, kind = 'thought', round = null }) {
@@ -87,20 +178,22 @@ class TaskManager extends EventEmitter {
     return this.recentThoughts.slice(-Math.max(1, limit));
   }
 
-  enqueueTask({ instruction, requestedBy = 'system', priority = 5, rerunAttempt = 0, replaceCurrent = true }) {
+  enqueueTask({ instruction, requestedBy = 'system', priority = 5, rerunAttempt = 0, replaceCurrent = true, requiredSkillIds = [] }) {
     const cleanInstruction = String(instruction || '').trim();
     if (!cleanInstruction) {
       throw new Error('Task instruction cannot be empty.');
     }
+    this.survivalRoutine?.onCommand();
 
     const executionContext = this.syncContext();
     if (isLeaveProjectRequested(cleanInstruction)) {
       this.projects?.abandonActive?.(executionContext.dimension);
       this.memoryManager?.clearActiveBuildSite?.();
     }
-    let project = this.projects?.findResume(cleanInstruction, { dimension: executionContext.dimension, version: this.connectionManager?.getBot()?.version });
+    const standaloneStarter = requestedBy === 'survival-starter';
+    let project = standaloneStarter ? null : this.projects?.findResume(cleanInstruction, { dimension: executionContext.dimension, version: this.connectionManager?.getBot()?.version });
     if (project && this.connectionManager?.getBot()?.entity) reopenChangedComponents(project, this.connectionManager.getBot());
-    if (!project && resumeRequest(cleanInstruction) && this.memoryManager) {
+    if (!standaloneStarter && !project && resumeRequest(cleanInstruction) && this.memoryManager) {
       const bot = this.connectionManager?.getBot();
       if (bot?.entity) {
         for (const previous of this.memoryManager.getLegacyBuildTasks?.(20) || this.memoryManager.getRecentTasks(20)) {
@@ -116,7 +209,7 @@ class TaskManager extends EventEmitter {
 
     // Immediate preemption: any new prompt cancels current/pending tasks so it runs right away
     if (replaceCurrent) {
-      this.cancelAllTasks(`Replaced by new prompt: "${cleanInstruction}"`);
+      this.cancelAllTasks(`Replaced by new prompt: "${cleanInstruction}"`, { keepAutonomy: true });
     }
 
     const task = {
@@ -146,7 +239,7 @@ class TaskManager extends EventEmitter {
         : {
             command: cleanInstruction,
             scope: scopeFor(this.config),
-            ...(resumeRequest(cleanInstruction) ? { resumeExistingProject: true, missingProjectMemory: true } : {}),
+            ...(!standaloneStarter && resumeRequest(cleanInstruction) ? { resumeExistingProject: true, missingProjectMemory: true } : {}),
           },
       currentStep: reusePlan ? previous?.currentStep || 0 : 0,
       errorCode: null,
@@ -158,6 +251,7 @@ class TaskManager extends EventEmitter {
       completedAt: null,
     };
     task.progress.executionContext = executionContext;
+    if (requiredSkillIds.length) task.progress.requiredSkillIds = [...new Set(requiredSkillIds)];
     task.progress.contextPending = !this.connectionManager?.getBot()?.entity;
     if (project) {
       project.taskId = task.id;
@@ -324,6 +418,28 @@ class TaskManager extends EventEmitter {
     return taskId;
   }
 
+  async pauseForMovementCommand() {
+    this.emit('human_command');
+    this.pendingModeHandoff = null;
+    if (this.modeHandoffTimer) { clearTimeout(this.modeHandoffTimer); this.modeHandoffTimer = null; }
+    for (const task of this.queue.splice(0)) {
+      task.status = 'paused';
+      task.progress ||= {};
+      task.progress.pauseKind = 'manual';
+      task.errorMessage = 'Paused for a player movement command.';
+      this.memoryManager?.saveTask(task);
+      this.emit('task_paused', task);
+    }
+    if (this.activeTask && this.activeAbortController) {
+      this.activeTask.progress ||= {};
+      this.activeTask.progress.directMovementHandoffPending = true;
+      this.pauseCurrentTask('Paused for a player movement command.', { pauseKind: 'manual' });
+      const finished = await this.activeExecution;
+      if (finished?.status === 'paused') this.memoryManager?.saveTask(finished);
+    }
+    await this.survivalRoutine?.prepareForTask();
+  }
+
   endEmergency(taskId, { safe = true } = {}) {
     if (!taskId || !safe) return;
     if (this.activeTask?.id === taskId) {
@@ -356,7 +472,23 @@ class TaskManager extends EventEmitter {
     return cancelled;
   }
 
-  cancelAllTasks(reason = 'All tasks cancelled') {
+  cancelTask(taskId, reason = 'Cancelled') {
+    if (this.activeTask?.id === taskId) return this.cancelCurrentTask(reason);
+    const index = this.queue.findIndex(task => task.id === taskId);
+    const task = index >= 0 ? this.queue.splice(index, 1)[0] : this.memoryManager?.getTask?.(taskId);
+    if (!task || !['pending', 'paused', 'running'].includes(task.status)) return false;
+    task.status = 'cancelled';
+    task.errorMessage = reason;
+    this.memoryManager?.saveTask(task);
+    this.emit('task_cancelled', task);
+    this.emit('status_change', this.getStatusSnapshot());
+    return true;
+  }
+
+  cancelAllTasks(reason = 'All tasks cancelled', { keepAutonomy = false } = {}) {
+    this.pendingModeHandoff = null;
+    if (this.modeHandoffTimer) { clearTimeout(this.modeHandoffTimer); this.modeHandoffTimer = null; }
+    if (!keepAutonomy) this.survivalRoutine?.suspend();
     if (this.rerunTimer) {
       clearTimeout(this.rerunTimer);
       this.rerunTimer = null;
@@ -427,6 +559,7 @@ class TaskManager extends EventEmitter {
   async _processNext() {
     if (this.processing) return;
     if (this.queue.length === 0) return;
+    if (this.survivalRoutine?.holdsTasks) return;
 
     const bot = this.connectionManager?.getBot();
     if (!bot || !bot.entity) {
@@ -436,6 +569,10 @@ class TaskManager extends EventEmitter {
     this.processing = true;
     try {
       while (this.queue.length > 0) {
+        if (!this.prepareModeHandoff(this.connectionManager?.getBot())) break;
+        if (this.survivalRoutine?.holdsTasks) break;
+        if (this.survivalRoutine) await this.survivalRoutine.prepareForTask();
+        if (this.survivalRoutine?.holdsTasks || this.queue.length === 0) break;
         const currentBot = this.connectionManager?.getBot();
         if (!currentBot || !currentBot.entity) break;
 
@@ -446,14 +583,26 @@ class TaskManager extends EventEmitter {
         this.emit('task_started', nextTask);
         this.emit('status_change', this.getStatusSnapshot());
 
-        const finishedTask = await this.executor.executeTask(nextTask, {
+        this.activeExecution = this.executor.executeTask(nextTask, {
           getBot: () => this.connectionManager?.getBot(),
           abortController: this.activeAbortController,
           onThought: (info) => this.recordThought({ task: nextTask, ...info }),
         });
+        const finishedTask = await this.activeExecution;
+        this.activeExecution = null;
 
         this.activeTask = null;
         this.activeAbortController = null;
+
+        if (this.pendingModeHandoff?.task.id === finishedTask.id) {
+          finishedTask.status = 'paused';
+          finishedTask.progress.pauseKind = 'game_mode';
+          this.pendingModeHandoff.task = finishedTask;
+          this.memoryManager?.saveTask(finishedTask);
+          this.queue.unshift(finishedTask);
+          this.emit('task_paused', finishedTask);
+          continue;
+        }
 
         if (finishedTask.status === 'completed') {
           this.emit('task_completed', finishedTask);
@@ -498,13 +647,15 @@ class TaskManager extends EventEmitter {
       }
     } finally {
       this.processing = false;
-      if (this.queue.length > 0) {
+      if (this.queue.length > 0 && !this.survivalRoutine?.holdsTasks && !this.modeHandoffTimer) {
         setImmediate(() => this._processNext());
       }
     }
   }
 
   _maybeAutoRerun(failedTask) {
+    // Do not turn one spawn into several fresh model-request budgets.
+    if (failedTask.requestedBy === 'survival-starter') return;
     // A fresh build task loses its original footprint and can expand destructive work.
     if (/\b(build|building|house|repair|roof|walls?|flatten|structure|schematic)\b/i.test(failedTask.instruction || '')) return;
     const autoRerun = this.config?.ai?.autoRerunOnError ?? true;
