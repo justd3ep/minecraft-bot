@@ -155,6 +155,7 @@ class TaskManager extends EventEmitter {
   }
 
   recordThought({ task = null, thought, kind = 'thought', round = null }) {
+    if (kind === 'playbook') return null;
     const clean = String(thought || '').replace(/\s+/g, ' ').trim();
     if (!clean) return null;
 
@@ -313,11 +314,27 @@ class TaskManager extends EventEmitter {
    * Load unfinished tasks from SQLite (e.g. after reconnect or bot restart)
    * and resume them when connected.
    */
-  resumePersistedTasks({ includeManual = true, includeEmergency = false, manual = false } = {}) {
+  resumePersistedTasks({ includeManual = true, includeEmergency = false, manual = false, taskId = null } = {}) {
     if (!this.memoryManager) return [];
     this.syncContext?.();
+    if (!manual) {
+      const bot = this.connectionManager?.getBot?.();
+      const critical = this.config?.safety?.criticalHealthThreshold ?? 6;
+      if (bot?.entity && this.runtimeContext?.gameMode === 'survival' &&
+          Number.isFinite(bot.health) && bot.health > 0 && bot.health <= critical) {
+        this.logger?.warn?.(`Deferring persisted task resume while health is critical (${bot.health}/20 <= ${critical}).`);
+        if (this.rerunTimer) clearTimeout(this.rerunTimer);
+        this.rerunTimer = setTimeout(() => {
+          this.rerunTimer = null;
+          this.resumePersistedTasks({ includeManual, includeEmergency, manual, taskId });
+        }, 5000);
+        this.rerunTimer.unref?.();
+        return [];
+      }
+    }
     const latestId = this.memoryManager.getRecentTasks?.(1)[0]?.id;
     const allResumable = this.memoryManager.getActiveOrResumableTasks().filter(task => {
+      if (taskId && (task.id !== taskId || task.status !== 'paused' || task.progress?.pauseKind !== 'emergency')) return false;
       if (task.progress?.waitingForRepairDesign) return false;
       if (!manual && !includeManual && task.status === 'paused' && task.progress?.pauseKind !== 'disconnect' &&
           !(includeEmergency && task.progress?.pauseKind === 'emergency')) return false;
@@ -446,7 +463,7 @@ class TaskManager extends EventEmitter {
       this._emergencyResumeRequested = taskId;
       return;
     }
-    this.resumePersistedTasks({ includeManual: false, includeEmergency: true });
+    this.resumePersistedTasks({ includeManual: false, includeEmergency: true, taskId });
   }
 
   cancelCurrentTask(reason = 'Cancelled by user') {
@@ -594,7 +611,7 @@ class TaskManager extends EventEmitter {
         this.activeTask = null;
         this.activeAbortController = null;
 
-        if (this.pendingModeHandoff?.task.id === finishedTask.id) {
+        if (this.pendingModeHandoff && this.pendingModeHandoff.task.id === finishedTask.id) {
           finishedTask.status = 'paused';
           finishedTask.progress.pauseKind = 'game_mode';
           this.pendingModeHandoff.task = finishedTask;

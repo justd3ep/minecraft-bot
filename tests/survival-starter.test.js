@@ -43,8 +43,10 @@ test('Survival spawn automatically starts one real Markdown-pinned task', async 
   assert.equal(f.executions[0].requestedBy, 'survival-starter');
   assert.deepEqual(f.executions[0].progress.requiredSkillIds, ['early-survival']);
   assert.match(f.executions[0].instruction, /cook food/);
+  assert.match(f.executions[0].instruction, /furnace before smelting/);
   f.bot.emit('game');
   f.bot.emit('game');
+  f.bot.emit('spawn'); // duplicate spawn without a death
   await flush();
   assert.equal(f.executions.length, 1);
 });
@@ -192,21 +194,31 @@ test('the Markdown supplies the checklist and is present in both initial and con
   const planner = new Planner({
     config: f.config,
     skillLoader: f.skillLoader,
-    toolCaller: { async runCycle(args) { sent.push(args.messages); return { status: 'completed', messages: args.messages, executedTools: [], finalText: 'done' }; } },
+    toolCaller: { async runCycle(args) { sent.push(args); return { status: 'completed', messages: args.messages, executedTools: [], finalText: 'done' }; } },
   });
   const plan = await planner.decomposeObjective({ instruction: task.instruction, requiredSkillIds: task.progress.requiredSkillIds });
   assert.equal(plan.length, 10);
   assert.match(plan[0].title, /birch_log/);
+  assert.match(plan[3].title, /FURNACE_REQUIRED/);
+  assert.match(plan[4].title, /NO_FOOD_MOBS_FOUND/);
   assert.match(plan.at(-1).title, /diamonds/);
   assert.match(task.instruction, /20 cooked food items/);
   assert.match(task.instruction, /Stop after verified diamond collection/);
   task.plan = plan;
   task.currentStep = 0;
-  await planner.runReasoningCycle({ task, bot: f.bot, stateSnapshot: null, conversationHistory: [] });
-  assert.ok(sent[0].some(m => m.content?.includes('birch_log -> birch_planks')));
-  task.currentStep = 8;
-  await planner.runReasoningCycle({ task, bot: f.bot, stateSnapshot: null, conversationHistory: [{ role: 'user', content: 'older truncated conversation' }] });
-  assert.ok(sent[1].at(-1).content.includes('deepslate_iron_ore -> raw_iron'));
+  const state = { gameMode: 'survival', isDay: true, inventoryCounts: { wooden_pickaxe: 1 } };
+  await planner.runReasoningCycle({ task, bot: f.bot, stateSnapshot: state, conversationHistory: [] });
+  assert.equal(task.plan[task.currentStep].milestone, 'stone');
+  assert.equal(task.plan[0].status, 'done');
+  const kit = { ...state, inventoryCounts: { diamond_pickaxe: 1, iron_axe: 1, stone_shovel: 1, cooked_mutton: 20 },
+    equipped: { head: 'iron_helmet', torso: 'iron_chestplate', legs: 'iron_leggings', feet: 'iron_boots' } };
+  await planner.runReasoningCycle({ task, bot: f.bot, stateSnapshot: kit, conversationHistory: [{ role: 'user', content: 'older truncated conversation' }] });
+  assert.equal(task.plan[task.currentStep].milestone, 'diamond');
+  for (const request of sent) {
+    assert.ok(request.systemPrompt.includes('deepslate_iron_ore -> raw_iron'));
+    assert.ok(request.systemPrompt.includes('craft furnace, verify it, then retry once'));
+    assert.ok(!request.messages.some(m => m.content?.includes('# Survival Starter Pack')));
+  }
 });
 
 test('a pinned starter cannot replay a generic cached mining objective instead of reading the skill', async t => {

@@ -6,6 +6,7 @@ const { plugin: pvp } = require('mineflayer-pvp');
 const { plugin: toolPlugin } = require('mineflayer-tool');
 const { isCreative } = require('./creative');
 const { installAdaptivePathfinding } = require('./adaptive-pathfinding');
+const { attachLearnedRiskCost } = require('./learned-navigation-risk');
 
 const modeMovementListeners = new WeakMap();
 
@@ -39,6 +40,10 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
   movements.placeCost = 2;
   // Prefer navigating around water rather than wading through rivers/oceans
   movements.liquidCost = 14;
+  const riskHook = attachLearnedRiskCost(bot, movements, { memoryManager, config });
+  if (bot.pathfinder && typeof bot.pathfinder.getPathFromTo === 'function') {
+    bot._syncLearnedRiskCost = riskHook.sync;
+  }
 
   const hazardNames = [
     'lava',

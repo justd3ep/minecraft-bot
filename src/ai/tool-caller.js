@@ -83,6 +83,7 @@ class ToolCaller {
     const maxOutputRecoveries = this.config?.ai?.maxOutputRecoveries ?? 2;
     const actionObjective = Boolean(structureObjective) || isGameplayObjective(toolContext?.task?.instruction);
     let blockedReason = null;
+    let blockedCode = 'NO_PROGRESS';
     const blocked = (errorCode, finalText) => ({
       status: 'blocked', errorCode, finalText, executedTools, messages: workingMessages,
     });
@@ -206,6 +207,11 @@ class ToolCaller {
         observationCache.clear();
       }
       if (result?.ok === false && !(isBuildMutation && madeBuildChange)) {
+        if (name === 'craft_item' && ['CRAFT_RESULT_UNVERIFIED', 'CRAFT_GRID_BUSY', 'CRAFT_SYNC_TIMEOUT'].includes(result.errorCode)) {
+          blockedCode = result.errorCode;
+          blockedReason = result.error || 'The server could not verify crafting.';
+          return;
+        }
         const key = JSON.stringify([name, args, result.errorCode]);
         efficiency.failures[key] = (efficiency.failures[key] || 0) + 1;
         if (efficiency.failures[key] >= 3) {
@@ -240,7 +246,7 @@ class ToolCaller {
           messages: workingMessages,
         };
       }
-      if (blockedReason) return blocked('NO_PROGRESS', blockedReason);
+      if (blockedReason) return blocked(blockedCode, blockedReason);
       if (actionObjective && efficiency.observations >= observationLimit) {
         return blocked('NO_PROGRESS', `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`);
       }
@@ -473,7 +479,7 @@ class ToolCaller {
         });
       }
 
-      if (blockedReason) return blocked('NO_PROGRESS', blockedReason);
+      if (blockedReason) return blocked(blockedCode, blockedReason);
       if (totalToolCallsExecuted >= limit) {
         return {
           status: 'budget_exhausted',

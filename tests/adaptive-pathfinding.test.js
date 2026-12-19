@@ -58,3 +58,16 @@ test('a first-slice timeout can continue the original iterator', () => {
   const slices = [...f.bot.pathfinder.getPathFromTo({}, {}, {})];
   assert.equal(slices.at(-1).result.status, 'success');
 });
+
+test('timeout expansion yields as partial instead of blocking synchronously', () => {
+  const f = fixture(['timeout', 'success']);
+  const gen = f.bot.pathfinder.getPathFromTo({}, {}, {});
+  const first = gen.next().value;
+  assert.equal(first.result.status, 'partial');
+  const second = gen.next().value;
+  assert.equal(second.result.status, 'partial');
+  assert.deepEqual(f.budgets, [2000]);
+  const third = gen.next().value;
+  assert.equal(third.result.status, 'success');
+  assert.deepEqual(f.budgets, [2000, 3000]);
+});

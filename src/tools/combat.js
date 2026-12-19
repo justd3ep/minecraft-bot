@@ -5,7 +5,10 @@ const { normalizeMinecraftName } = require('../utils/validation');
 const { findBestFoodInInventory } = require('../bot/events');
 const { pickupDropsNear } = require('./mining');
 const { fleeThreats } = require('../survival/escape');
-const { urgentThreats, RANGED_MOBS } = require('../survival/threats');
+const { urgentThreats, RANGED_MOBS, visibleThreat } = require('../survival/threats');
+const { FOOD_DROPS, FoodApproachGoal, canHuntFoodAnimal, findFoodAnimal } = require('../survival/food-hunting');
+const { goals } = require('mineflayer-pathfinder');
+const { navigateMiningGoal } = require('./mining-navigation');
 
 const WEAPON_PRIORITY = [
   'netherite_sword',
@@ -85,8 +88,33 @@ async function equipBestWeaponAndShield(bot) {
   return { equippedWeapon, equippedShield, offHand };
 }
 
+function meatCount(bot, raw) {
+  return bot.inventory.items().reduce((n, item) => n + (item.name === raw || item.name === `cooked_${raw}` ? item.count : 0), 0);
+}
+
+async function collectHuntMeat(bot, position, raw, before, signal, danger) {
+  const deadline = Date.now() + 3500;
+  const attempted = new Set();
+  // The death animation and the item spawn / inventory packets can arrive on different ticks.
+  while (!signal?.aborted && !danger() && Date.now() < deadline && meatCount(bot, raw) <= before) {
+    const drop = Object.values(bot.entities || {}).filter(e => {
+      if (!e?.position || attempted.has(e.id) || e.isValid === false || e.position.distanceTo(position) > 6) return false;
+      const item = e.getDroppedItem?.()?.name;
+      return item === raw || item === `cooked_${raw}`;
+    }).sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0];
+    if (drop && bot.entity.position.distanceTo(drop.position) > 0.9) {
+      attempted.add(drop.id);
+      const p = drop.position.floored();
+      try {
+        await navigateMiningGoal(bot, new goals.GoalBlock(p.x, p.y, p.z), signal, { maxMs: Math.min(2000, deadline - Date.now()) });
+      } catch { /* Other nearby meat may still be collected. */ }
+    } else await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  return Math.max(0, meatCount(bot, raw) - before);
+}
+
 function createCombatTools({ config, memoryManager }) {
-  return [
+  const tools = [
     {
       name: 'equip_weapon',
       category: 'combat',
@@ -197,7 +225,7 @@ function createCombatTools({ config, memoryManager }) {
     {
       name: 'attack_entity',
       category: 'combat',
-      description: 'Engage a hostile mob, food mob (e.g. sheep, cow, pig, goat when hunting for food), or explicitly authorized entity using weapons or crafted tools.',
+      description: 'Engage a hostile mob, a free-roaming food animal, or an explicitly authorized entity using weapons or crafted tools.',
       parameters: {
         type: 'object',
         properties: {
@@ -206,7 +234,7 @@ function createCombatTools({ config, memoryManager }) {
           forFood: {
             type: 'boolean',
             default: false,
-            description: 'Set true when hunting food animals like sheep, cow, pig, chicken, rabbit, or goat.',
+            description: 'Set true when hunting free-roaming food animals like sheep, cow, pig, chicken or rabbit.',
           },
           explicitlyAuthorized: {
             type: 'boolean',
@@ -228,8 +256,11 @@ function createCombatTools({ config, memoryManager }) {
             if (!e || e === bot.entity || !e.position) return false;
             if (bot.entity.position.distanceTo(e.position) > 32) return false;
             const eName = normalizeMinecraftName(e.username || e.name || '');
-            if (normName) return eName === normName;
-            if (forFood) return FOOD_MOB_TYPES.has(eName);
+            if (normName && eName !== normName) return false;
+            if (forFood || (normName && FOOD_MOB_TYPES.has(eName) && survivalBefore.isLowFood && !explicitlyAuthorized)) {
+              return canHuntFoodAnimal(bot, e, memoryManager);
+            }
+            if (normName) return true;
             return e.type === 'hostile' || HOSTILE_MOB_TYPES.has(eName);
           });
         }
@@ -258,6 +289,13 @@ function createCombatTools({ config, memoryManager }) {
         });
         if (!perm.allowed) {
           return { ok: false, errorCode: 'COMBAT_NOT_PERMITTED', error: perm.reason };
+        }
+        if (isFoodMob && (!explicitlyAuthorized || forFood)) {
+          if (!canHuntFoodAnimal(bot, target, memoryManager)) {
+            return { ok: false, errorCode: 'PROTECTED_ANIMAL', error: 'Food hunts require a free-roaming animal on open ground.' };
+          }
+          const result = await huntFood.execute({ entityId: target.id, maxDistance: 32 }, { bot, abortSignal });
+          return { ...result, target: targetName, outcome: result.hunted?.length ? 'killed' : 'stopped', healthRemaining: bot.health };
         }
 
         const gear = await equipBestWeaponAndShield(bot);
@@ -296,9 +334,12 @@ function createCombatTools({ config, memoryManager }) {
             bot.pvp.forceStop();
           };
 
+          let approachDistance = bot.entity.position.distanceTo(target.position);
+          let lastApproach = Date.now();
           const guardTimer = setInterval(() => {
             const s = evaluateSurvivalState(bot, config);
             const creeperNearby = urgentThreats(bot, s).some(h => h.name === 'creeper');
+            if (settled) return;
             if (!isFoodMob && (s.isLowHealth || creeperNearby)) {
               finish({
                 ok: false,
@@ -308,7 +349,21 @@ function createCombatTools({ config, memoryManager }) {
               bot.pvp.forceStop();
               return;
             }
-            if (gear.equippedShield && RANGED_MOBS.has(targetName) && bot.entity.position.distanceTo(target.position) > 3.5) {
+            const distance = bot.entity.position.distanceTo(target.position);
+            if (!isFoodMob && distance > 4 && bot.entities?.[target.id]) {
+              if (distance < approachDistance - 0.35) {
+                approachDistance = distance;
+                lastApproach = Date.now();
+              } else if (Date.now() - lastApproach >= 2600) {
+                finish({ ok: false, errorCode: 'COMBAT_PATH_STALLED', error: 'Could not close the distance to the hostile. Disengaging.' });
+                bot.pvp.forceStop();
+                return;
+              }
+            } else {
+              approachDistance = distance;
+              lastApproach = Date.now();
+            }
+            if (gear.equippedShield && RANGED_MOBS.has(targetName) && distance > 3.5) {
               Promise.resolve(bot.lookAt?.(target.position.offset(0, 1.4, 0), true)).catch(() => {});
               bot.activateItem?.(true);
             }
@@ -330,8 +385,8 @@ function createCombatTools({ config, memoryManager }) {
           }
 
           bot.on('stoppedAttacking', onStopped);
-          Promise.resolve(bot.pvp.attack(target)).then(() => {
-            if (settled || abortSignal?.aborted) bot.pvp.forceStop();
+          Promise.resolve().then(() => settled ? undefined : bot.pvp.attack(target)).then(() => {
+            if ((settled || abortSignal?.aborted) && bot.pvp.target === target) bot.pvp.forceStop();
           }).catch(err => {
             finish({ ok: false, errorCode: 'COMBAT_FAILED', error: err.message });
             bot.pvp.forceStop();
@@ -348,14 +403,15 @@ function createCombatTools({ config, memoryManager }) {
     {
       name: 'hunt_food',
       category: 'combat',
-      description: 'Hunt nearby food mobs (sheep, cow, pig, chicken, rabbit, goat) using equipped weapons or crafted tools, collect dropped meat, and eat to restore hunger and health.',
+      description: 'Hunt free-roaming food animals on land (cow, mooshroom, pig, sheep, chicken or rabbit), then collect the meat. Leaves penned and named animals alone. Set eatAfter=false to cook the meat first.',
       parameters: {
         type: 'object',
         properties: {
           mobType: {
             type: 'string',
-            description: 'Optional preferred animal (e.g. sheep, cow, pig, chicken, goat).',
+            description: 'Optional food animal type (e.g. sheep, cow, pig, chicken).',
           },
+          entityId: { type: 'integer', description: 'Optional specific live animal to hunt. The same pen and safety checks apply.' },
           count: {
             type: 'integer',
             minimum: 1,
@@ -370,12 +426,12 @@ function createCombatTools({ config, memoryManager }) {
           },
           eatAfter: {
             type: 'boolean',
-            default: true,
+            default: false,
           },
         },
         additionalProperties: false,
       },
-      async execute({ mobType, count = 1, maxDistance = 36, eatAfter = true }, { bot, abortSignal }) {
+      async execute({ mobType, entityId, count = 1, maxDistance = 36, eatAfter = false }, { bot, abortSignal }) {
         if (config.safety.allowFoodHunting === false) {
           return {
             ok: false,
@@ -383,72 +439,172 @@ function createCombatTools({ config, memoryManager }) {
             error: 'Passive food hunting is disabled (ALLOW_FOOD_HUNTING=false).',
           };
         }
+        const threats = urgentThreats(bot, evaluateSurvivalState(bot, config));
+        if (threats.length) return { ok: false, errorCode: 'FOOD_HUNT_INTERRUPTED', error: `Hunt deferred while a ${threats[0].name} is nearby.` };
 
         const preferred = mobType ? normalizeMinecraftName(mobType) : null;
+        if (bot.pvp.target) return { ok: false, errorCode: 'FOOD_HUNT_INTERRUPTED', error: 'Another combat target is active.' };
         const gear = await equipBestWeaponAndShield(bot);
         const hunted = [];
+        let meatCollected = 0;
+        let mealsWithPickup = 0;
+        const attempted = new Set();
         let attackTimedOut = false;
+        let huntBlocked = false;
+        let pathStalled = false;
+        const diagnostics = {};
 
-        for (let i = 0; i < count; i++) {
-          if (abortSignal?.aborted) break;
+        // The PvP plugin installs its own movements when starting an attack.
+        const originalPvp = bot.pvp.movements;
+        const originalPath = bot.pathfinder?.movements;
+        const originalView = bot.pvp.viewDistance;
+        const huntView = Math.max(originalView ?? 0, maxDistance);
+        bot.pvp.viewDistance = huntView;
+        const movements = originalPvp && Object.assign(Object.create(originalPvp), {
+          canDig: false, canOpenDoors: false, allow1by1towers: false, scafoldingBlocks: [], allowParkour: true, allowFreeMotion: false, maxDropDown: 2,
+        });
+        if (movements) bot.pvp.movements = movements;
 
-          const target = bot.nearestEntity((e) => {
-            if (!e || e === bot.entity || !e.position) return false;
-            if (bot.entity.position.distanceTo(e.position) > maxDistance) return false;
-            const eName = normalizeMinecraftName(e.name || '');
-            if (!FOOD_MOB_TYPES.has(eName) || !checkCombatPermission(e, config, { forFood: true }).allowed) return false;
-            if (preferred) return eName === preferred;
-            return FOOD_MOB_TYPES.has(eName);
-          });
+        try {
+          for (let i = 0; i < count; i++) {
+            if (abortSignal?.aborted) break;
 
-          if (!target) break;
+            const target = findFoodAnimal(bot, { maxDistance, mobType: preferred, entityId, memoryManager, diagnostics,
+              shouldTry: e => !attempted.has(e.id) && checkCombatPermission(e, config, { forFood: true }).allowed });
 
-          const mobPos = target.position.clone();
-          const mobLabel = target.name || 'animal';
+            if (!target) break;
+            attempted.add(target.id);
 
-          await new Promise((resolve) => {
-            let settled = false;
-            const done = () => {
-              if (settled) return;
-              settled = true;
-              clearTimeout(timer);
-              bot.removeListener('stoppedAttacking', done);
-              if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
-              resolve();
-            };
-            const onAbort = () => {
-              bot.pvp.forceStop();
-              done();
-            };
-            const timer = setTimeout(() => {
-              attackTimedOut = true;
-              bot.pvp.forceStop();
-              done();
-            }, 15000);
-            if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
-            bot.on('stoppedAttacking', done);
-            bot.pvp.attack(target);
-          });
+            const mobPos = target.position.clone();
+            const mobLabel = target.name || 'animal';
+            const raw = FOOD_DROPS[normalizeMinecraftName(mobLabel)];
+            const before = meatCount(bot, raw);
+            const danger = () => urgentThreats(bot, evaluateSurvivalState(bot, config)).length > 0;
+            let killed = false;
 
-          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Food hunting cancelled.', hunted };
-          await pickupDropsNear(bot, target.position || mobPos, 6, abortSignal);
-          // stoppedAttacking also fires for timeouts/unreachable targets. It is
-          // not evidence of a kill or food collected.
-          if (!attackTimedOut && (!bot.entities?.[target.id] || target.isValid === false || target.health === 0)) hunted.push(mobLabel);
-          if (attackTimedOut) break;
+            await new Promise((resolve) => {
+              let settled = false;
+              const done = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                clearInterval(guard);
+                bot.removeListener('stoppedAttacking', onStopped);
+                bot.removeListener('startedAttacking', onStarted);
+                bot.removeListener('entityMoved', onMoved);
+                bot.removeListener('entityDead', onDeath);
+                bot.removeListener('entityGone', onGone);
+                if (abortSignal) abortSignal.removeEventListener('abort', onAbort);
+                resolve();
+              };
+              const onAbort = () => {
+                done();
+                bot.pvp.forceStop();
+              };
+              const onStarted = () => {
+                if (bot.pvp.target !== target) return;
+                bot.pathfinder.setGoal(new FoodApproachGoal(bot, target), true);
+              };
+              const onStopped = () => {
+                if (bot.pvp.target !== target) done();
+              };
+              let checkedPosition = target.position.floored().toString();
+              let lastFeet = bot.entity.position.clone();
+              let lastApproach = Date.now();
+              let lastGuardCheck = 0;
+              const onDeath = entity => {
+                if (entity.id !== target.id) return;
+                killed = true;
+                onAbort();
+              };
+              const onGone = entity => {
+                if (entity.id !== target.id || killed) return;
+                onAbort();
+              };
+              const checkTarget = (forceSafetyCheck = false) => {
+                if (target.health === 0) return onDeath(target);
+                if (killed) return;
+                if (!bot.entities?.[target.id] || target.isValid === false) return onAbort();
+                const now = Date.now();
+                const distance = bot.entity.position.distanceTo(target.position);
+                if ((distance <= (bot.pvp.attackRange ?? 3.2) && visibleThreat(bot, target)) || lastFeet.distanceTo(bot.entity.position) >= 0.35) {
+                  lastFeet = bot.entity.position.clone();
+                  lastApproach = now;
+                } else if (now - lastApproach >= 6500) {
+                  pathStalled = true;
+                  onAbort();
+                  return;
+                }
+                if (!forceSafetyCheck && now - lastGuardCheck < 1500) return;
+                lastGuardCheck = now;
+                if (canHuntFoodAnimal(bot, target, memoryManager) &&
+                    !danger()) return;
+                huntBlocked = true;
+                onAbort();
+              };
+              const onMoved = entity => {
+                if (entity.id !== target.id) return;
+                const position = entity.position.floored().toString();
+                if (position === checkedPosition) return;
+                checkedPosition = position;
+                checkTarget(true);
+              };
+              const guard = setInterval(() => checkTarget(false), 500);
+              const timer = setTimeout(() => {
+                attackTimedOut = true;
+                onAbort();
+              }, Math.max(15000, 5000 + mobPos.distanceTo(bot.entity.position) * 350));
+              if (abortSignal) abortSignal.addEventListener('abort', onAbort, { once: true });
+              bot.on('stoppedAttacking', onStopped);
+              bot.on('startedAttacking', onStarted);
+              bot.on('entityMoved', onMoved);
+              bot.on('entityDead', onDeath);
+              bot.on('entityGone', onGone);
+              checkTarget(true);
+              if (!settled) Promise.resolve().then(() => {
+                if (settled || abortSignal?.aborted) return onAbort();
+                return bot.pvp.attack(target);
+              }).then(() => {
+                if (settled && bot.pvp.target === target) bot.pvp.forceStop();
+              }).catch(onAbort);
+            });
+
+            if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Food hunting cancelled.', hunted };
+            if (killed || target.health === 0) {
+              hunted.push(mobLabel);
+              const gain = await collectHuntMeat(bot, target.position || mobPos, raw, before, abortSignal, danger);
+              meatCollected += gain;
+              if (gain > 0) mealsWithPickup++;
+            }
+            if (attackTimedOut || huntBlocked) break;
+          }
+        } finally {
+          if (bot.pvp.viewDistance === huntView) bot.pvp.viewDistance = originalView;
+          if (movements && bot.pvp.movements === movements) bot.pvp.movements = originalPvp;
+          if (movements && bot.pathfinder?.movements === movements && originalPath) bot.pathfinder.setMovements?.(originalPath);
         }
 
+        if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Food hunting cancelled.', hunted, meatCollected };
+        if (hunted.length && !meatCollected) return { ok: false, errorCode: 'HUNT_MEAT_NOT_COLLECTED',
+          error: 'Animal killed, but no matching meat reached inventory.', hunted, meatCollected };
         if (hunted.length === 0) {
+          const noTarget = diagnostics.seen
+            ? `Detected ${diagnostics.seen} candidate food animals, but none were eligible (${Object.keys(diagnostics.rejected || {}).join(', ')}).`
+            : `No eligible free-roaming food animal within ${maxDistance} loaded blocks.`;
           return {
             ok: false,
-            errorCode: attackTimedOut ? 'FOOD_HUNT_TIMEOUT' : 'NO_FOOD_MOBS_FOUND',
-            error: attackTimedOut ? 'Food hunt timed out without a verified kill.' : `No verified food animal kill within ${maxDistance} blocks.`,
+            errorCode: attackTimedOut ? 'FOOD_HUNT_TIMEOUT' : huntBlocked ? 'FOOD_HUNT_INTERRUPTED' : pathStalled ? 'FOOD_PATH_STALLED' : attempted.size ? 'FOOD_HUNT_UNVERIFIED' : 'NO_FOOD_MOBS_FOUND',
+            error: attackTimedOut ? 'Food hunt timed out without a verified kill.' : huntBlocked
+              ? 'Hunt stopped because the animal entered a protected area or a hostile approached.'
+              : pathStalled ? 'Could not reach the animal. Try another free-roaming target.'
+              : attempted.size ? 'The hunt ended without verifying a kill.' : noTarget,
+            ...(!attempted.size && diagnostics.seen ? { animalScan: diagnostics } : {}),
           };
         }
 
         let ateItem = null;
         if (!abortSignal?.aborted && eatAfter && bot.food < 20) {
-          const foodItem = findBestFoodInInventory(bot);
+          const foodItem = findBestFoodInInventory(bot, { allowRaw: bot.food <= 8 || bot.health <= 8 });
           if (foodItem) {
             try {
               await bot.equip(foodItem, 'hand');
@@ -464,6 +620,8 @@ function createCombatTools({ config, memoryManager }) {
         return {
           ok: true,
           hunted,
+          meatCollected,
+          ...(mealsWithPickup < count ? { partial: true } : {}),
           weaponUsed: gear.equippedWeapon || 'hand',
           ate: ateItem,
           foodAfter: bot.food,
@@ -474,20 +632,23 @@ function createCombatTools({ config, memoryManager }) {
     {
       name: 'flee',
       category: 'combat',
-      description: 'Stop any combat and sprint/navigate away from nearby hostile threats or toward base.',
+      description: 'Escape nearby hostiles on checked ground or via short cave footholds. If escape is blocked, take cover or defend rather than repeating the same flee call.',
       parameters: {
         type: 'object',
         properties: {
           distance: { type: 'number', minimum: 8, maximum: 64, default: 24 },
           preferBase: { type: 'boolean', default: true },
+          attackerId: { type: 'integer', description: 'Known hostile attacker id, including an aggressive neutral mob.' },
         },
         additionalProperties: false,
       },
-      async execute({ distance = 24, preferBase = true }, { bot, abortSignal }) {
-        return fleeThreats(bot, config, memoryManager, { distance, preferBase }, abortSignal);
+      async execute(args, { bot, abortSignal }) {
+        return fleeThreats(bot, config, memoryManager, args, abortSignal);
       },
     },
   ];
+  const huntFood = tools.find(tool => tool.name === 'hunt_food');
+  return tools;
 }
 
 module.exports = {

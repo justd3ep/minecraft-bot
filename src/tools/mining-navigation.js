@@ -7,7 +7,7 @@ function miningTravelBudget(distance) {
   return Math.min(30000, Math.max(6000, 5000 + Math.ceil(distance * 500)));
 }
 
-async function navigateMiningGoal(bot, goal, signal, { maxMs = 10000, stallMs = 5500 } = {}) {
+async function navigateMiningGoal(bot, goal, signal, { maxMs = 10000, stallMs = 8500 } = {}) {
   const fail = (code, message) => Object.assign(new Error(message), { code });
   if (signal?.aborted) throw fail('CANCELLED', 'Mining navigation cancelled.');
   let timer, guard, onAbort;
@@ -19,7 +19,8 @@ async function navigateMiningGoal(bot, goal, signal, { maxMs = 10000, stallMs = 
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(fail('MINING_TRAVEL_TIMEOUT', 'Mining travel budget expired.')), maxMs);
         guard = setInterval(() => {
-          if (bot.entity.position.distanceTo(lastPosition) >= 0.2 || bot.targetDigBlock) {
+          const isDigging = Boolean(bot.targetDigBlock) || Boolean(bot.pathfinder?.isMining?.());
+          if (bot.entity.position.distanceTo(lastPosition) >= 0.2 || isDigging) {
             lastProgress = Date.now();
             lastPosition = bot.entity.position.clone();
           } else if (Date.now() - lastProgress >= stallMs) {

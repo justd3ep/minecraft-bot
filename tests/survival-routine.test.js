@@ -9,6 +9,7 @@ const { buildConfig } = require('../src/utils/config');
 const { SurvivalRoutine, planksForWood } = require('../src/survival/survival-routine');
 const { SurvivalManager } = require('../src/survival/survival-manager');
 const { createCombatTools } = require('../src/tools/combat');
+const { findFoodAnimal } = require('../src/survival/food-hunting');
 const { TaskManager } = require('../src/planning/task-manager');
 const { ToolRegistry } = require('../src/tools/registry');
 const { createCraftingTools } = require('../src/tools/crafting');
@@ -197,6 +198,30 @@ test('hunger interrupts an active objective at healthy HP, hunts, then resumes t
   assert.equal(f.calls.find(c => c.name === 'resume').id, 'build-existing-site');
 });
 
+test('a threat returning after a brief gap keeps the same starter paused until the area stays clear', async t => {
+  const f = fixture(t);
+  f.taskManager.activeTask = { id: 'starter', requestedBy: 'survival-starter' };
+  f.bot.entities[8] = { id: 8, name: 'skeleton', position: new Vec3(18, 64, 0) };
+  f.registry.executeTool = async tool => {
+    assert.equal(tool, 'flee');
+    delete f.bot.entities[8];
+    return { ok: true };
+  };
+  await f.routine.tick();
+  f.advance(2000);
+  await f.routine.tick();
+  assert.deepEqual(f.calls.map(c => c.name), ['pause']);
+  f.bot.entities[8] = { id: 8, name: 'skeleton', position: new Vec3(18, 64, 0) };
+  await f.routine.tick();
+  delete f.bot.entities[8];
+  f.advance(1500);
+  await f.routine.tick();
+  assert.equal(f.calls.some(c => c.name === 'resume'), false);
+  f.advance(1600);
+  await f.routine.tick();
+  assert.deepEqual(f.calls.filter(c => c.name === 'resume'), [{ name: 'resume', id: 'starter' }]);
+});
+
 test('proactive food collection happens while healthy and food in inventory is eaten before starvation', async t => {
   const f = fixture(t);
   f.inventory.wooden_axe = 1;
@@ -209,6 +234,67 @@ test('proactive food collection happens while healthy and food in inventory is e
   await f.routine.tick();
   assert.equal(f.calls.at(-1).name, 'eat_food');
   assert.equal(f.bot.food, 18);
+});
+
+test('the active starter takes an immediate food break for any nearby free-roaming land food animal', async t => {
+  for (const name of ['pig', 'sheep', 'cow', 'chicken', 'rabbit', 'mooshroom']) {
+    const f = fixture(t);
+    f.taskManager.activeTask = { id: 'starter', requestedBy: 'survival-starter' };
+    f.bot._survivalStarterActive = true;
+    f.bot.entities[11] = { id: 11, name, position: new Vec3(3, 64, 0) };
+    await f.routine.tick();
+    assert.deepEqual(f.calls.map(c => c.name), ['pause', 'hunt_food'], name);
+    assert.equal(f.calls[1].args.entityId, 11);
+    assert.equal(f.calls[1].args.eatAfter, false);
+    await f.routine.tick();
+    assert.equal(f.calls.at(-1).name, 'resume');
+  }
+});
+
+test('a failed pig hunt briefly backs off and then picks a different nearby species', async t => {
+  const f = fixture(t);
+  const starter = { id: 'starter', requestedBy: 'survival-starter' };
+  f.taskManager.activeTask = starter;
+  f.taskManager.endEmergency = () => { f.taskManager.activeTask = starter; };
+  f.bot.entities[11] = { id: 11, name: 'pig', position: new Vec3(2, 64, 0) };
+  f.bot.entities[12] = { id: 12, name: 'chicken', position: new Vec3(3, 64, 0) };
+  f.registry.executeTool = async (name, args) => {
+    f.calls.push({ name, args });
+    return { ok: false, errorCode: 'FOOD_PATH_STALLED' };
+  };
+  await f.routine.tick();
+  await f.routine.tick();
+  f.advance(3000);
+  await f.routine.tick();
+  assert.deepEqual(f.calls.filter(c => c.name === 'hunt_food').map(c => c.args.entityId), [11, 12]);
+});
+
+test('a pig can count as free-roaming under a low natural ceiling while a cow cannot fit', t => {
+  const f = fixture(t);
+  for (let x = -16; x <= 16; x++) {
+    for (let z = -16; z <= 16; z++) f.world.set(new Vec3(x, 65, z).toString(), 'stone');
+  }
+  f.bot.entities[11] = { id: 11, name: 'cow', position: new Vec3(2, 64, 0) };
+  f.bot.entities[12] = { id: 12, name: 'pig', position: new Vec3(3, 64, 0) };
+  assert.equal(findFoodAnimal(f.bot, { maxDistance: 16 }).id, 12);
+});
+
+test('sheep on a small grassy riverbank are eligible and a fenced pocket still reports enclosure', t => {
+  const f = fixture(t);
+  const sheep = { id: 11, name: 'sheep', position: new Vec3(2, 64, 2) };
+  f.bot.entities[11] = sheep;
+  let fenced = false;
+  const terrain = f.bot.blockAt;
+  f.bot.blockAt = point => {
+    const outside = point.x < 0 || point.x > 5 || point.z < 0 || point.z > 5;
+    if (point.y === 64 && outside) return { name: fenced ? 'oak_fence_gate' : 'water', boundingBox: 'empty' };
+    return terrain(point);
+  };
+  assert.equal(findFoodAnimal(f.bot, { maxDistance: 16 }), sheep);
+  fenced = true;
+  const diagnostics = {};
+  assert.equal(findFoodAnimal(f.bot, { maxDistance: 16, diagnostics }), undefined);
+  assert.deepEqual(diagnostics, { seen: 1, rejected: { enclosed: 1 } });
 });
 
 test('a new command aborts and drains background work before TaskManager starts it', async t => {
@@ -297,6 +383,77 @@ test('hunting does not report a living unreachable animal as a successful kill',
   const hunt = createCombatTools({ config: f.config }).find(tool => tool.name === 'hunt_food');
   const result = await hunt.execute({ count: 1, maxDistance: 24, eatAfter: false }, { bot: f.bot });
   assert.equal(result.ok, false);
+});
+
+test('a stalled pursuit ends early so the food routine can try a different animal', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 100000 });
+  const f = fixture(t);
+  f.bot.entities[4] = { id: 4, name: 'pig', position: new Vec3(12, 64, 0) };
+  let stopped = false;
+  f.bot.pvp = { attack() {}, forceStop() { stopped = true; } };
+  const hunt = createCombatTools({ config: f.config }).find(tool => tool.name === 'hunt_food');
+  const pending = hunt.execute({ entityId: 4 }, { bot: f.bot });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(6500);
+  const result = await pending;
+  assert.equal(result.errorCode, 'FOOD_PATH_STALLED');
+  assert.equal(stopped, true);
+});
+
+test('a hunt beyond combat view distance tracks a detour, verifies meat, and restores combat settings', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 100000 });
+  const f = fixture(t);
+  const pig = f.bot.entities[12] = { id: 12, name: 'pig', position: new Vec3(36, 64, 0) };
+  const moves = f.bot.pathfinder.movements;
+  let goal;
+  f.bot.pathfinder.setMovements = function (next) { this.movements = next; };
+  f.bot.pathfinder.setGoal = next => { goal = next; };
+  f.bot.pvp = { viewDistance: 24, attackRange: 3.2, movements: moves,
+    attack(target) {
+      assert.ok(this.viewDistance >= f.bot.entity.position.distanceTo(target.position));
+      this.target = target;
+      f.bot.pathfinder.setMovements(this.movements);
+      f.bot.emit('startedAttacking');
+    },
+    forceStop() { this.target = null; f.bot.emit('stoppedAttacking'); } };
+  const hunt = createCombatTools({ config: f.config }).find(tool => tool.name === 'hunt_food');
+  const pending = hunt.execute({ entityId: pig.id, maxDistance: 48 }, { bot: f.bot });
+  await new Promise(resolve => setImmediate(resolve));
+  f.bot.world = { raycast: eye => eye.z < 1 ? {} : null };
+  assert.equal(goal.isEnd(new Vec3(35, 64, 0)), false, 'wall occludes a nearby cell');
+  assert.equal(goal.isEnd(new Vec3(35, 64, 1)), true);
+  pig.position = pig.position.offset(1, 0, 0);
+  assert.equal(goal.hasChanged(), true);
+  for (let i = 0; i < 6; i++) {
+    f.bot.entity.position = f.bot.entity.position.offset(0, 0, 0.75);
+    t.mock.timers.tick(500);
+  }
+  assert.equal(f.bot.pvp.target, pig);
+  f.bot.emit('entityDead', pig);
+  await new Promise(resolve => setImmediate(resolve));
+  f.inventory.porkchop = 2;
+  t.mock.timers.tick(100);
+  const result = await pending;
+  assert.equal(result.meatCollected, 2);
+  assert.equal(result.ok, true);
+  assert.equal(f.bot.pvp.viewDistance, 24);
+  assert.equal(f.bot.pathfinder.movements, moves);
+  assert.equal(f.bot.listenerCount('startedAttacking'), 0);
+});
+
+test('a confirmed kill without matching inventory gain reports missing meat', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 100000 });
+  const f = fixture(t);
+  f.bot.entities[12] = { id: 12, name: 'sheep', position: new Vec3(2, 64, 0) };
+  f.bot.pvp = { attack(target) { f.inventory.white_wool = 1; f.bot.emit('entityDead', target); }, forceStop() {} };
+  const hunt = createCombatTools({ config: f.config }).find(tool => tool.name === 'hunt_food');
+  const pending = hunt.execute({ entityId: 12 }, { bot: f.bot });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(3600);
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.errorCode, 'HUNT_MEAT_NOT_COLLECTED');
+  assert.deepEqual(result.hunted, ['sheep']);
 });
 
 test('mode changes abort background work without collecting drops or restarting an old objective', async t => {
@@ -398,7 +555,45 @@ test('cancelled background crafting cannot place its table after a delayed equip
   assert.equal(placed, false);
 });
 
-test('food upkeep refills to eight, stops, and repeats only after ready meals fall below four', async t => {
+test('local survival interrupts starter work for sheep wool, crafts a bed, then sleeps at dusk', async t => {
+  const f = fixture(t);
+  f.bot.time = { timeOfDay: 5000, isDay: true };
+  f.bot._survivalStarterActive = true;
+  f.taskManager.activeTask = { id: 'starter', requestedBy: 'survival-starter' };
+  Object.assign(f.inventory, { oak_planks: 3, crafting_table: 1, stone_axe: 1 });
+  const metadataKeys = f.bot.registry.entitiesByName.sheep.metadataKeys;
+  const wool = metadataKeys.indexOf('wool');
+  f.bot.entities[3] = { id: 3, name: 'sheep', position: new Vec3(2,64,3), metadata: { [wool]: 16 } };
+  for (let i = 4; i <= 6; i++) f.bot.entities[i] = { id: i, name: 'sheep', position: new Vec3(i,64,3), metadata: { [wool]: 0 } };
+  f.registry.executeTool = async (tool, args) => {
+    f.calls.push({ name: tool, args });
+    if (tool === 'hunt_food') {
+      assert.notEqual(args.entityId, 3, 'a sheared sheep has no bed wool');
+      delete f.bot.entities[args.entityId];
+      f.inventory.white_wool = (f.inventory.white_wool || 0) + 1;
+      f.inventory.mutton = (f.inventory.mutton || 0) + 1;
+    } else if (tool === 'craft_item') {
+      assert.equal(args.itemName, 'white_bed');
+      f.inventory.white_wool -= 3;
+      f.inventory.oak_planks -= 3;
+      f.inventory.white_bed = 1;
+    } else if (tool === 'sleep_in_bed') {
+      f.bot.time = { timeOfDay: 0, isDay: true };
+      return { ok: true, wokeNormally: true, daylightAfter: true };
+    } else assert.fail(`Unexpected survival action ${tool}`);
+    return { ok: true };
+  };
+  for (let i = 0; i < 5; i++) await f.routine.tick();
+  assert.equal(f.inventory.white_bed, 1);
+  assert.deepEqual(f.calls.map(c => c.name), ['pause', 'hunt_food', 'hunt_food', 'hunt_food', 'craft_item', 'resume']);
+  f.bot.time = { timeOfDay: 12550, isDay: false };
+  await f.routine.tick();
+  await f.routine.tick();
+  assert.deepEqual(f.calls.slice(-3).map(c => c.name), ['pause', 'sleep_in_bed', 'resume']);
+  assert.equal(f.bot.time.isDay, true);
+});
+
+test('food upkeep tops up as soon as a cooked meal is used and stops at its target', async t => {
   const f = fixture(t, { SURVIVAL_COOKED_FOOD_RESERVE: '8' });
   Object.assign(f.inventory, { stone_pickaxe: 1, stone_axe: 1, furnace: 1, coal: 20 });
   f.bot.entities[4] = { id: 4, name: 'cow', position: new Vec3(3, 64, 3) };
@@ -406,11 +601,8 @@ test('food upkeep refills to eight, stops, and repeats only after ready meals fa
   assert.equal(f.inventory.cooked_beef, 8);
   assert.ok(f.calls.filter(c => c.name === 'hunt_food').every(c => c.args.eatAfter === false));
   const calls = f.calls.length;
-  f.inventory.cooked_beef = 5;
+  f.inventory.cooked_beef = 7;
   await f.routine.tick();
-  assert.equal(f.calls.length, calls);
-  f.inventory.cooked_beef = 3;
-  for (let i = 0; i < 12; i++) await f.routine.tick();
   assert.equal(f.inventory.cooked_beef, 8);
   assert.ok(f.calls.length > calls);
   const finished = f.calls.length;
@@ -423,7 +615,6 @@ test('bread and raw meat do not satisfy the default twenty cooked-item reserve',
   assert.equal(f.config.safety.survivalCookedFoodReserve, 20);
   Object.assign(f.inventory, { bread: 20, beef: 2, cooked_beef: 19, furnace: 1, coal: 1, stone_pickaxe: 1, stone_axe: 1 });
   assert.equal(f.routine.cookedFoodCount(f.bot), 19);
-  f.routine.restockingFood = true;
   await f.routine.tick();
   assert.equal(f.calls.at(-1).name, 'smelt_item');
   assert.equal(f.calls.at(-1).args.count, 1);
@@ -431,6 +622,79 @@ test('bread and raw meat do not satisfy the default twenty cooked-item reserve',
   const calls = f.calls.length;
   await f.routine.tick();
   assert.equal(f.calls.length, calls);
+});
+
+test('food upkeep can pause an active objective for one food batch before hunger becomes urgent', async t => {
+  const f = fixture(t);
+  f.bot.food = 19;
+  Object.assign(f.inventory, { beef: 2, furnace: 1, coal: 1 });
+  f.taskManager.activeTask = { id: 'keep-working' };
+  await f.routine.tick();
+  assert.deepEqual(f.calls.map(c => c.name), ['pause', 'smelt_item']);
+  assert.equal(f.inventory.cooked_beef, 2);
+  await f.routine.tick();
+  assert.deepEqual(f.calls.at(-1), { name: 'resume', id: 'keep-working' });
+});
+
+function fencePen(f, x, z) {
+  for (let dx = -2; dx <= 2; dx++) {
+    for (let dz = -2; dz <= 2; dz++) {
+      if (Math.abs(dx) === 2 || Math.abs(dz) === 2) {
+        f.world.set(new Vec3(x + dx, 64, z + dz).toString(), dx === 0 && dz === 2 ? 'oak_fence_gate' : 'oak_fence');
+      }
+    }
+  }
+}
+
+test('the routine and hunt tool skip fenced and protected animals, even when they are closer', async t => {
+  const f = fixture(t);
+  f.inventory.stone_axe = 1;
+  fencePen(f, 3, 3);
+  const penned = { id: 4, name: 'cow', position: new Vec3(3, 64, 3) };
+  const named = { id: 5, name: 'cow', metadata: { 2: 'Daisy' }, position: new Vec3(0, 64, 7) };
+  const protectedCow = { id: 6, name: 'cow', position: new Vec3(9, 64, 0) };
+  const wild = { id: 7, name: 'pig', position: new Vec3(12, 64, 0) };
+  Object.assign(f.bot.entities, { 4: penned, 5: named, 6: protectedCow, 7: wild });
+  f.memoryManager.isProtectedPosition = position => ({ protected: position.x === 9 });
+
+  await f.routine.tick();
+  assert.equal(f.calls.at(-1).args.entityId, wild.id);
+  const attacked = [];
+  f.bot.pvp = { movements: { canDig: true, canOpenDoors: true }, forceStop() {},
+    attack(target) {
+      assert.equal(this.movements.canDig, false);
+      assert.equal(this.movements.canOpenDoors, false);
+      attacked.push(target.id);
+      f.inventory.porkchop = 2;
+      f.bot.emit('entityDead', target);
+      f.bot.emit('stoppedAttacking');
+    } };
+  f.bot.equip = async () => {};
+  const hunt = createCombatTools({ config: f.config, memoryManager: f.memoryManager }).find(tool => tool.name === 'hunt_food');
+  const blocked = await hunt.execute({ entityId: penned.id, eatAfter: false }, { bot: f.bot });
+  assert.equal(blocked.ok, false);
+  const result = await hunt.execute({ count: 5, eatAfter: false }, { bot: f.bot });
+  assert.equal(result.ok, true);
+  assert.deepEqual(attacked, [wild.id]);
+  assert.equal(f.bot.pvp.movements.canDig, true);
+});
+
+test('a hunt stops if the animal enters a pen during pursuit', async t => {
+  const f = fixture(t);
+  fencePen(f, 3, 3);
+  const wild = { id: 4, name: 'cow', position: new Vec3(8, 64, 3) };
+  f.bot.entities[4] = wild;
+  let stops = 0;
+  f.bot.pvp = { forceStop() { stops++; },
+    attack(target) {
+      target.position = new Vec3(3, 64, 3);
+      f.bot.emit('entityMoved', target);
+    } };
+  const hunt = createCombatTools({ config: f.config }).find(tool => tool.name === 'hunt_food');
+  const result = await hunt.execute({ entityId: wild.id, eatAfter: false }, { bot: f.bot });
+  assert.equal(result.errorCode, 'FOOD_HUNT_INTERRUPTED');
+  assert.equal(stops, 1);
+  assert.equal(f.bot.listenerCount('entityMoved'), 0);
 });
 
 test('a raw-meat stockpile without fuel does not trigger endless extra hunting', async t => {

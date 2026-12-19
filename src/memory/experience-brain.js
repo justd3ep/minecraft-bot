@@ -11,6 +11,8 @@ const { VoyagerLearner } = require('./voyager-learner');
 const { LocalThoughtCache } = require('../brain/local-thought-cache');
 const { scopeFor, liveContext, sameContext } = require('../bot/runtime-context');
 const { getModeProfile, normalizeGameMode } = require('../utils/game-mode');
+const { assessAction, isObservationTool, retrySignature, RETRY_ERRORS } = require('./action-evidence');
+const { DailyJournal } = require('./daily-journal');
 
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
 const STOP_WORDS = new Set(['the', 'and', 'this', 'that', 'with', 'from', 'then', 'please', 'now', 'again', 'into', 'your']);
@@ -34,7 +36,8 @@ function captureLearningState(bot) {
   return { health: Number.isFinite(bot.health) ? bot.health : 20, food: Number.isFinite(bot.food) ? bot.food : 20,
     gameMode: liveContext(bot).gameMode,
     dimension: bot.game?.dimension || 'overworld', position: { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) },
-    inventory, heldItem: bot.heldItem?.name || null,
+    inventory, heldItem: bot.heldItem?.name || null, saturation: bot.foodSaturation || 0,
+    worldSession: bot._learningWorldSession || null, worldRevision: bot._learningWorldRevision || 0,
     armor: [5, 6, 7, 8].map(slot => bot.inventory?.slots?.[slot]?.name || null),
     offHand: bot.inventory?.slots?.[45]?.name || null, hostiles };
 }
@@ -69,6 +72,7 @@ class ExperienceBrain extends EventEmitter {
     this.getTask = getTask;
     this.smartBrain = smartBrain;
     this.now = now;
+    this.journal = new DailyJournal({ db: this.db, config, now, logger, sanitize: value => this._clean(value) });
     this.voyager = new VoyagerLearner({ memoryManager, config, logger });
     this.localThoughts = new LocalThoughtCache({ memoryManager, config, logger, now });
     this.enabled = config.learning?.enabled !== false;
@@ -111,14 +115,18 @@ class ExperienceBrain extends EventEmitter {
       this.lastAction = null;
       this.scope = scope;
       this.voyager.scope = scope;
+      this.localThoughts.scope = scope;
       this.sessionId = crypto.randomUUID();
       this.db.prepare('INSERT OR IGNORE INTO brain_metrics(scope) VALUES (?)').run(scope);
     }
     this.lastState = captureLearningState(bot);
+    bot._learningWorldSession = crypto.randomUUID();
+    bot._learningWorldRevision = 0;
     this.dead = false;
     this.smartBrain?.attachBot?.(bot);
     let lastSample = 0;
     const bind = (event, fn) => { bot.on(event, fn); this.listeners.push([event, fn]); };
+    bind('blockUpdate', () => { bot._learningWorldRevision++; });
     bind('health', () => {
       this._safe(() => this.observeState(bot));
       this._safe(() => this.smartBrain?.tick?.(this.now(), { force: (bot.health ?? 20) <= (this.config.safety?.criticalHealthThreshold ?? 5) }));
@@ -160,7 +168,7 @@ class ExperienceBrain extends EventEmitter {
   }
 
   _attribution() {
-    const current = [...this.active.values()].reverse().find(action => !action.hasChildren && action.name !== 'run_checklist');
+    const current = [...this.active.values()].reverse().find(action => !action.observation && !action.hasChildren && action.name !== 'run_checklist');
     return current || (this.lastAction && this.now() - this.lastAction.finishedAt < 5000 ? this.lastAction : null);
   }
 
@@ -226,6 +234,7 @@ class ExperienceBrain extends EventEmitter {
     const rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.filename || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
     const target = typeof rawTarget === 'string' || typeof rawTarget === 'number' ? String(rawTarget).slice(0, 120) : '';
     const token = { id: crypto.randomUUID(), name, args: safeArgs, target, before, task: context.task || this.getTask(),
+      observation: isObservationTool(name, context.toolCategory),
       executionContext: liveContext(context.bot, this.config),
       contextKey: contextFor(before, this.config.safety?.criticalHealthThreshold), actionKey: `${name}:${target}`,
       healthLoss: 0, deaths: 0, hasChildren: false, startedAt: this.now() };
@@ -233,6 +242,32 @@ class ExperienceBrain extends EventEmitter {
     if (parent) parent.hasChildren = true;
     this.active.set(token.id, token);
     return token;
+  }
+
+  preflightAction(name, args, { bot } = {}) {
+    if (!this.enabled || this.closed || !bot?.entity || !['craft_item', 'smelt_item', 'collect_blocks', 'mine_block', 'place_block', 'edit_structure', 'build_blueprint', 'continue_project'].includes(name)) return null;
+    const before = captureLearningState(bot);
+    const safeArgs = this._clean(args || {});
+    const key = retrySignature(before, safeArgs);
+    const recent = this.db.prepare(`SELECT id,before_json,args_json,outcome_json,created_at FROM brain_experiences
+      WHERE scope=? AND tool_name=? AND kind='action' AND created_at>? ORDER BY id DESC LIMIT 8`)
+      .all(this.scope, name, new Date(this.now() - 30000).toISOString());
+    const matches = [];
+    for (const row of recent) {
+      if (retrySignature(JSON.parse(row.before_json), JSON.parse(row.args_json)) !== key) continue;
+      const outcome = JSON.parse(row.outcome_json || '{}');
+      if (outcome.ok || !RETRY_ERRORS.has(outcome.errorCode)) break;
+      matches.push({ ...row, outcome });
+    }
+    if (matches.length < 2) return null;
+    const previous = matches[0];
+    this._record({ kind: 'policy_block', toolName: name, args: safeArgs, before, after: before,
+      actionKey: `${name}:${safeArgs.blockType || safeArgs.itemName || ''}`, contextKey: contextFor(before), updatePolicy: false,
+      outcome: { ok: false, errorCode: 'LEARNED_RETRY_BLOCKED', previousErrorCode: previous.outcome.errorCode } });
+    return { ok: false, errorCode: 'LEARNED_RETRY_BLOCKED', previousErrorCode: previous.outcome.errorCode,
+      error: 'This action failed twice with unchanged inventory, position and world state. Resolve the reported prerequisite before retrying.',
+      retryAfterMs: Math.max(0, 30000 - (this.now() - Date.parse(previous.created_at))),
+      learning: { policyApplied: true, experienceIds: matches.slice(0, 2).map(r => r.id), previousError: previous.outcome.error } };
   }
 
   finishAction(token, result, context = {}) {
@@ -244,9 +279,11 @@ class ExperienceBrain extends EventEmitter {
     }
     this.observeState(context.bot);
     const after = captureLearningState(context.bot);
+    const assessment = assessAction(token.name, token.args, token.before, after, result);
+    result = assessment.result;
     this.active.delete(token.id);
     token.finishedAt = this.now();
-    if (!token.hasChildren && token.name !== 'run_checklist') this.lastAction = token;
+    if (!token.observation && !token.hasChildren && token.name !== 'run_checklist') this.lastAction = token;
     const wrapper = token.hasChildren || token.name === 'run_checklist';
     const mining = ['collect_blocks', 'mine_block', 'excavate_pattern'].includes(token.name);
     const diamondOre = /(?:^|_)diamond_ore$/.test(result?.minedBlock || result?.blockType || token.args.blockType || '');
@@ -260,28 +297,25 @@ class ExperienceBrain extends EventEmitter {
       ? Math.min(gain, Math.max(0, mined) * 4)
       : 0;
     const harmless = !token.healthLoss && !token.deaths;
-    const moved = after?.position && token.before?.position &&
-      Math.hypot(after.position.x - token.before.position.x, after.position.y - token.before.position.y, after.position.z - token.before.position.z) >= 1;
-    const verifiedProgress = result?.ok && !result.partial && !result.failedCount && (
-      result.placedCount > 0 || result.placed > 0 || result.placedBlock || result.minedCount > 0 || result.minedBlock ||
-      result.crafted || result.smelted || result.ate || result.arrivedAt || result.verification?.complete ||
-      result.equipped || result.unequipped || result.deposited || result.withdrawn || moved);
+    const verifiedProgress = assessment.progress;
     const transfer = ['retrieve_items', 'store_items', 'drop_items', 'collect_items'].includes(token.name);
     const ignoreCreativeGathering = !profile.resourceGatheringUseful && RESOURCE_GATHERING_TOOLS.has(token.name);
-    const countsAsProgress = Boolean(verifiedProgress) && !transfer && !ignoreCreativeGathering;
+    const countsAsProgress = !token.observation && Boolean(verifiedProgress) && !transfer && !ignoreCreativeGathering;
     const controlError = ['CANCELLED', 'BOT_NOT_SPAWNED'].includes(result?.errorCode);
-    const reward = wrapper || controlError ? 0 : !harmless ? 0 : result?.ok === false ? profile.reward.failedActionPenalty
+    const reward = wrapper || token.observation || controlError ? 0 : !harmless ? 0 : result?.ok === false ? profile.reward.failedActionPenalty
       : Math.min(profile.reward.diamondCap, diamonds * profile.reward.diamondUnit) +
         (countsAsProgress ? profile.reward.progressReward : 0);
-    const id = this._record({ eventKey: `action:${this.sessionId}:${token.id}`, kind: wrapper ? 'wrapper' : 'action',
+    const id = this._record({ eventKey: `action:${this.sessionId}:${token.id}`, kind: wrapper ? 'wrapper' : token.observation ? 'observation' : 'action',
       toolName: token.name, actionKey: token.actionKey, contextKey: token.contextKey, target: token.target,
       task: token.task, args: token.args, before: token.before, after, reward, diamonds,
-      isAction: !wrapper, safeSuccess: !wrapper && harmless && countsAsProgress,
+      isAction: !wrapper && !token.observation, safeSuccess: !wrapper && harmless && countsAsProgress,
       outcome: { ...this._clean(result || {}), observedHealthLoss: token.healthLoss, observedDeaths: token.deaths },
-      updatePolicy: !wrapper && !controlError,
+      updatePolicy: !wrapper && !token.observation && !controlError,
     });
     token.finalized = true;
     token.receipt = { experienceId: id, reward, diamondsEarned: diamonds, healthLost: token.healthLoss, deaths: token.deaths,
+      verified: countsAsProgress && harmless,
+      ...(assessment.corrected ? { rejectedSuccess: { errorCode: result.errorCode, error: result.error } } : {}),
       health: after?.health ?? null, food: after?.food ?? null, position: after?.position || null, dead: this.dead,
       safety: token.healthLoss || token.deaths ? 'harmful: prioritize survival over resources' : 'no health loss observed' };
     return token.receipt;
@@ -305,7 +339,7 @@ class ExperienceBrain extends EventEmitter {
       reward: event.reward || 0, diamonds: event.diamonds || 0, health_loss: event.healthLoss || 0,
       deaths: event.deaths || 0, is_action: event.isAction ? 1 : 0, safe_success: event.safeSuccess ? 1 : 0, created_at: now };
     const insert = this.db.transaction(() => {
-      const metrics = this.getStats();
+      const metrics = this.db.prepare('SELECT events FROM brain_metrics WHERE scope=?').get(this.scope) || { events: 0 };
       const inserted = this.db.prepare(`INSERT OR IGNORE INTO brain_experiences
         (event_key,scope,scope_index,session_id,task_id,instruction,kind,tool_name,game_mode,context_key,action_key,args_json,before_json,after_json,outcome_json,reward,diamonds,health_loss,deaths,is_action,safe_success,created_at)
         VALUES (@event_key,@scope,@scope_index,@session_id,@task_id,@instruction,@kind,@tool_name,@game_mode,@context_key,@action_key,@args_json,@before_json,@after_json,@outcome_json,@reward,@diamonds,@health_loss,@deaths,@is_action,@safe_success,@created_at)`)
@@ -316,6 +350,7 @@ class ExperienceBrain extends EventEmitter {
         deaths=deaths+@deaths,total_reward=total_reward+@reward WHERE scope=@scope`).run(data);
       const harmState = event.after || event.before;
       if ((data.health_loss || data.deaths) && harmState?.position) {
+        this.hazardRevision = (this.hazardRevision || 0) + 1;
         this.db.prepare(`INSERT INTO brain_hazards(scope,dimension,cell_x,cell_z,tool_name,health_lost,deaths,last_seen_at)
           VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(scope,dimension,cell_x,cell_z,tool_name) DO UPDATE SET
           health_lost=health_lost+excluded.health_lost,deaths=deaths+excluded.deaths,last_seen_at=excluded.last_seen_at`)
@@ -373,6 +408,10 @@ class ExperienceBrain extends EventEmitter {
     if (this.config.learning?.writeSkills === false) return;
     const row = this.db.prepare('SELECT * FROM brain_action_values WHERE scope=? AND context_key=? AND action_key=?').get(this.scope, contextKey, actionKey);
     if (!row) return;
+    // Chat/preferences and zero-progress observations belong in the journal,
+    // never in generated gameplay evidence files.
+    if (['send_chat', 'remember_fact', 'save_location', 'run_checklist'].includes(row.tool_name) ||
+        (!row.safe_successes && !row.health_lost && !row.deaths && !row.last_error)) return;
     const status = row.health_lost || row.deaths ? 'CAUTION' : row.safe_successes >= 3 ? 'PREFERRED' : row.q_value > 0 ? 'CANDIDATE' : 'FAILED_PREREQUISITE';
     const dir = path.join(this.skillsDir, hash(`${this.scope}|${contextKey}|${actionKey}`));
     fs.mkdirSync(dir, { recursive: true });
@@ -397,7 +436,7 @@ class ExperienceBrain extends EventEmitter {
     if (!this.enabled || this.closed || !this.db.open || !task?.id) return;
     const events = this.db.prepare("SELECT * FROM brain_experiences WHERE scope=? AND task_id=? AND kind IN ('action','health_loss','death') ORDER BY id")
       .all(this.scope, task.id);
-    const actions = events.filter(e => e.is_action);
+    const actions = events.filter(e => e.is_action && !isObservationTool(e.tool_name));
     const healthLoss = events.reduce((sum, e) => sum + e.health_loss, 0), deaths = events.reduce((sum, e) => sum + e.deaths, 0);
     const gameplay = Boolean(getTaskStructureObjective(task)) || isGameplayObjective(task.instruction);
     const verified = gameplay && task.status === 'completed' && !getStructureCompletionIssue(task) && actions.some(e => e.safe_success) && task.progress?.review?.verified !== 'warning';
@@ -430,6 +469,9 @@ class ExperienceBrain extends EventEmitter {
         ok: verified,
         status: task.status,
         episodeReturn,
+        localReplay: Boolean(verified && task.progress?.localBrainUsed),
+        sharedReplay: Boolean(verified && task.progress?.localBrainUsed && task.progress?.localThoughtScope && task.progress.localThoughtScope !== this.scope),
+        aiRequests: task.progress?.efficiency?.requests ?? null,
         steps,
         ...(task.status === 'failed' || !verified
           ? {
@@ -439,15 +481,18 @@ class ExperienceBrain extends EventEmitter {
           : {}),
       },
     });
+    let learning = null;
     if (this.voyager?.enabled) {
       const durationMs = task.createdAt ? Math.max(0, this.now() - (Date.parse(task.createdAt) || this.now())) : 0;
-      this.voyager.recordTaskOutcome(task, { reward: episodeReturn, durationMs });
+      learning = this.voyager.recordTaskOutcome({ ...task, _experienceHealthLoss: healthLoss, _deaths: Math.max(task._deaths || 0, deaths) }, { reward: episodeReturn, durationMs, recordFailure: Boolean(id) });
     }
     if (this.localThoughts?.isEnabled() && !task._localThoughtSaved) {
       const durationMs = task.createdAt ? Math.max(0, this.now() - (Date.parse(task.createdAt) || this.now())) : 0;
       const savedThought = this.localThoughts.saveFromTask(task, { durationMs });
       if (savedThought) task._localThoughtSaved = true;
     }
+    const refreshedSkill = this._safe(() => this.voyager.refreshSkillFiles(task));
+    this._safe(() => this.journal.record({ scope: this.scope, task, events, learning: { ...learning, refreshedSkill } }));
     return id;
   }
 
@@ -478,6 +523,13 @@ class ExperienceBrain extends EventEmitter {
         { events: 0, actions: 0, safe_actions: 0, diamonds: 0, health_lost: 0, deaths: 0, total_reward: 0 };
     return {
       ...base,
+      feedback: this.db.prepare(`SELECT
+        COALESCE(SUM(CASE WHEN kind='policy_block' THEN 1 ELSE 0 END),0) AS retryBlocks,
+        COALESCE(SUM(CASE WHEN json_extract(outcome_json,'$.evidence.claimedOk')=1 THEN 1 ELSE 0 END),0) AS rejectedOutputClaims,
+        COALESCE(SUM(CASE WHEN json_extract(outcome_json,'$.learningAudit.version') IS NOT NULL THEN 1 ELSE 0 END),0) AS auditedClaims,
+        COALESCE(SUM(CASE WHEN kind='workflow' AND json_extract(outcome_json,'$.localReplay')=1 AND json_extract(outcome_json,'$.aiRequests')=0 THEN 1 ELSE 0 END),0) AS zeroModelReplays,
+        COALESCE(SUM(CASE WHEN kind='workflow' AND json_extract(outcome_json,'$.sharedReplay')=1 THEN 1 ELSE 0 END),0) AS sharedReplays
+        FROM brain_experiences WHERE scope=? AND (? IS NULL OR game_mode=?)`).get(this.scope, selectedMode, selectedMode),
       ...(selectedMode ? { game_mode: selectedMode } : {}),
       ...(this.smartBrain ? { smartBrain: this.smartBrain.getCompactSummary() } : {}),
       ...(this.voyager?.enabled ? { voyager: this.voyager.getStats() } : {}),
@@ -500,7 +552,9 @@ class ExperienceBrain extends EventEmitter {
 
   listSkills(limit = 15) {
     return this.db.prepare(`SELECT tool_name,target,visits,safe_successes,q_value,health_lost,deaths,skill_path
-      FROM brain_action_values WHERE scope=? AND skill_path IS NOT NULL ORDER BY last_seen_at DESC LIMIT ?`).all(this.scope, limit);
+      FROM brain_action_values WHERE scope=? AND skill_path IS NOT NULL
+      AND tool_name NOT IN ('send_chat','remember_fact','save_location','run_checklist')
+      ORDER BY last_seen_at DESC LIMIT ?`).all(this.scope, limit);
   }
 
   getLearningCurve(limit = 20, { gameMode = null } = {}) {
@@ -548,7 +602,10 @@ class ExperienceBrain extends EventEmitter {
     };
     const filtered = candidates.filter(row =>
       (!mode || row.context_key.endsWith(`|mode:${mode}`)) &&
-      !(row.tool_name === 'workflow' && row.safe_successes === 0 && row.failures === 0 && row.health_lost === 0 && row.deaths === 0)
+      !isObservationTool(row.tool_name) &&
+      !['send_chat', 'remember_fact', 'save_location', 'run_checklist'].includes(row.tool_name) &&
+      (row.safe_successes > 0 || row.failures > 0 || row.health_lost > 0 || row.deaths > 0 ||
+        (mode === 'creative' && RESOURCE_GATHERING_TOOLS.has(row.tool_name)))
     );
     const profile = getModeProfile(mode || 'survival');
     const lessons = filtered.sort((a, b) => score(b) - score(a)).slice(0, limit).map(row => {

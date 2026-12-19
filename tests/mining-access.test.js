@@ -72,7 +72,7 @@ test('a stalled route fails promptly and cancellation interrupts navigation', as
   const f = fixture(); f.bot.pathfinder.goto = () => new Promise(() => {});
   const pending = navigateMiningGoal(f.bot, {}, null, { maxMs: 30000 });
   const failed = assert.rejects(pending, { code: 'MINING_PATH_STALLED' });
-  t.mock.timers.tick(6000); await failed;
+  t.mock.timers.tick(9000); await failed;
   const controller = new AbortController();
   const next = navigateMiningGoal(f.bot, {}, controller.signal);
   controller.abort(); await assert.rejects(next, { code: 'CANCELLED' });
@@ -94,6 +94,28 @@ test('a buried ore gets a supported staircase when a walking path cannot reach i
   assert.ok(f.moves.length >= 2);
   assert.ok(f.moves.every((goal, n) => !n || Math.abs(goal.y - f.moves[n - 1].y) <= 1), JSON.stringify(f.moves.map(g => ({ x: g.x, y: g.y, z: g.z, range: g.range }))));
   assert.equal(f.bot.pathfinder.movements, original);
+});
+
+test('ore access walks along a supported ledge before descending past a gap', async () => {
+  const f = fixture(); f.put(7, 58, 0);
+  for (let x = -2; x <= 2; x++) {
+    for (let z = -2; z <= 2; z++) {
+      if (Math.abs(x) + Math.abs(z) <= 2) f.put(x, 62, z, 'air');
+    }
+  }
+  const walk = f.bot.pathfinder.goto;
+  let first = true;
+  f.bot.pathfinder.goto = async goal => {
+    if (first) { first = false; throw new Error('No walking route to buried ore'); }
+    assert.equal(f.bot.pathfinder.movements.canDig, false);
+    if (f.moves.length < 2) assert.equal(f.mined.length, 0, 'walk the ledge without excavating it');
+    return walk(goal);
+  };
+
+  const result = await f.tool('mine_block').execute({ x: 7, y: 58, z: 0 }, { bot: f.bot });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(f.moves.slice(0, 3).map(({ x, y, z }) => [x, y, z]), [[1, 64, 0], [2, 64, 0], [3, 63, 0]]);
+  assert.equal(f.inventory.raw_iron, 1);
 });
 
 test('a covered connected ore vein is finished beyond the requested minimum', async () => {

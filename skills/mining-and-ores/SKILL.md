@@ -9,6 +9,8 @@ priority: 2
 
 # Mining, Veins & Excavation Strategy
 
+For wood, gather low trunk blocks from supported ground. On NO_REACHABLE_BLOCKS, go_to_surface if underground, then try a fresh low trunk of any available species. Aim move_to at verified footing, never at canopy coordinates. Use a short supported step only for an otherwise reachable trunk. Skip tall remnants.
+
 1. **Veins:** collect_blocks mines the active vein within safety/time limits. Verify inventory gain and remaining ore.
 2. **Staircases & tunnels (`excavate_pattern`):**
    - Search known deposits and nearby exposed ore first. For deeper mining, use `excavate_pattern(pattern="stairs_down", direction="north", depth=12)` in safe segments. Check terrain and hazards before continuing deeper; never dig straight down.

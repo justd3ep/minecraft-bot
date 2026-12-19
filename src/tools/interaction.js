@@ -6,8 +6,9 @@ const { normalizeMinecraftName } = require('../utils/validation');
 const { checkNavigationSafety } = require('../utils/safety');
 const { isCreativeMode, ensureCreativeItem } = require('../utils/creative');
 const { navigateWithRecovery, moveCreativeSafely } = require('./movement');
+const { isOverworld } = require('../survival/night-survival');
 
-const NON_BLOCKING_NAMES = new Set(['air', 'cave_air', 'void_air', 'short_grass', 'tall_grass', 'fern', 'snow', 'water', 'flowing_water']);
+const BED_SPACE = new Set(['air', 'cave_air', 'short_grass', 'fern']);
 const LIQUID_BUCKETS = new Set(['water_bucket', 'lava_bucket', 'powder_snow_bucket']);
 
 function isWoodenEntryBlock(name) {
@@ -104,18 +105,16 @@ async function moveNearTarget(bot, pos, range, config, abortSignal) {
 
 function findAdjacentSolidGroundForBed(bot) {
   const origin = bot.entity.position.floored();
-  const candidates = [
-    [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1],
-    [2, 0, 0], [-2, 0, 0], [0, 0, 2], [0, 0, -2],
-  ];
-  for (const [dx, dy, dz] of candidates) {
-    const footPos = origin.offset(dx, dy, dz);
-    const groundPos = footPos.offset(0, -1, 0);
-    const atFoot = bot.blockAt(footPos);
-    const ground = bot.blockAt(groundPos);
-    if (!ground || NON_BLOCKING_NAMES.has(ground.name)) continue;
-    if (atFoot && NON_BLOCKING_NAMES.has(atFoot.name)) {
-      return { placePos: footPos, supportBlock: ground };
+  const safe = position => {
+    const support = bot.blockAt(position.offset(0, -1, 0));
+    return support?.boundingBox === 'block' && !/magma|cactus|campfire|fire/.test(support.name) &&
+      BED_SPACE.has(bot.blockAt(position)?.name) && BED_SPACE.has(bot.blockAt(position.offset(0, 1, 0))?.name);
+  };
+  for (const distance of [1, 2]) {
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const foot = origin.offset(dx * distance, 0, dz * distance);
+      const head = foot.offset(dx, 0, dz);
+      if (safe(foot) && safe(head)) return { foot, head, supportBlock: bot.blockAt(foot.offset(0, -1, 0)) };
     }
   }
   return null;
@@ -156,6 +155,7 @@ async function resolveTargetVillager(bot, entityId, maxDistance, config, abortSi
 
 function waitForSleepWake(bot, { timeoutMs = 15000, abortSignal } = {}) {
   return new Promise((resolve) => {
+    if (abortSignal?.aborted) { resolve({ wokeNormally: false, aborted: true }); return; }
     if (!bot.isSleeping) {
       resolve({ wokeNormally: true, timedOut: false });
       return;
@@ -206,14 +206,16 @@ function createInteractionTools({ config, memoryManager }) {
         properties: {
           maxDistance: { type: 'integer', minimum: 4, maximum: 64, default: 32 },
           placeBedIfNeeded: { type: 'boolean', default: true },
+          wakeOnTimeout: { type: 'boolean', default: false, description: 'Leave the bed if the server has not advanced the night after waiting.' },
         },
         additionalProperties: false,
       },
-      async execute({ maxDistance = 32, placeBedIfNeeded = true }, { bot, abortSignal }) {
+      async execute({ maxDistance = 32, placeBedIfNeeded = true, wakeOnTimeout = false }, { bot, abortSignal }) {
+        if (!isOverworld(bot)) return { ok: false, errorCode: 'UNSAFE_SLEEP_DIMENSION', error: 'Beds are only safe to use in the Overworld.' };
         let bedPos = null;
         if (typeof bot.findBlocks === 'function') {
           const beds = bot.findBlocks({
-            matching: (blk) => Boolean(blk?.name && normalizeMinecraftName(blk.name).endsWith('_bed')),
+            matching: blk => Boolean(blk?.name?.endsWith('_bed') && ![true, 'true'].includes(blk.getProperties?.().occupied)),
             maxDistance,
             count: 1,
           });
@@ -230,10 +232,12 @@ function createInteractionTools({ config, memoryManager }) {
           }
           if (bedItem && typeof bot.placeBlock === 'function' && typeof bot.equip === 'function') {
             const spot = findAdjacentSolidGroundForBed(bot);
-            if (spot) {
+            if (spot && !abortSignal?.aborted) {
               await bot.equip(bedItem, 'hand');
+              await bot.lookAt?.(spot.head.offset(0.5, 0.5, 0.5), true);
+              if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Sleep cancelled.' };
               await bot.placeBlock(spot.supportBlock, new Vec3(0, 1, 0));
-              bedPos = spot.placePos;
+              bedPos = spot.foot;
               placedNewBed = true;
             }
           }
@@ -248,6 +252,7 @@ function createInteractionTools({ config, memoryManager }) {
         }
 
         await moveNearTarget(bot, bedPos, 2.5, config, abortSignal);
+        if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Sleep cancelled.' };
         const bedBlock = bot.blockAt(bedPos);
         if (!bedBlock || !normalizeMinecraftName(bedBlock.name).endsWith('_bed')) {
           return { ok: false, errorCode: 'BED_NOT_FOUND', error: 'Bed block disappeared before sleeping.' };
@@ -282,6 +287,14 @@ function createInteractionTools({ config, memoryManager }) {
           timeoutMs: Math.min(config?.safety?.toolExecutionTimeoutMs || 35000, 18000),
           abortSignal,
         });
+        if (wake.aborted) {
+          if (bot.isSleeping) await bot.wake?.();
+          return { ok: false, errorCode: 'CANCELLED', error: 'Sleep cancelled.' };
+        }
+        if (wake.timedOut && wakeOnTimeout) {
+          if (bot.isSleeping) await bot.wake?.();
+          return { ok: false, errorCode: 'SLEEP_NOT_SKIPPED', error: 'The server did not advance to morning while the bot was in bed.' };
+        }
 
         return {
           ok: true,
@@ -289,6 +302,7 @@ function createInteractionTools({ config, memoryManager }) {
           placedNewBed,
           wokeNormally: wake.wokeNormally,
           stillSleeping: Boolean(bot.isSleeping),
+          daylightAfter: bot.time?.isDay === true,
         };
       },
     },

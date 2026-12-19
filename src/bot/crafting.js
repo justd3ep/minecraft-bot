@@ -38,10 +38,43 @@ async function syncCraftWindow(bot, window, abortSignal) {
   if (abortSignal?.aborted) throw failure('CANCELLED', 'Crafting cancelled.');
 }
 
+async function clearInventoryCraftingGrid(bot, abortSignal) {
+  const window = bot.inventory;
+  await syncCraftWindow(bot, window, abortSignal);
+  if (bot.currentWindow || window.selectedItem) {
+    throw failure('CRAFT_GRID_BUSY', 'A different window is open or the cursor has an item. Close the window or put the item away before crafting.');
+  }
+  // Slots 1–4 are the player's 2×2 ingredients. Shift-click each back into
+  // inventory. Do not click slot zero or drop ingredients to make room.
+  for (const slot of [1, 2, 3, 4]) {
+    if (!window.slots?.[slot]) continue;
+    if (abortSignal?.aborted) throw failure('CANCELLED', 'Crafting cancelled.');
+    await bot.clickWindow(slot, 0, 1);
+    await syncCraftWindow(bot, window, abortSignal);
+    if (window.slots[slot] || window.selectedItem) {
+      throw failure('CRAFT_GRID_BUSY', 'Crafting ingredients could not be returned to inventory. Free a slot before retrying.');
+    }
+  }
+  if (window.slots?.[0]) throw failure('CRAFT_GRID_BUSY', 'The server still shows an unexpected result in the cleared crafting grid.');
+}
+
 /** Confirm the server's result slot before Mineflayer picks up a predicted craft. */
 async function craftConfirmed(bot, recipe, iterations, table, abortSignal) {
   if (activeCrafts.has(bot)) throw failure('CRAFTING_BUSY', 'Another crafting operation is still running.');
-  if (bot.currentWindow) throw failure('INVENTORY_BUSY', 'Close the current inventory window before crafting.');
+  if (bot.currentWindow) {
+    // Close any stale window left behind by an aborted/failed previous action
+    // instead of looping forever on INVENTORY_BUSY.
+    if (typeof bot.closeWindow === 'function') {
+      try {
+        await bot.closeWindow(bot.currentWindow);
+      } catch (_err) {
+        // Check below whether the window is still open
+      }
+    }
+    if (bot.currentWindow) {
+      throw failure('INVENTORY_BUSY', 'Close the current inventory window before crafting.');
+    }
+  }
   activeCrafts.add(bot);
   const originalPutAway = bot.putAway;
   let confirmationError;
@@ -56,16 +89,36 @@ async function craftConfirmed(bot, recipe, iterations, table, abortSignal) {
       await syncCraftWindow(bot, window, abortSignal);
       const result = window.slots?.[0];
       if (!result || result.type !== recipe.result.id || result.count < recipe.result.count) {
-        throw failure('CRAFT_RESULT_UNVERIFIED', 'Server has not confirmed the requested recipe output; pickup stopped.');
+        const expected = bot.registry.items?.[recipe.result.id]?.name ?? recipe.result.id;
+        const actual = result ? `${result.count} ${result.name || result.type}` : 'an empty result slot';
+        const station = window.id === 0 ? '2×2 player grid' : 'crafting table';
+        throw failure('CRAFT_RESULT_UNVERIFIED', `Expected ${recipe.result.count} ${expected} from the ${station}. The server returned ${actual}.`);
       }
       await originalPutAway.call(this, slot, ...rest);
       await syncCraftWindow(bot, window, abortSignal);
     } catch (error) { confirmationError = error; throw error; }
   };
   try {
+    if (canConfirm) await clearInventoryCraftingGrid(bot, abortSignal);
     await bot.craft(recipe, iterations, table || undefined);
     await syncCraftWindow(bot, bot.inventory, abortSignal);
-  } catch (error) { throw confirmationError || error; }
+  } catch (error) {
+    const original = confirmationError || error;
+    if (canConfirm && original.code === 'CRAFT_RESULT_UNVERIFIED' && !abortSignal?.aborted && !bot.currentWindow) {
+      // A rejected result can leave the recipe's ingredients in slots 1–4.
+      // Preserve the original CRAFT_RESULT_UNVERIFIED error if grid recovery fails.
+      try {
+        await clearInventoryCraftingGrid(bot, abortSignal);
+        original.gridRecovered = true;
+      } catch (_recoveryErr) {
+        original.gridRecovered = false;
+      }
+    }
+    if (bot.currentWindow && bot.currentWindow.type?.startsWith('minecraft:crafting') && typeof bot.closeWindow === 'function') {
+      try { await bot.closeWindow(bot.currentWindow); } catch (_closeErr) { /* Best effort cleanup */ }
+    }
+    throw original;
+  }
   finally {
     if (canConfirm) bot.putAway = originalPutAway;
     activeCrafts.delete(bot);

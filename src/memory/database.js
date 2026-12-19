@@ -238,6 +238,32 @@ function initializeSchema(db) {
       updated_at TEXT NOT NULL,
       PRIMARY KEY(scope, skill_name)
     );
+    CREATE TABLE IF NOT EXISTS reusable_procedures (
+      scope TEXT NOT NULL, fingerprint TEXT NOT NULL, steps_json TEXT NOT NULL,
+      goal_json TEXT NOT NULL, preconditions_json TEXT NOT NULL, created_at TEXT NOT NULL,
+      PRIMARY KEY(scope,fingerprint)
+    );
+    CREATE TABLE IF NOT EXISTS daily_journal_entries (
+      scope TEXT NOT NULL, task_id TEXT NOT NULL, day TEXT NOT NULL,
+      payload_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+      PRIMARY KEY(scope,task_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_daily_journal ON daily_journal_entries(scope,day);
+    CREATE TABLE IF NOT EXISTS reusable_procedure_evidence (
+      scope TEXT NOT NULL, task_id TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at TEXT NOT NULL,
+      PRIMARY KEY(scope,task_id),
+      FOREIGN KEY(scope,fingerprint) REFERENCES reusable_procedures(scope,fingerprint) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_reusable_evidence ON reusable_procedure_evidence(scope,fingerprint);
+    CREATE TABLE IF NOT EXISTS reusable_replays (
+      scope TEXT NOT NULL, task_id TEXT NOT NULL, thought_key TEXT NOT NULL, ok INTEGER NOT NULL,
+      PRIMARY KEY(scope,task_id)
+    );
+    CREATE TABLE IF NOT EXISTS retired_skill_records (
+      id INTEGER PRIMARY KEY AUTOINCREMENT, source_table TEXT NOT NULL,
+      scope TEXT NOT NULL, record_key TEXT NOT NULL, record_json TEXT NOT NULL,
+      reason TEXT NOT NULL, retired_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS voyager_skill_tokens (
       scope TEXT NOT NULL,
       token TEXT NOT NULL,

@@ -1,7 +1,7 @@
 ---
 name: exploration-and-navigation
-description: Navigate safely, explore 100-120 blocks without circles/backtracking, pick base sites, and return home reliably.
-triggers: [explore, exploring, find, search, locate, go, move, walk, travel, follow, come, village, biome, cave, water, lava, pickup, loot, drop, drops, scout, lost, spruce, jungle, bamboo, desert, mangrove, base, return]
+description: Navigate safely, climb on supported footholds, explore new ground, and return to a saved base.
+triggers: [explore, exploring, find, search, locate, go, move, walk, travel, follow, come, village, biome, cave, water, lava, pickup, loot, drop, drops, scout, lost, spruce, jungle, bamboo, desert, mangrove, base, return, climb, climbing, foothold, scaffold, pillar, stuck, stairs]
 always: false
 enabled: true
 priority: 2
@@ -9,8 +9,15 @@ priority: 2
 
 # Exploration & Safe Navigation
 
-1. **Choose/save your base site:** Run `find_flat_build_site` to find a flat spot fit for a base (saved automatically as `fit_base` / `base`), or `save_location("base")` at your camp.
-2. **Explore outward without circles (`BLOCK_NOT_FOUND`):** Call `explore_area(direction="north"|"east"|"south"|"west", distance=110, targetBlock="<blockType>")`. It hikes ~110 blocks in 35-block legs, scans along the way, and automatically avoids backtracking over already-searched ground (`suggestedNextDirections` shows fresh outward headings).
-3. **Return to chosen base site:** After gathering what you need, call `return_to_base()` to walk straight back to your saved base/build location in multi-leg hops even if 100-300+ blocks away.
-4. **Drops & safety:** Call `collect_items` after mining/combat; bring food and weapons before long treks.
-5. **Arrival:** Check the reported position after travel or following. If the destination was not reached, use the reported blocker and a new waypoint before retrying.
+## Survival footholds
+
+- Inspect the foot and head spaces and the support below with `inspect_blocks`. Prefer an existing slope or ledge. Use `go_to_surface` for a cave exit and pick a different tree if wood is the goal.
+- To climb a short obstacle, stand beside the next step. `mine_block` only the natural block obstructing feet or headroom. Keep the block underfoot and the descent route intact. Avoid liquids, loose ceilings, and protected blocks.
+- If a step is missing, `place_block` a carried dirt or cobblestone block against a solid face in reach. A block placed beside your feet at Y makes the next walking position Y+1. Verify the block and two clear spaces above it. Use `move_to` with `walkOnly=true` and `range=0.5` for that footing. Check `arrivedAt` before planning another step.
+- If a step fails or elevation stalls, take another route. Keep a way down and leave the support in place while using it.
+
+## Travel and supplies
+
+- Choose a base with `find_flat_build_site` or save camp with `save_location("base")`. Use `return_to_base()` after gathering.
+- On `BLOCK_NOT_FOUND`, use `explore_area` with a compass direction, `distance=110` and the exact `targetBlock`. Use `suggestedNextDirections` to avoid repeating searched ground.
+- Bring food and weapons on long trips. Use `collect_items` after mining or combat. Verify arrival and pick a new waypoint if blocked.

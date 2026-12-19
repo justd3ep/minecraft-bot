@@ -4,7 +4,7 @@ const { evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { capabilities } = require('./creative');
 const { attachPlayerTracking } = require('./player-tracker');
-const { urgentThreats } = require('../survival/threats');
+const { RANGED_MOBS, urgentThreats } = require('../survival/threats');
 
 /**
  * Attach event-driven Mineflayer observers without sending raw tick spam to the LLM.
@@ -13,7 +13,27 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
   attachPlayerTracking(bot);
   let lastSurvivalCheck = 0;
   let lastStatusBroadcast = 0;
+  let lastDamageEvent = -Infinity;
+  let previousHealth = bot.health;
   let survivalActionRunning = false;
+
+  const reportHurt = source => {
+    const now = Date.now();
+    if (!bot.entity?.position || (bot.health ?? 20) <= 0 || now - lastDamageEvent < 125) return;
+    lastDamageEvent = now;
+    const nearestThreat = source || bot.nearestEntity?.(entity => {
+      if (!entity || entity === bot.entity || !entity.position) return false;
+      const distance = bot.entity.position.distanceTo(entity.position);
+      const name = normalizeMinecraftName(entity.name || '');
+      if (RANGED_MOBS.has(name)) return distance <= 24;
+      if (name === 'enderman') return distance <= 4.5;
+      return distance <= 6.5 && (entity.type === 'hostile' || HOSTILE_MOB_TYPES.has(name));
+    });
+    emitter.emit('bot_hurt', {
+      health: bot.health,
+      attacker: nearestThreat ? { id: nearestThreat.id, name: nearestThreat.name, type: nearestThreat.type } : null,
+    });
+  };
 
   // Periodic throttled telemetry + local reflex survival checks (NOT sent to LLM every tick)
   bot.on('physicsTick', async () => {
@@ -64,6 +84,9 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
   });
 
   bot.on('health', () => {
+    const tookDamage = Number.isFinite(previousHealth) && bot.health < previousHealth;
+    previousHealth = bot.health;
+    if (tookDamage) reportHurt();
     const survival = evaluateSurvivalState(bot, config);
     emitter.emit('health_update', survival);
     emitter.emit('telemetry', buildTelemetrySnapshot(bot, config));
@@ -110,42 +133,8 @@ function attachBotEvents(bot, { config, logger, memoryManager, emitter }) {
     });
   });
 
-  bot.on('entityHurt', (entity) => {
-    if (!bot.entity || entity !== bot.entity) return;
-    const rangedMobTypes = new Set([
-      'skeleton',
-      'stray',
-      'bogged',
-      'pillager',
-      'blaze',
-      'ghast',
-      'witch',
-      'guardian',
-      'elder_guardian',
-      'shulker',
-      'breeze',
-    ]);
-    const nearestThreat = bot.nearestEntity((e) => {
-      if (!e || e === bot.entity || !e.position) return false;
-      const dist = bot.entity.position.distanceTo(e.position);
-      const name = normalizeMinecraftName(e.name || '');
-      const isRanged = rangedMobTypes.has(name);
-      if (isRanged) {
-        return dist <= 18;
-      }
-      // Never falsely blame distant neutral endermen for fall/suffocation/environmental damage
-      if (name === 'enderman') {
-        return dist <= 4.5;
-      }
-      return dist <= 6.5 && (e.type === 'hostile' || HOSTILE_MOB_TYPES.has(name));
-    });
-
-    emitter.emit('bot_hurt', {
-      health: bot.health,
-      attacker: nearestThreat
-        ? { id: nearestThreat.id, name: nearestThreat.name, type: nearestThreat.type }
-        : null,
-    });
+  bot.on('entityHurt', (entity, source) => {
+    if (bot.entity && (entity === bot.entity || (entity?.id !== undefined && entity.id === bot.entity.id))) reportHurt(source);
   });
 
   bot.on('playerJoined', (player) => {

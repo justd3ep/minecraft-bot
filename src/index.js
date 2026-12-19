@@ -62,6 +62,7 @@ async function createStandaloneApplication(config) {
     memoryManager,
   });
   const autoLearner = new AutoLearner(config.storage.learningsMdPath, {
+    memoryManager,
     enabled: config.ai.autoLearnEnabled,
     llmReflectEnabled: config.ai.autoLearnLlmReflect && !(config.learning?.enabled && config.learning.localOnly),
     openrouter,
@@ -93,6 +94,7 @@ async function createStandaloneApplication(config) {
   });
   registry.brain = experienceBrain;
   memoryManager.experienceBrain = experienceBrain;
+  autoLearner.syncVerifiedProcedures();
   if (experienceBrain.enabled) {
     logger.info('Experience brain enabled: SQLite + CPU Q-learning; diamonds +10, health loss -100/HP, death -10000.');
   }
@@ -192,7 +194,6 @@ async function createStandaloneApplication(config) {
   });
   chatHandler.bindTaskUpdates();
 
-  let emergencyCooldownUntil = 0;
   const reflexExperiences = new Map();
   connectionManager.on('reflex_action', (event) => experienceBrain._safe(() => {
     const bot = connectionManager.getBot();
@@ -225,23 +226,19 @@ async function createStandaloneApplication(config) {
   });
 
   connectionManager.on('survival_emergency', async (survival) => {
-    const now = Date.now();
-    if (now < emergencyCooldownUntil) return;
-    emergencyCooldownUntil = now + 8000;
-
     const bot = connectionManager.getBot();
     if (!bot || !bot.entity) return;
-    await survivalManager.handleCriticalHealth(bot, survival);
+    await survivalManager.handleCriticalHealth(bot, survival).catch(err => logger.debug(`Survival response: ${err.message}`));
   });
 
   connectionManager.on('bot_hurt', async ({ attacker, health }) => {
     const bot = connectionManager.getBot();
     if (!bot || !bot.entity) return;
+    const response = survivalManager.handleAttacked(bot, { attacker });
     if (smartBrain?.enabled && smartBrain.bot === bot) {
       smartBrain.notifyHurt({ attacker, health });
-      return;
     }
-    await survivalManager.handleAttacked(bot, { attacker });
+    await response.catch(err => logger.debug(`Damage response: ${err.message}`));
   });
 
   connectionManager.on('bot_death', ({ position }) => {
@@ -257,6 +254,7 @@ async function createStandaloneApplication(config) {
   taskManager.on('task_completed', (task) => {
     const reflection = autoLearner.observeTaskCompletion(task);
     experienceBrain._safe(() => experienceBrain.recordTaskOutcome(task));
+    autoLearner.syncVerifiedProcedures();
     Promise.resolve(reflection).catch((err) => {
       logger.debug(`Post-task learning error: ${err.message}`);
     });
@@ -265,6 +263,7 @@ async function createStandaloneApplication(config) {
   taskManager.on('task_failed', (task) => {
     autoLearner.observeTaskFailure(task);
     experienceBrain._safe(() => experienceBrain.recordTaskOutcome(task));
+    autoLearner.syncVerifiedProcedures();
   });
 
   taskManager.on('task_cancelled', (task) => {

@@ -2,11 +2,14 @@
 
 const { Vec3 } = require('vec3');
 const { gameModeFrom } = require('../utils/game-mode');
-const { evaluateSurvivalState, checkBlockBreakPermission, FOOD_MOB_TYPES } = require('../utils/safety');
+const { evaluateSurvivalState, checkBlockBreakPermission } = require('../utils/safety');
 const { findBestFoodInInventory } = require('../bot/events');
+const { createLearnedRiskCost } = require('../bot/learned-navigation-risk');
 const { stopPathfinder } = require('../bot/plugins');
 const { FUEL_ITEMS } = require('../planning/crafting-planner');
 const { urgentThreats } = require('./threats');
+const { FOOD_DROPS, findFoodAnimal } = require('./food-hunting');
+const { WOOL_COLORS, isOverworld, canSleepNow, sheepWool } = require('./night-survival');
 
 const COOKING = { beef: 'cooked_beef', porkchop: 'cooked_porkchop', mutton: 'cooked_mutton', chicken: 'cooked_chicken', rabbit: 'cooked_rabbit', cod: 'cooked_cod', salmon: 'cooked_salmon', potato: 'baked_potato' };
 
@@ -25,25 +28,30 @@ class SurvivalRoutine {
     this.running = null;
     this.urgent = false;
     this.failures = new Map();
+    this.failureCounts = new Map();
     this.visited = new Set();
     this.commandGeneration = 0;
     this.craftingFaults = new Map();
     this.automaticCraftingPaused = false;
   }
 
-  get holdsTasks() { return this.urgent || this.survivalManager._emergencyRunning; }
+  get holdsTasks() { return this.urgent || this.bot?.isSleeping || this.survivalManager._emergencyRunning; }
 
   attach(bot) {
     this.detach();
     this.bot = bot;
     this.origin = bot.entity.position.clone();
+    this.exploreRisk = createLearnedRiskCost(bot, { memoryManager: this.memoryManager, config: this.config, now: this.now });
     this.failures.clear();
+    this.failureCounts.clear();
     this.visited.clear();
     this.pausedTaskId = null;
     this.suspended = false;
     this.craftingFaults.clear();
     this.automaticCraftingPaused = false;
-    this.restockingFood = false;
+    this.nextFoodBreak = 0;
+    this.nextHuntStatus = 0;
+    this.resumeAfterThreat = 0;
     this.pendingCooking = null;
     this.needsCookingFuel = false;
     this.onDeath = () => { this.dead = true; this.interrupt(); this.survivalManager._emergencyController?.abort(); };
@@ -51,18 +59,27 @@ class SurvivalRoutine {
       this.dead = false;
       this.origin = bot.entity.position.clone();
       this.failures.clear();
+      this.failureCounts.clear();
       this.visited.clear();
       this.pendingCooking = null;
-      this.restockingFood = false;
+      this.nextFoodBreak = 0;
       this.craftingFaults.clear();
       this.automaticCraftingPaused = false;
     };
-    this.onGame = () => { this.interrupt(); this.pendingCooking = null; this.restockingFood = false; this.survivalManager._emergencyController?.abort(); };
+    let context = `${gameModeFrom(bot)}/${bot.game?.dimension}`;
+    this.onGame = () => {
+      const current = `${gameModeFrom(bot)}/${bot.game?.dimension}`;
+      if (current === context) return;
+      context = current;
+      this.interrupt(); this.pendingCooking = null; this.nextFoodBreak = 0; this.survivalManager._emergencyController?.abort();
+    };
     bot.on('death', this.onDeath);
     bot.on('spawn', this.onSpawn);
     bot.on('game', this.onGame);
     this.dead = false;
-    this.timer = setInterval(() => { this.tick().catch(err => this.logger?.warn?.(`Survival routine: ${err.message}`)); }, 1000);
+    this.onWake = () => this.taskManager._processNext();
+    bot.on('wake', this.onWake);
+    this.timer = setInterval(() => { this.tick().catch(err => this.logger?.warn?.(`Survival routine: ${err.message}`)); }, 500);
     this.timer.unref?.();
   }
 
@@ -74,6 +91,7 @@ class SurvivalRoutine {
     this.bot?.removeListener?.('death', this.onDeath);
     this.bot?.removeListener?.('spawn', this.onSpawn);
     this.bot?.removeListener?.('game', this.onGame);
+    this.bot?.removeListener?.('wake', this.onWake);
     this.bot = null;
   }
 
@@ -119,6 +137,12 @@ class SurvivalRoutine {
   }
 
   ready(action) { return action && (this.failures.get(action.key) || 0) <= this.now(); }
+
+  noteHuntStatus(message) {
+    if (this.now() < this.nextHuntStatus) return;
+    this.nextHuntStatus = this.now() + 15000;
+    this.logger?.info?.(`[Survival] ${message}`);
+  }
 
   readyFoodCount(bot) {
     return (bot.inventory?.items?.() || []).reduce((sum, item) => {
@@ -177,9 +201,10 @@ class SurvivalRoutine {
     return block ? { key: `harvest:${block.position}`, label, tool: 'mine_block', args: { x: block.position.x, y: block.position.y, z: block.position.z }, pickup: true } : null;
   }
 
-  foodAction(bot, counts, { urgent = false } = {}) {
+  foodAction(bot, counts, { urgent = false, nearbyOnly = false } = {}) {
     const cooking = this.cookingAction(bot, counts);
     if (this.ready(cooking)) return cooking;
+    if (nearbyOnly) return this.huntAction(bot, counts, { urgent, nearbyOnly });
     const table = counts.crafting_table || bot.findBlock?.({ matching: bot.registry?.blocksByName?.crafting_table?.id ?? -1, maxDistance: 8 });
     if (!this.automaticCraftingPaused && (counts.wheat || 0) >= 3 && table && this.ready({ key: 'craft:bread' })) return { key: 'craft:bread', label: 'Craft bread from wheat', tool: 'craft_item', args: { itemName: 'bread', count: 1 } };
     const drop = Object.values(bot.entities || {}).find(e => {
@@ -193,18 +218,63 @@ class SurvivalRoutine {
       return (['carrots', 'potatoes', 'wheat'].includes(b.name) && age >= 7) || (b.name === 'beetroots' && age >= 3);
     }, 'Harvest ripe food');
     if (crop) return crop;
-    const equippedForHunting = Object.keys(counts).some(n => /_(sword|axe)$/.test(n));
-    const rawStock = Object.keys(COOKING).reduce((sum, name) => sum + (counts[name] || 0), 0);
-    if (!rawStock && !this.pendingCooking && this.config.safety.allowFoodHunting !== false && (urgent || equippedForHunting || this.config.safety.survivalBootstrapEnabled === false)) {
-      const animals = Object.values(bot.entities || {}).filter(e => e.position && FOOD_MOB_TYPES.has(e.name) &&
-        !['cod', 'salmon', 'goat'].includes(e.name) && !e.owner &&
-        bot.entity.position.distanceTo(e.position) <= Math.min(64, this.config.safety.survivalSearchRadius ?? 64)).sort((a, b) => bot.entity.position.distanceTo(a.position) - bot.entity.position.distanceTo(b.position));
-      for (const animal of animals) {
-        const action = { key: `hunt:${animal.name}`, label: `Gather food from nearby ${animal.name}`, tool: 'hunt_food', args: { mobType: animal.name, count: 1, maxDistance: Math.min(64, this.config.safety.survivalSearchRadius ?? 64), eatAfter: this.config.safety.autoEatEnabled !== false && ((bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8) } };
-        if (this.ready(action)) return action;
-      }
+    return this.huntAction(bot, counts, { urgent });
+  }
+
+  huntAction(bot, counts, { urgent = false, nearbyOnly = false } = {}) {
+    if (this.pendingCooking || this.config.safety.allowFoodHunting === false || Object.keys(COOKING).some(name => counts[name] > 0)) return null;
+    const armed = Object.keys(counts).some(name => /_(sword|axe)$/.test(name));
+    if (!urgent && !armed && !nearbyOnly && this.config.safety.survivalBootstrapEnabled !== false) return null;
+    const radius = nearbyOnly ? (armed ? 16 : 6) : 64;
+    const maxDistance = Math.min(radius, this.config.safety.survivalSearchRadius ?? 64);
+    const diagnostics = {};
+    const animal = findFoodAnimal(bot, { maxDistance, memoryManager: this.memoryManager,
+      shouldTry: entity => this.ready({ key: `hunt:${entity.id}` }), diagnostics });
+    if (!animal) {
+      if (diagnostics.seen) this.noteHuntStatus(`Detected ${diagnostics.seen} nearby food animals but found no eligible hunt (${Object.keys(diagnostics.rejected || {}).join(', ')}).`);
+      return null;
     }
-    return null;
+    return { key: `hunt:${animal.id}`, label: `Hunt a free-roaming ${animal.name} for food`, tool: 'hunt_food',
+      args: { entityId: animal.id, count: 1, maxDistance,
+        eatAfter: this.config.safety.autoEatEnabled !== false && ((bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8) } };
+  }
+
+  nightAction(bot, counts, { prepare = true } = {}) {
+    if (!isOverworld(bot) || !Number.isFinite(bot.time?.timeOfDay)) return null;
+    const beds = bot.findBlocks?.({ matching: b => b.name.endsWith('_bed'), maxDistance: 12, count: 1 }) || [];
+    const hasBed = Object.keys(counts).some(name => name.endsWith('_bed'));
+    if (beds.length || hasBed) {
+      return canSleepNow(bot) ? { key: 'sleep', label: 'Sleep to skip the night', tool: 'sleep_in_bed',
+        args: { maxDistance: 12, wakeOnTimeout: true }, timeoutMs: 30000 } : null;
+    }
+    if (!prepare || this.automaticCraftingPaused) return null;
+    const colors = WOOL_COLORS.filter(color => bot.registry?.itemsByName?.[`${color}_bed`]);
+    const woolCount = color => counts[`${color}_wool`] || 0;
+    const bedColor = colors.find(color => woolCount(color) >= 3);
+    if (!bedColor) {
+      if (this.config.safety.allowFoodHunting === false) return null;
+      const maxDistance = Math.min(48, this.config.safety.survivalSearchRadius ?? 64);
+      const settings = { mobType: 'sheep', maxDistance, memoryManager: this.memoryManager };
+      const eligible = sheep => this.ready({ key: `hunt:${sheep.id}` }) && sheepWool(bot, sheep) !== null;
+      const diagnostics = {};
+      const sheep = findFoodAnimal(bot, { ...settings, shouldTry: animal => eligible(animal) && woolCount(sheepWool(bot, animal)) > 0 }) ||
+        findFoodAnimal(bot, { ...settings, shouldTry: eligible, diagnostics });
+      if (!sheep) {
+        if (diagnostics.seen) this.noteHuntStatus(`Detected ${diagnostics.seen} sheep but found none eligible for bed wool (${Object.keys(diagnostics.rejected || {}).join(', ')}).`);
+        return null;
+      }
+      return { key: `hunt:${sheep.id}`, label: 'Hunt a free-roaming sheep for bed wool and mutton', tool: 'hunt_food',
+        args: { entityId: sheep.id, mobType: 'sheep', count: 1, maxDistance, eatAfter: false } };
+    }
+    const craft = (itemName, count = 1) => ({ key: `craft:${itemName}`, label: `Craft ${itemName} for the night`, tool: 'craft_item', args: { itemName, count } });
+    const tableId = bot.registry?.blocksByName?.crafting_table?.id;
+    const hasTable = counts.crafting_table || (tableId !== undefined && bot.findBlock?.({ matching: tableId, maxDistance: 8 }));
+    const plankStacks = Object.keys(counts).filter(name => name.endsWith('_planks'));
+    if (!hasTable && plankStacks.reduce((sum, name) => sum + counts[name], 0) >= 4) return craft('crafting_table');
+    if (hasTable && plankStacks.some(name => counts[name] >= 3)) return craft(`${bedColor}_bed`);
+    const log = Object.keys(counts).find(name => planksForWood(bot, name));
+    if (log) return craft(planksForWood(bot, log), 4);
+    return this.treeAction(bot);
   }
 
   starterTarget(bot, counts) {
@@ -248,6 +318,7 @@ class SurvivalRoutine {
     const radius = this.config.safety.survivalExploreRadius ?? 128;
     const feet = bot.entity.position.floored();
     const threats = evaluateSurvivalState(bot, this.config).nearbyHostiles;
+    let fallback;
     for (const [dx, dz] of [[8, 0], [0, 8], [-8, 0], [0, -8], [6, 6], [-6, 6], [-6, -6], [6, -6]]) {
       for (const dy of [0, 1, -1, 2, -2, 3, -3]) {
         const p = feet.offset(dx, dy, dz);
@@ -258,49 +329,77 @@ class SurvivalRoutine {
         if (ground?.boundingBox !== 'block' || /lava|magma|campfire|cactus/.test(ground.name)) continue;
         if (![p, p.offset(0, 1, 0)].every(v => ['air', 'short_grass', 'tall_grass', 'fern'].includes(bot.blockAt(v)?.name))) continue;
         if (this.memoryManager?.isProtectedPosition?.(p, bot.game?.dimension || 'overworld')?.protected) continue;
-        return { key, label: 'Look for food or trees on nearby safe ground', tool: 'move_to', args: { x: p.x, y: p.y, z: p.z, range: 2 } };
+        const action = { key, label: 'Look for food or trees on nearby safe ground', tool: 'move_to', args: { x: p.x, y: p.y, z: p.z, range: 2, walkOnly: true } };
+        const risk = this.exploreRisk?.(p) || 0;
+        if (risk === 0) return action;
+        if (!fallback || risk < fallback.risk) fallback = { action, risk };
       }
     }
-    return null;
+    return fallback?.action || null;
   }
 
   async tick() {
     const bot = this.bot;
     if (!this.isLive(bot)) { this.interrupt(); return; }
-    if (this.taskManager.pendingModeHandoff && bot.entity?.onGround === false) return;
     const survival = evaluateSurvivalState(bot, this.config);
     const threats = urgentThreats(bot, survival);
+    if (threats.length && this.now() >= this.nextHuntStatus && this.config.safety.allowFoodHunting !== false &&
+        Object.values(bot.entities || {}).some(e => e?.position && Object.hasOwn(FOOD_DROPS, e.name) && bot.entity.position.distanceTo(e.position) <= 16)) {
+      this.noteHuntStatus(`Hunt deferred while a ${threats[0].name} is nearby.`);
+    }
     const hungry = (bot.food ?? 20) <= Math.max(16, this.config.safety.lowFoodThreshold ?? 14);
     const injured = (bot.health ?? 20) < 20 && (bot.food ?? 20) < 18;
     const danger = survival.shouldRetreat || threats.length > 0;
+    if (threats.length) this.resumeAfterThreat = this.now() + 3000;
+    if (bot.isSleeping) return;
     if (this.running) {
-      if (danger || (!this.urgent && (hungry || injured))) this.interrupt();
+      if (danger) {
+        this.interrupt();
+        if (threats.length && !this.survivalManager._emergencyRunning) return this.survivalManager.handleAttacked(bot, { proactive: true });
+      } else if (!this.urgent && (hungry || injured)) this.interrupt();
       return;
     }
-    if (this.survivalManager._emergencyRunning || bot._autoEating) return;
+    if (this.survivalManager._emergencyRunning || (bot._autoEating && !threats.length)) return;
     if (survival.shouldRetreat) return this.survivalManager.handleCriticalHealth(bot, survival);
     if (threats.length) return this.survivalManager.handleAttacked(bot, { attacker: bot.entities?.[threats[0].id], proactive: true });
     if (danger || bot.pvp?.target) return;
-    // The Markdown task owns gathering/cooking. Give it time to cook; local
-    // hunger rescue still takes over at four icons or low health.
-    if (bot._survivalStarterActive && this.taskManager.activeTask?.requestedBy === 'survival-starter' && (bot.food ?? 20) > 8 && (bot.health ?? 20) > 8) return;
+    if (this.taskManager.pendingModeHandoff && bot.entity?.onGround === false) return;
+    const counts = this.counts(bot);
+    if (!this.suspended && !bot._playerNavigationActive && !bot._followingPlayerName) {
+      const night = this.nightAction(bot, counts, { prepare: !hungry && !injured });
+      if (this.ready(night) && ((bot.food ?? 20) > 8 || !this.readyFoodCount(bot))) {
+        return this.run(bot, night, Boolean(this.taskManager.activeTask || this.pausedTaskId || night.tool === 'sleep_in_bed'));
+      }
+    }
     if (this.pausedTaskId && !hungry && !injured && !danger) {
+      if (this.now() < this.resumeAfterThreat) return;
       const id = this.pausedTaskId;
       this.pausedTaskId = null;
       this.taskManager.endEmergency(id, { safe: true });
     }
     const urgent = hungry || injured;
-    if (!urgent && (this.suspended || bot._playerNavigationActive || bot._followingPlayerName || this.taskManager.activeTask || this.taskManager.queue?.length || this.taskManager.processing)) return;
-    const counts = this.counts(bot);
+    const active = this.taskManager.activeTask;
     const mealTarget = this.config.safety.survivalCookedFoodReserve ?? 20;
     const meals = this.cookedFoodCount(bot);
-    if (meals < Math.ceil(mealTarget / 2)) this.restockingFood = true;
-    if (meals >= mealTarget) this.restockingFood = false;
+    const starter = active?.requestedBy === 'survival-starter';
+    const needsFoodBreak = active && !this.suspended && !this.pausedTaskId && !bot._playerNavigationActive && !bot._followingPlayerName &&
+      this.now() >= this.nextFoodBreak && (starter ? meals < mealTarget : (bot.food ?? 20) < 20 && this.readyFoodCount(bot) === 0);
+    if (!urgent && needsFoodBreak) {
+      const action = this.foodAction(bot, counts, { nearbyOnly: true });
+      // Only pause healthy work for an immediate food source. Let the existing
+      // hunger response handle exploration, station setup and fuel gathering.
+      if (this.ready(action) && ['hunt_food', 'smelt_item'].includes(action.tool)) {
+        this.nextFoodBreak = this.now() + 20000;
+        return this.run(bot, { ...action, foodBreak: true }, true);
+      }
+    }
+    if (!urgent && (this.suspended || bot._playerNavigationActive || bot._followingPlayerName || this.taskManager.activeTask || this.taskManager.queue?.length || this.taskManager.processing)) return;
+    const needsSupplies = meals < mealTarget || this.foodReserve(bot) < (this.config.safety.survivalFoodReserve ?? 24);
     const allowRaw = (bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8;
     let action;
     if (this.config.safety.autoEatEnabled !== false && (hungry || injured) && findBestFoodInInventory(bot, { allowRaw })) {
       action = { key: 'eat', label: 'Eat before hunger becomes dangerous', tool: 'eat_food', args: {} };
-    } else if (this.restockingFood || this.pendingCooking || this.foodReserve(bot) < (this.config.safety.survivalFoodReserve ?? 24)) {
+    } else if (needsSupplies || this.pendingCooking) {
       action = this.foodAction(bot, counts, { urgent });
     }
     if (!this.ready(action)) action = null;
@@ -312,8 +411,7 @@ class SurvivalRoutine {
       if (action?.tool === 'craft_item') return;
       action = null;
     }
-    const needsSupplies = urgent || this.restockingFood || this.foodReserve(bot) < (this.config.safety.survivalFoodReserve ?? 24);
-    if (!action && (needsSupplies || needsStarter) && !this.suspended) action = this.exploreAction(bot);
+    if (!action && (urgent || needsSupplies || needsStarter) && !this.suspended) action = this.exploreAction(bot);
     if (!action) return;
     return this.run(bot, action, urgent);
   }
@@ -329,7 +427,12 @@ class SurvivalRoutine {
         if (generation === this.commandGeneration) this.pausedTaskId = id;
       }
       // A slow aborted LLM/tool must finish before local world actions begin.
-      if (this.taskManager.activeTask || controller.signal.aborted || !this.isLive(bot)) return;
+      if (this.taskManager.activeTask || controller.signal.aborted || !this.isLive(bot)) {
+        if (this.taskManager.activeTask && !controller.signal.aborted && action.tool === 'hunt_food') {
+          this.noteHuntStatus(`${action.label} is waiting for the active task to pause.`);
+        }
+        return;
+      }
       if (action.tool === 'craft_item') {
         if (this.automaticCraftingPaused) return;
         if (/_(pickaxe|axe)$/.test(action.args.itemName) && (this.counts(bot)[action.args.itemName] || 0) > 0) return;
@@ -348,7 +451,7 @@ class SurvivalRoutine {
       const beforeCounts = JSON.stringify(beforeInventory);
       this.logger?.info?.(`[Survival] ${action.label}`);
       const context = { bot, memoryManager: this.memoryManager, abortSignal: controller.signal, waitForToolSettlement: true };
-      const deadline = setTimeout(() => controller.abort(), action.timeoutMs || 20000);
+      const deadline = setTimeout(() => controller.abort(), action.timeoutMs || (action.tool === 'hunt_food' ? 33000 : 20000));
       try {
         if (action.tool === 'smelt_item') this.pendingCooking = action.args;
         const result = await this.registry.executeTool(action.tool, action.args, context);
@@ -358,24 +461,32 @@ class SurvivalRoutine {
         if (action.tool === 'smelt_item' && (result.ok || result.errorCode === 'MISSING_SMELT_INPUT')) this.pendingCooking = null;
         const afterInventory = this.counts(bot);
         const craftedGain = action.tool === 'craft_item' ? (afterInventory[action.args.itemName] || 0) - (beforeInventory[action.args.itemName] || 0) : 0;
-        const changed = action.tool === 'craft_item' ? craftedGain > 0 : JSON.stringify(afterInventory) !== beforeCounts || this.foodReserve(bot) > beforeReserve || bot.food > beforeFood;
+        const changed = action.tool === 'craft_item' ? craftedGain > 0
+          : action.tool === 'sleep_in_bed' ? Boolean(result.wokeNormally || result.stillSleeping)
+          : JSON.stringify(afterInventory) !== beforeCounts || this.foodReserve(bot) > beforeReserve || bot.food > beforeFood;
         if (action.tool === 'craft_item') {
           const name = action.args.itemName;
           if (craftedGain > 0) this.craftingFaults.delete(name);
-          else if (result.ok || /^CRAFT_(OUTPUT|RESULT|SYNC)/.test(result.errorCode || '')) {
+          else if (result.ok || /^CRAFT_(OUTPUT|RESULT|SYNC)|^INVENTORY_BUSY$/.test(result.errorCode || '')) {
             const failures = (this.craftingFaults.get(name) || 0) + 1;
             this.craftingFaults.set(name, failures);
             if (failures >= 2) {
               this.automaticCraftingPaused = true;
-              this.logger?.warn?.(`[Survival] Automatic crafting paused: ${name} twice produced no verified output. Food/threat protection stays active; fix inventory synchronization before issuing a new command.`);
+              this.logger?.warn?.(`[Survival] Automatic crafting paused: ${name} twice produced no verified output (${result.errorCode || 'NO_OUTPUT'}). Food/threat protection stays active; fix inventory synchronization before issuing a new command.`);
             }
           }
         }
         if (action.tool === 'move_to') this.visited.add(action.key);
         // Successful tool text alone cannot establish that food/materials arrived.
         if (!result.ok || (action.tool !== 'move_to' && !changed)) {
-          this.failures.set(action.key, this.now() + 30000);
-          this.logger?.warn?.(`[Survival] ${action.label} failed (${result.errorCode || 'NO_VERIFIED_OUTPUT'}); retry deferred for 30 seconds. ${result.error || ''}`);
+          if (action.foodBreak) this.nextFoodBreak = this.now() + 3000;
+          const count = (this.failureCounts.get(action.key) || 0) + 1;
+          this.failureCounts.set(action.key, count);
+          const backoffMs = Math.min(300000, 30000 * Math.pow(2, count - 1));
+          this.failures.set(action.key, this.now() + backoffMs);
+          this.logger?.warn?.(`[Survival] ${action.label} failed (${result.errorCode || 'NO_VERIFIED_OUTPUT'}); retry deferred for ${Math.round(backoffMs / 1000)} seconds. ${result.error || ''}`);
+        } else {
+          this.failureCounts.delete(action.key);
         }
       } finally {
         clearTimeout(deadline);

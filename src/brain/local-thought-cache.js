@@ -3,6 +3,11 @@
 const crypto = require('crypto');
 const { getTaskStructureObjective } = require('../ai/objective');
 const { verifyTaskCompletion } = require('../planning/completion-verifier');
+const { isPortableWorkflow } = require('../memory/portable-workflow');
+const { parseGoalSpec } = require('../memory/voyager-learner');
+const { EVIDENCE_VERSION, evaluateReusableProcedure, observeProcedure, isPromotedProcedure } = require('../memory/reusable-procedure');
+const { retireUnverifiedSkills } = require('../memory/skill-cleanup');
+const { scopeFor } = require('../bot/runtime-context');
 
 const PICKAXE_TIERS = ['wooden', 'stone', 'iron', 'diamond', 'netherite'];
 
@@ -10,58 +15,6 @@ const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'please', 'now',
   'some', 'more', 'your', 'about', 'can', 'you', 'bot', 'just', 'get', 'then',
   'to', 'a', 'an', 'me', 'my', 'go', 'back',
-]);
-
-const VOLATILE_ARG_KEYS = new Set([
-  'x', 'y', 'z',
-  'minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ',
-  'originX', 'originY', 'originZ',
-  'centerX', 'centerY', 'centerZ',
-  'planId',
-]);
-
-// Coordinate-free gameplay tools safe for cached local thought replay.
-const REPLAYABLE_TOOLS = new Set([
-  'collect_blocks',
-  'mine_block',
-  'excavate_pattern',
-  'craft_item',
-  'smelt_item',
-  'equip_item',
-  'unequip_item',
-  'eat_food',
-  'sleep_in_bed',
-  'store_items',
-  'retrieve_items',
-  'return_to_base',
-  'follow_player',
-  'explore_area',
-  'attack_entity',
-  'hunt_food',
-  'go_to_surface',
-  'drop_items',
-]);
-
-const READ_ONLY_TOOLS = new Set([
-  'get_player_status',
-  'get_inventory',
-  'look_around',
-  'inspect_block',
-  'inspect_blocks',
-  'scan_structure',
-  'find_nearest_block',
-  'find_nearest_entity',
-  'get_nearby_players',
-  'recall_memory',
-  'stop_current_task',
-  'get_task_status',
-  'list_build_generators',
-  'inspect_build_area',
-  'plan_crafting_dependencies',
-  'list_schematics',
-  'inspect_schematic',
-  'find_flat_build_site',
-  'get_villager_trades',
 ]);
 
 const TARGET_SYNONYMS = {
@@ -228,46 +181,13 @@ function meetsPickaxeTier(requiredTier, actualTier) {
   return actIdx >= reqIdx;
 }
 
-function extractPortableSteps(task, intent) {
-  const history = Array.isArray(task?._toolHistory) ? task._toolHistory : [];
-  if (history.length === 0) return [];
-
-  const extracted = [];
-  for (const entry of history) {
-    if (!entry || entry.ok !== true) continue;
-    const toolName = String(entry.name || '').trim();
-    if (!toolName || READ_ONLY_TOOLS.has(toolName) || toolName === 'run_checklist') continue;
-    if (!REPLAYABLE_TOOLS.has(toolName)) {
-      // Non-replayable / coordinate-bound action found (e.g., move_to, place_block, edit_structure)
-      return [];
-    }
-
-    const rawArgs = entry.args && typeof entry.args === 'object' ? entry.args : {};
-    const args = {};
-    for (const [k, v] of Object.entries(rawArgs)) {
-      if (!VOLATILE_ARG_KEYS.has(k) && v !== undefined) {
-        args[k] = v;
-      }
-    }
-
-    let countArgKey = null;
-    if (intent.canParameterize && Number.isFinite(intent.count) && intent.count > 0) {
-      if (Number.isFinite(args.count) && Math.abs(args.count - intent.count) <= 2) {
-        countArgKey = 'count';
-      } else if (Number.isFinite(args.maxCount) && Math.abs(args.maxCount - intent.count) <= 2) {
-        countArgKey = 'maxCount';
-      }
-    }
-
-    extracted.push({
-      title: `${toolName.replace(/_/g, ' ')}${args.blockType || args.itemName ? ` (${args.blockType || args.itemName})` : ''}`,
-      tool: toolName,
-      args,
-      countArgKey,
-    });
-  }
-
-  return extracted.slice(0, 12);
+function extractPortableSteps(task, intent, verdict = evaluateReusableProcedure(task, parseGoalSpec(task.instruction))) {
+  if (!verdict.accepted) return [];
+  return verdict.steps.map(step => ({ ...step, title: step.tool,
+    // Scaling one independent operation is safe. Scaling every ingredient or
+    // intermediate recipe by the final goal count is not.
+    countArgKey: verdict.steps.length === 1 && intent.canParameterize &&
+      Number.isFinite(intent.count) && step.args.count === intent.count ? 'count' : null }));
 }
 
 /**
@@ -282,7 +202,8 @@ class LocalThoughtCache {
     this.config = config;
     this.logger = logger;
     this.now = now;
-    this.scope = `${config.minecraft?.host || 'local'}:${config.minecraft?.port || 25565}/${config.minecraft?.username || 'bot'}`;
+    this.scope = scopeFor(config);
+    if (this.isEnabled()) retireUnverifiedSkills(this.db, { apply: true });
   }
 
   isEnabled() {
@@ -292,6 +213,10 @@ class LocalThoughtCache {
   saveFromTask(task, { durationMs = 0 } = {}) {
     if (!this.isEnabled() || !task?.instruction) return null;
     if (task.status !== 'completed') return null;
+    const observedHarm = task.id ? this.db.prepare(`SELECT COALESCE(SUM(health_loss),0)+COALESCE(SUM(deaths),0) AS harm
+      FROM brain_experiences WHERE scope=? AND task_id=?`).get(this.scope, task.id)?.harm : 0;
+    if (observedHarm || task._deaths || task._experienceHealthLoss ||
+        ((task._startSnapshot?.health ?? 20) > (task._endSnapshot?.health ?? 20))) return null;
 
     const intent = parseThoughtIntent(task.instruction);
     if (!intent.cacheable || !intent.thoughtKey) return null;
@@ -299,26 +224,29 @@ class LocalThoughtCache {
     const verification = verifyTaskCompletion(task, { strictQuantity: true });
     if (!verification.verified) return null;
 
-    const steps = extractPortableSteps(task, intent);
+    const candidate = observeProcedure(this.db, this.scope, task, parseGoalSpec(task.instruction));
+    if (!candidate.accepted) return null;
+    const steps = extractPortableSteps(task, intent, candidate);
     if (steps.length === 0) return null;
 
     // Don't re-save when we merely replayed a local cache hit without new LLM thoughts
     if (task.progress?.localBrainUsed && task._toolHistory?.every((t) => t.ok)) {
-      return this.recordOutcome(intent.thoughtKey, { ok: true, durationMs });
+      const reinforced = this.recordOutcome(task.progress.localThoughtKey || intent.thoughtKey, { ok: true, durationMs, sourceScope: task.progress.localThoughtScope, taskId: task.id });
+      if (reinforced) return reinforced;
     }
+    if (!candidate.promoted) return null;
 
     const startInv = task._startSnapshot?.inventoryCounts || {};
     const startTier = getBestPickaxeTier(startInv);
     const preconditions = {
-      dimension: task._startSnapshot?.dimension || 'overworld',
-      gameMode: task._startSnapshot?.gameMode ?? task.progress?.executionContext?.gameMode ?? null,
+      evidenceVersion: EVIDENCE_VERSION,
+      procedureFingerprint: candidate.fingerprint,
+      portable: isPortableWorkflow(steps),
+      ...candidate.preconditions,
       ...(startTier ? { minPickaxeTier: startTier } : {}),
     };
 
-    const rawThoughts = Array.isArray(task._thoughts) ? task._thoughts.filter(Boolean) : [];
-    const thoughtSummary = rawThoughts.length > 0
-      ? rawThoughts.slice(-2).join(' | ').slice(0, 320)
-      : `Verified ${intent.kind} procedure: ${steps.map((s) => s.tool).join(' -> ')}`;
+    const thoughtSummary = `Verified ${intent.kind} procedure: ${steps.map((s) => s.tool).join(' -> ')}`;
 
     const nowIso = new Date(this.now()).toISOString();
     const existing = this.db
@@ -342,7 +270,7 @@ class LocalThoughtCache {
             avg_duration_ms, last_used_at, updated_at
           ) VALUES (
             @scope, @thought_key, @instruction_sample, @goal_kind, @target_item, @requested_count,
-            @thought_summary, @steps_json, @preconditions_json, 1, 0,
+            @thought_summary, @steps_json, @preconditions_json, @success_count, 0,
             @avg_duration_ms, @last_used_at, @updated_at
           )
           ON CONFLICT(scope, thought_key) DO UPDATE SET
@@ -351,7 +279,10 @@ class LocalThoughtCache {
             thought_summary = @thought_summary,
             steps_json = @steps_json,
             preconditions_json = @preconditions_json,
-            success_count = brain_thought_processes.success_count + 1,
+            success_count = CASE WHEN json_extract(brain_thought_processes.preconditions_json,'$.procedureFingerprint') =
+              json_extract(@preconditions_json,'$.procedureFingerprint') THEN MAX(brain_thought_processes.success_count,@success_count) ELSE @success_count END,
+            fail_count = CASE WHEN json_extract(brain_thought_processes.preconditions_json,'$.procedureFingerprint') =
+              json_extract(@preconditions_json,'$.procedureFingerprint') THEN brain_thought_processes.fail_count ELSE 0 END,
             avg_duration_ms = @avg_duration_ms,
             last_used_at = @last_used_at,
             updated_at = @updated_at
@@ -366,6 +297,7 @@ class LocalThoughtCache {
           thought_summary: thoughtSummary,
           steps_json: JSON.stringify(steps),
           preconditions_json: JSON.stringify(preconditions),
+          success_count: candidate.successCount,
           avg_duration_ms: avgDuration,
           last_used_at: nowIso,
           updated_at: nowIso,
@@ -388,13 +320,18 @@ class LocalThoughtCache {
     };
   }
 
-  recordOutcome(thoughtKey, { ok, durationMs = 0 } = {}) {
+  recordOutcome(thoughtKey, { ok, durationMs = 0, sourceScope = this.scope, taskId } = {}) {
     if (!this.isEnabled() || !thoughtKey) return null;
     const nowIso = new Date(this.now()).toISOString();
     const existing = this.db
       .prepare('SELECT * FROM brain_thought_processes WHERE scope = ? AND thought_key = ?')
-      .get(this.scope, thoughtKey);
+      .get(sourceScope, thoughtKey);
     if (!existing) return null;
+    if (!isPromotedProcedure(this.db, sourceScope, JSON.parse(existing.preconditions_json), JSON.parse(existing.steps_json))) return null;
+    if (!taskId) return null;
+    const recorded = this.db.prepare('INSERT OR IGNORE INTO reusable_replays(scope,task_id,thought_key,ok) VALUES (?,?,?,?)')
+      .run(sourceScope, taskId, thoughtKey, ok ? 1 : 0).changes;
+    if (!recorded) return existing;
 
     if (ok) {
       const total = (existing.success_count || 0) + 1;
@@ -407,7 +344,7 @@ class LocalThoughtCache {
           SET success_count = success_count + 1, avg_duration_ms = ?, last_used_at = ?, updated_at = ?
           WHERE scope = ? AND thought_key = ?
         `)
-        .run(avgDuration, nowIso, nowIso, this.scope, thoughtKey);
+        .run(avgDuration, nowIso, nowIso, sourceScope, thoughtKey);
     } else {
       this.db
         .prepare(`
@@ -415,11 +352,11 @@ class LocalThoughtCache {
           SET fail_count = fail_count + 1, updated_at = ?
           WHERE scope = ? AND thought_key = ?
         `)
-        .run(nowIso, this.scope, thoughtKey);
+        .run(nowIso, sourceScope, thoughtKey);
     }
     return this.db
       .prepare('SELECT * FROM brain_thought_processes WHERE scope = ? AND thought_key = ?')
-      .get(this.scope, thoughtKey);
+      .get(sourceScope, thoughtKey);
   }
 
   _buildFastThought(intent, { requestedBy } = {}) {
@@ -484,6 +421,21 @@ class LocalThoughtCache {
       let row = this.db
         .prepare('SELECT * FROM brain_thought_processes WHERE scope = ? AND thought_key = ?')
         .get(this.scope, intent.thoughtKey);
+      if (!row) {
+        const rawMode = stateSnapshot?.gameMode;
+        const mode = typeof rawMode === 'number' ? ['survival', 'creative', 'adventure', 'spectator'][rawMode] : rawMode;
+        row = this.db.prepare(`SELECT * FROM brain_thought_processes WHERE thought_key=?
+        AND json_extract(preconditions_json,'$.evidenceVersion')>=2 AND json_extract(preconditions_json,'$.portable')=1
+        AND json_extract(preconditions_json,'$.gameMode')=?
+        AND (json_extract(preconditions_json,'$.dimension') IS NULL OR json_extract(preconditions_json,'$.dimension')=?)
+        AND success_count>=2 AND fail_count<2 ORDER BY success_count DESC LIMIT 20`)
+          .all(intent.thoughtKey, mode || null, stateSnapshot?.dimension || 'overworld')
+          .find(candidate => {
+            const pre = JSON.parse(candidate.preconditions_json || '{}');
+            return !pre.retiredByAudit && meetsPickaxeTier(pre.minPickaxeTier, getBestPickaxeTier(stateSnapshot?.inventoryCounts || {})) &&
+              isPortableWorkflow(JSON.parse(candidate.steps_json || '[]'));
+          }) || null;
+      }
 
       // Token fallback match only for exact-kind non-parameterized entries or matching target
       if (!row && intent.tokens.length >= 2) {
@@ -512,7 +464,7 @@ class LocalThoughtCache {
       if (row) {
         const failCount = row.fail_count || 0;
         const successCount = row.success_count || 0;
-        const reliable = failCount < 2 || successCount >= failCount * 3;
+        const reliable = failCount < 2 && successCount >= 2;
         const preconditions = JSON.parse(row.preconditions_json || '{}');
         const actualDim = stateSnapshot?.dimension || 'overworld';
         const actualTier = getBestPickaxeTier(stateSnapshot?.inventoryCounts || {});
@@ -522,26 +474,32 @@ class LocalThoughtCache {
         const normalizeMode = mode => typeof mode === 'number' ? ['survival', 'creative', 'adventure', 'spectator'][mode] : mode;
         const modeOk = normalizeMode(preconditions.gameMode ?? null) === normalizeMode(actualMode);
 
-        if (reliable && dimOk && tierOk && modeOk) {
+        if (reliable && dimOk && tierOk && modeOk && !preconditions.retiredByAudit) {
           const parsedSteps = JSON.parse(row.steps_json || '[]');
-          if (Array.isArray(parsedSteps) && parsedSteps.length > 0) {
+          if (isPromotedProcedure(this.db, row.scope, preconditions, parsedSteps)) {
+            // Multi-step recipes keep their proven quantities. They are not
+            // generic count-scalable macros.
+            if (intent.count && intent.count !== row.requested_count && !parsedSteps.some(step => step.countArgKey === 'count')) return this._buildFastThought(intent, { requestedBy });
             const adaptedSteps = parsedSteps.map((step) => {
               const args = { ...(step.args || {}) };
               if (step.countArgKey && Number.isFinite(intent.count) && intent.count > 0) {
                 args[step.countArgKey] = intent.count;
               }
               return {
-                title: step.title || step.tool,
+                title: row.scope !== this.scope ? step.tool : step.title || step.tool,
                 tool: step.tool,
                 args,
               };
             });
             return {
               source: 'cached_thought_process',
+              sourceScope: row.scope,
+              procedureFingerprint: preconditions.procedureFingerprint,
+              shared: row.scope !== this.scope,
               thoughtKey: row.thought_key,
               goalKind: row.goal_kind,
               targetItem: row.target_item,
-              thoughtSummary: row.thought_summary,
+              thoughtSummary: row.scope !== this.scope ? `Shared verified ${row.goal_kind} procedure; resolve positions and resources in the current world.` : row.thought_summary,
               successCount,
               failCount,
               avgDurationMs: row.avg_duration_ms || 0,

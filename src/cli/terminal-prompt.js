@@ -163,12 +163,11 @@ class TerminalPrompt {
     });
 
     bind(this.taskManager, 'bot_thought', (entry) => {
+      if (entry.kind === 'playbook') return;
       const tag =
         entry.kind === 'skill'
           ? 'SKILL'
-          : entry.kind === 'playbook'
-            ? 'PLAYBOOK'
-            : entry.kind === 'decision'
+          : entry.kind === 'decision'
               ? 'PLAN'
               : 'THOUGHT';
       this.printLine(`[${tag}] ${entry.thought}`);
@@ -179,7 +178,7 @@ class TerminalPrompt {
       this.printLine(`[LEARNED][${entry.category}]${suffix} ${entry.text}`);
     });
     bind(this.experienceBrain, 'experience', (entry) => {
-      if (entry.kind === 'workflow') return;
+      if (entry.kind === 'workflow' || entry.kind === 'observation') return;
       this.printLine(`[BRAIN] ${entry.tool}: reward ${entry.reward >= 0 ? '+' : ''}${entry.reward}` +
         `${entry.diamonds ? ` | earned diamonds +${entry.diamonds}` : ''}${entry.healthLost ? ` | HP lost ${entry.healthLost}` : ''}${entry.deaths ? ' | DEATH' : ''}`);
     });
@@ -241,6 +240,7 @@ class TerminalPrompt {
           '  /learnings          Show saved survival & shortcut lessons from learnings.md',
           '  /brain [curve|skills|voyager|survival|creative] Show experience stats, learning curve, Q-skills, or Voyager skills',
           '  /curriculum         Show Voyager progression milestones and next suggested task',
+          '  /journal [date]     Show daily work journal (optional YYYY-MM-DD date)',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
           '  /provider [name]    Show or switch active API provider (openrouter | nous)',
           '  /model [id]         Show or switch the exact active model ID',
@@ -251,6 +251,22 @@ class TerminalPrompt {
         ].join('\n')
       );
       return { handled: true, command: 'help' };
+    }
+
+    if (/^\/journal(?:\s|$)/i.test(line)) {
+      const brain = this.experienceBrain;
+      if (!brain?.enabled || !brain.journal?.enabled) this.printLine('Daily journal is disabled.');
+      else {
+        try {
+          const requestedDay = line.replace(/^\/journal\s*/i, '').trim();
+          const journal = brain.journal.getDay(brain.scope, requestedDay || undefined);
+          this.printLine(`Daily journal ${journal.day}: ${journal.entries.length} task(s).`);
+          for (const entry of journal.entries.slice(-5)) this.printLine(`  - [${entry.outcome}] ${entry.instruction} | skill: ${entry.skillUpdate.status}`);
+          if (journal.filePath) this.printLine(`Journal file: ${journal.filePath}`);
+          if (!journal.entries.length) this.printLine('No work recorded for this date yet.');
+        } catch (error) { this.printLine(error.message); }
+      }
+      return { handled: true, command: 'journal' };
     }
 
     if (/^\/brain(?:\s|$)/i.test(line)) {
@@ -278,10 +294,12 @@ class TerminalPrompt {
           this.printLine(`  - ${vs.name} v${vs.version} [critic=${vs.criticScore}, ok=${vs.successCount}, fail=${vs.failCount}]: ${vs.steps.map((st) => st.tool).join(' -> ')}`);
         }
         if (!vSkills.length) this.printLine('No verified Voyager skills recorded yet.');
+        this.printLine(`Candidates awaiting a second verified episode: ${vStats.pendingCandidates || 0}`);
       } else {
         const modeArg = ['survival', 'creative', 'adventure', 'spectator'].includes(arg) ? arg : null;
         const s = brain.getStats(modeArg);
         this.printLine(`Experience brain${modeArg ? ` (${modeArg})` : ''}: SQLite + observational Q-learning (CPU) | events ${s.events} | actions ${s.actions} | verified safe progress ${s.safe_actions}`);
+        if (s.feedback) this.printLine(`Learning feedback: zero-model verified replays=${s.feedback.zeroModelReplays} | shared replays=${s.feedback.sharedReplays} | repeated failures blocked=${s.feedback.retryBlocks} | false output claims rejected=${s.feedback.rejectedOutputClaims} | historical claims audited=${s.feedback.auditedClaims}`);
         this.printLine(`Reward ${s.total_reward.toFixed(1)} | diamonds earned ${s.diamonds} | HP lost ${s.health_lost} | deaths ${s.deaths}`);
         if (!modeArg) {
           const surv = brain.getStats('survival');
@@ -407,7 +425,7 @@ class TerminalPrompt {
     if (lower === '/thoughts' || lower === '/thought' || lower === '/thinking' || lower === 'thoughts') {
       const thoughts =
         typeof this.taskManager?.getRecentThoughts === 'function'
-          ? this.taskManager.getRecentThoughts(15)
+          ? this.taskManager.getRecentThoughts(15).filter(entry => entry.kind !== 'playbook')
           : [];
       if (thoughts.length === 0) {
         this.printLine('No thoughts recorded yet. Give the bot an instruction to see live thoughts.');
@@ -418,9 +436,7 @@ class TerminalPrompt {
           const tag =
             t.kind === 'skill'
               ? 'SKILL'
-              : t.kind === 'playbook'
-                ? 'PLAYBOOK'
-                : t.kind === 'decision'
+              : t.kind === 'decision'
                   ? 'PLAN'
                   : 'THOUGHT';
           this.printLine(`  [${timeStr}][${tag}] ${t.thought}`);
@@ -483,7 +499,7 @@ class TerminalPrompt {
       } else if (!this.autoLearner) {
         this.printLine('AutoLearner is not enabled.');
       } else {
-        this.autoLearner.recordLesson({ category: 'notes', text: note });
+        this.autoLearner.recordLesson({ category: 'notes', text: note, origin: 'user' });
         this.printLine(`Saved to playbook (${this.autoLearner.mdPath}): "${note}"`);
       }
       return { handled: true, command: 'learn' };

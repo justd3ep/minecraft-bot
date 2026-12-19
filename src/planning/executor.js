@@ -11,6 +11,7 @@ const { assertTaskContext, liveContext } = require('../bot/runtime-context');
 function summarizeToolResult(result) {
   if (!result || typeof result !== 'object') return null;
   const pickKeys = [
+    'learning', 'craftedGain', 'craftedItem', 'smeltedCount', 'outputItem', 'minedCount', 'collectedGain', 'blockType',
     'collected',
     'crafted',
     'smelted',
@@ -182,6 +183,7 @@ class TaskExecutor {
           summary: summarizeToolResult(result),
         });
         if (task._toolHistory.length > 25) {
+          task._toolHistoryTruncated = true;
           task._toolHistory.shift();
         }
         if (this.planner?.autoLearner) {

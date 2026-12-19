@@ -97,6 +97,8 @@ function parseSkillMarkdown(raw, fallbackId) {
         meta.name = parseScalar(val);
       } else if (key === 'description' && val) {
         meta.description = parseScalar(val);
+      } else if (key === 'milestones') {
+        meta.milestones = parseListValue(val);
       } else if (key === 'triggers' || key === 'keywords' || key === 'tags') {
         if (!val) {
           currentListKey = 'triggers';
@@ -133,6 +135,7 @@ function parseSkillMarkdown(raw, fallbackId) {
     always: meta.always,
     enabled: meta.enabled,
     priority: meta.priority,
+    ...(meta.milestones?.length ? { milestones: meta.milestones } : {}),
     body,
   };
 }

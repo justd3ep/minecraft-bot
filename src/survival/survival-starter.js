@@ -4,13 +4,49 @@ const { normalizeGameMode } = require('../utils/game-mode');
 
 const SOURCE = 'survival-starter';
 const SKILL_ID = 'early-survival';
-const INSTRUCTION = 'Run the survival progression using the early-survival skill: gather available wood, craft stone tools and a shovel, mine coal and iron, smelt iron into ingots, craft iron pickaxe and axe, equip full iron armour, and cook food. Work through unmet milestones from live inventory; keep better gear. Verify all four worn iron-or-better armour pieces, iron-or-better pickaxe/axe, stone-or-better shovel and at least 20 cooked food items before diamond mining. Use axe for trees and mobs, pickaxe for ores/stone, shovel for dirt/sand/gravel. Stop after verified diamond collection, retaining gear and food.';
+const INSTRUCTION = 'Run the early-survival walkthrough from live inventory and keep better gear. Gather wood, prepare a bed or shelter at dusk, craft stone tools and a shovel, and secure a furnace before smelting iron. Hunt and cook food. Use the walkthrough when no animals are reachable. Verify all four worn iron-or-better armour pieces, iron-or-better pickaxe/axe, stone-or-better shovel and at least 20 cooked food items before diamond mining. Stop after verified diamond collection.';
 
 function serverMode(bot) {
   const raw = bot?.game?.gameMode;
   // A missing/unknown packet must not be interpreted as Survival by default.
   if (!['survival', 'creative', 'adventure', 'spectator', '0', '1', '2', '3', 0, 1, 2, 3].includes(raw)) return null;
   return normalizeGameMode(raw);
+}
+
+// IDs come from the numbered objectives in the starter skill. Re-evaluate
+// gear every cycle: a respawn may keep the entire kit or lose just one item.
+function focusStarterPlan(task, state) {
+  if (task.requestedBy !== SOURCE || !state?.inventoryCounts || !task.plan?.every(step => step.milestone)) return;
+  const counts = state.inventoryCounts;
+  const equipped = state.equipped || {};
+  const has = pattern => Object.keys(counts).some(name => counts[name] > 0 && pattern.test(name));
+  const pick = has(/_pickaxe$/);
+  const stoneTools = ['pickaxe', 'axe', 'shovel'].every(tool => has(new RegExp(`^(stone|iron|diamond|netherite)_${tool}$`)));
+  const ironTools = ['pickaxe', 'axe'].filter(tool => !has(new RegExp(`^(iron|diamond|netherite)_${tool}$`)));
+  const armour = { head: ['helmet', 5], torso: ['chestplate', 8], legs: ['leggings', 7], feet: ['boots', 4] };
+  let ironNeeded = ironTools.length * 3;
+  let dressed = true;
+  for (const [slot, [piece, cost]] of Object.entries(armour)) {
+    const pattern = new RegExp(`^(iron|diamond|netherite)_${piece}$`);
+    if (pattern.test(equipped[slot])) continue;
+    dressed = false;
+    if (!has(pattern)) ironNeeded += cost;
+  }
+  const ironKit = dressed && !ironTools.length;
+  const meals = Object.entries(counts).reduce((sum, [name, amount]) => sum + (/^cooked_|^baked_potato$/.test(name) ? amount : 0), 0);
+  const stocked = meals >= 20;
+  const furnace = Boolean(counts.furnace || state.nearbyBlocks?.furnace);
+  const bed = has(/_bed$/);
+  const enoughIron = (counts.iron_ingot || 0) >= ironNeeded;
+  const ore = (counts.raw_iron || 0) + (counts.iron_ingot || 0) >= ironNeeded;
+  const met = { wood: pick, stone: stoneTools, bed, furnace, meals: stocked, ore, smelt: enoughIron,
+    equip: ironKit, provisions: ironKit && stoneTools && stocked };
+  const order = ['wood', ...(!state.isDay && !bed ? ['bed'] : []), 'stone',
+    ...(!stocked || !enoughIron ? ['furnace'] : []), 'meals', 'ore', 'smelt', 'equip', 'provisions', 'diamond'];
+  const next = order.find(id => !met[id] && task.plan.some(step => step.milestone === id));
+  if (!next) return;
+  task.currentStep = task.plan.findIndex(step => step.milestone === next);
+  for (const step of task.plan) step.status = step.milestone === next ? 'in_progress' : met[step.milestone] ? 'done' : 'pending';
 }
 
 /** Start a skill-driven objective on spawn without running competing planners. */
@@ -37,6 +73,7 @@ class SurvivalStarter {
     };
     this.onDeath = () => { this.dead = true; this.cancelStarter('Starter interrupted by death.'); };
     this.onSpawn = () => {
+      if (!this.dead) { this.schedule(); return; }
       this.dead = false;
       this.mode = serverMode(bot);
       this.waitingReconnectMode = false;
@@ -132,4 +169,4 @@ class SurvivalStarter {
   }
 }
 
-module.exports = { SurvivalStarter, serverMode };
+module.exports = { SurvivalStarter, serverMode, focusStarterPlan };

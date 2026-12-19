@@ -1,20 +1,61 @@
 'use strict';
 
-const { evaluateSurvivalState } = require('../utils/safety');
+const { checkCombatPermission, evaluateSurvivalState } = require('../utils/safety');
 const { isNonSurvivalMode } = require('../utils/creative');
 const { findBestFoodInInventory } = require('../bot/events');
 const { equipBestWeaponAndShield } = require('../tools/combat');
 const { acquireMovement, releaseMovement } = require('../planning/movement-arbiter');
-const { urgentThreats, RANGED_MOBS, escapeCandidates } = require('./threats');
+const { urgentThreats, RANGED_MOBS, escapeCandidates, nearbyEscapeStep, visibleThreat } = require('./threats');
 const { quickEscapeStep } = require('./escape');
 const { stopPathfinder } = require('../bot/plugins');
+
+async function defendInPlace(bot, threats, gear, config, signal) {
+  if (signal.aborted || (bot.health ?? 20) <= 0) return null;
+  const canGuard = gear.equippedShield && typeof bot.activateItem === 'function';
+  if (!canGuard && (!config.safety.autoDefendEnabled || typeof bot.attack !== 'function')) return null;
+  const inReach = enemy => bot.entity.position.distanceTo(enemy.position) <= 2.8 && visibleThreat(bot, enemy);
+  let enemy;
+  for (const threat of threats) {
+    const target = bot.entities?.[threat.id];
+    if (!target?.position || target.isValid === false) continue;
+    if (!canGuard && (threat.name === 'creeper' || !checkCombatPermission(target, config).allowed || !inReach(target))) continue;
+    enemy = target;
+    break;
+  }
+  if (!enemy) return null;
+  await bot.lookAt?.(enemy.position.offset(0, (enemy.height || 1.8) * 0.75, 0), true);
+  if (signal.aborted || (bot.health ?? 20) <= 0 || enemy.isValid === false) return null;
+  if (!canGuard) {
+    if (!inReach(enemy)) return null;
+    await bot.attack(enemy);
+    return 'defend_in_place';
+  }
+
+  bot.activateItem(true);
+  try {
+    await new Promise(resolve => {
+      const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve(); };
+      const timer = setTimeout(finish, 1400);
+      signal.addEventListener('abort', finish, { once: true });
+      if (signal.aborted) finish();
+    });
+  } finally {
+    bot.deactivateItem?.();
+  }
+  return 'guard_in_place';
+}
+
+function escapeStateKey(bot, threats) {
+  const locations = threats.map(h => `${h.id}:${Math.floor(h.position.x)},${Math.floor(h.position.y)},${Math.floor(h.position.z)}`).sort();
+  return `${bot.game?.dimension}:${bot.entity.position.floored()}:${locations.join('|')}`;
+}
 
 /**
  * Dedicated critical-health & survival manager:
  * - Flees from hostile threats when health drops below CRITICAL_HEALTH_THRESHOLD
  * - Eats food immediately if available in inventory
  * - If health/hunger is low and inventory has NO food, moves out safely to hunt
- *   nearby food mobs (sheep, cow, pig, chicken, rabbit, goat) using weapons or
+ *   nearby free-roaming food animals using weapons or
  *   crafted tools, picks up meat, and eats so natural health regeneration kicks in
  * - Self-defends with weapons/crafted tools when attacked (if not at critical HP)
  */
@@ -58,18 +99,23 @@ class SurvivalManager {
       const taskPaused = this.taskManager?.beginEmergency?.();
       acquireMovement(bot, 'survival', 100);
       let firstStep;
-      // A creeper's fuse is shorter than a slow task's cancellation timeout.
-      // Start a checked escape step as soon as cancellation has been requested.
-      if (immediate.some(h => h.name === 'creeper')) {
+      // Request task cancellation and start moving as soon as a threat is
+      // close enough to hit before a slow task has finished cancelling.
+      const immediateDanger = h => h.id === attackerId || h.name === 'creeper' || h.distance <= 8;
+      if (immediate.some(immediateDanger)) {
         bot.pvp?.forceStop();
         stopPathfinder(bot);
         firstStep = (async () => {
+          const visited = new Set();
           for (let n = 0; n < 4 && !controller.signal.aborted; n++) {
             const state = evaluateSurvivalState(bot, this.config);
-            if (!urgentThreats(bot, state).some(h => h.name === 'creeper')) break;
-            const route = escapeCandidates(bot, state.nearbyHostiles.filter(h => h.name !== 'enderman'), 4).find(c => c.direct);
-            if (!route) break;
-            await quickEscapeStep(bot, route.point, controller.signal);
+            const threats = urgentThreats(bot, state, { attackerId });
+            if (!threats.some(immediateDanger)) break;
+            visited.add(bot.entity.position.floored().toString());
+            const route = escapeCandidates(bot, threats, 4).find(c => c.direct && !visited.has(c.point.floored().toString())) ||
+              nearbyEscapeStep(bot, threats, key => visited.has(key));
+            if (!route?.direct) break;
+            if (await quickEscapeStep(bot, route.point, controller.signal) < 0.2) break;
           }
         })().catch(() => {});
       }
@@ -83,7 +129,7 @@ class SurvivalManager {
       const hasImmediateHostiles = threats.length > 0;
 
       if (this.logger) {
-        this.logger.warn(
+        this.logger.debug?.(
           `SurvivalManager handling survival needs (health=${survival.health}/20, food=${survival.food}/20, hostilesNearby=${hasImmediateHostiles}).`
         );
       }
@@ -102,7 +148,8 @@ class SurvivalManager {
       const armed = /_(sword|axe)$|^(trident|mace)$/.test(gear.equippedWeapon || '');
       const canDefend = target && target.name !== 'creeper' && threats.length === 1 &&
         this.config.safety.autoDefendEnabled && this.config.safety.allowHostileCombat &&
-        (bot.health ?? 20) > Math.max(10, this.config.safety.lowHealthThreshold) && armed &&
+        (bot.health ?? 20) > Math.max(10, this.config.safety.lowHealthThreshold) && (bot.food ?? 20) > 8 && armed &&
+        (RANGED_MOBS.has(target.name) || target.distance <= 8) &&
         (!RANGED_MOBS.has(target.name) || gear.equippedShield || target.distance <= 8);
       if (canDefend) {
         responseResult = await this.registry.executeTool('attack_entity', { entityId: target.id },
@@ -111,13 +158,28 @@ class SurvivalManager {
       if (controller.signal.aborted) return { ok: false, reason: 'cancelled' };
       const remaining = urgentThreats(bot, evaluateSurvivalState(bot, this.config), { attackerId });
       if (remaining.length) {
-        responseResult = await this.registry.executeTool(
-          'flee',
-          { distance: 24, preferBase: false },
-          { bot, memoryManager: this.memoryManager, abortSignal: controller.signal }
-        );
-        if (!responseResult.ok) return { ok: false, action: 'escape_failed', responseResult };
-        if (urgentThreats(bot, evaluateSurvivalState(bot, this.config), { attackerId }).length) {
+        const key = escapeStateKey(bot, remaining);
+        const blocked = this._blockedEscape;
+        if (blocked?.bot === bot && blocked.entity === bot.entity && blocked.key === key && blocked.until > Date.now()) {
+          responseResult = blocked.result;
+        } else {
+          responseResult = await this.registry.executeTool(
+            'flee',
+            { distance: 24, preferBase: false, ...(attackerId === undefined ? {} : { attackerId }) },
+            { bot, memoryManager: this.memoryManager, abortSignal: controller.signal }
+          );
+          this._blockedEscape = responseResult.errorCode === 'ESCAPE_UNVERIFIED' && responseResult.distanceMoved < 0.75
+            ? { bot, entity: bot.entity, key, until: Date.now() + 2500, result: responseResult } : null;
+        }
+        const afterFlee = urgentThreats(bot, evaluateSurvivalState(bot, this.config), { attackerId });
+        const hasEatingWindow = (bot.food ?? 20) <= 8 && responseResult.distanceMoved >= 4 && afterFlee.length > 0 &&
+          afterFlee.every(h => !RANGED_MOBS.has(h.name) && h.name !== 'creeper' && h.id !== attackerId && h.distance >= 12) &&
+          Boolean(findBestFoodInInventory(bot));
+        if (!responseResult.ok && !hasEatingWindow && afterFlee.length) {
+          const action = await defendInPlace(bot, afterFlee, gear, this.config, controller.signal).catch(() => null);
+          return { ok: false, action: action || 'escape_failed', responseResult };
+        }
+        if (afterFlee.length && !hasEatingWindow) {
           return { ok: false, action: 'still_threatened', responseResult };
         }
       }
@@ -157,7 +219,7 @@ class SurvivalManager {
       ) {
         this._lastHuntAt = now;
         if (this.logger) {
-          this.logger.info('No food in inventory while low health — hunting nearby food mobs (sheep/cow/pig/goat)...');
+          this.logger.info('No food in inventory while low health. Hunting nearby free-roaming food animals.');
         }
         const huntRes = await this.registry.executeTool(
           'hunt_food',
@@ -189,8 +251,12 @@ class SurvivalManager {
       this._emergencyRunning = false;
       this._emergencyController = null;
       const current = !this.routine || generation === this.routine.commandGeneration;
-      if (current && !safe && interruptedTask && this.routine) this.routine.pausedTaskId ||= interruptedTask;
-      if (current && !controller.signal.aborted) this.taskManager?.endEmergency?.(interruptedTask, { safe });
+      if (current && interruptedTask && this.routine && (immediate.length || !safe)) {
+        this.routine.pausedTaskId ||= interruptedTask;
+        if (immediate.length) this.routine.resumeAfterThreat = this.routine.now() + 3000;
+      } else if (current && !controller.signal.aborted) {
+        this.taskManager?.endEmergency?.(interruptedTask, { safe });
+      }
       this.taskManager?._processNext?.();
     }
   }
@@ -202,7 +268,10 @@ class SurvivalManager {
     if (!bot || !bot.entity || !this.config.safety.autoDefendEnabled) return;
     if (isNonSurvivalMode(bot)) return { ok: true, skipped: true, reason: 'creative_mode' };
     if (this._emergencyRunning) return { ok: false, reason: 'busy' };
-    return this.handleCriticalHealth(bot, null, { attackerId: proactive ? undefined : attacker?.id });
+    const attackerId = proactive ? undefined : attacker?.id;
+    const survival = evaluateSurvivalState(bot, this.config);
+    if (!survival.shouldRetreat && !urgentThreats(bot, survival, { attackerId }).length) return { ok: false, reason: 'no_immediate_threat' };
+    return this.handleCriticalHealth(bot, survival, { attackerId });
   }
 }
 

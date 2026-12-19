@@ -81,7 +81,8 @@ function attachFollowMonitor(bot, player, distance, config, { memoryManager = nu
   };
 
   const onPathUpdate = (res) => {
-    if (res?.status === 'noPath' || res?.status === 'partial' || res?.status === 'timeout') {
+    // 'partial' fires repeatedly during normal A* slicing; only recover on real failures.
+    if (res?.status === 'noPath' || res?.status === 'timeout') {
       void tryRecoverContinuousFollow(res.status);
     }
   };
@@ -181,8 +182,21 @@ async function tryOpenAdjacentClosedDoor(bot, activatedDoors) {
   return false;
 }
 
-async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal, owner = 'navigation', priority = 50 } = {}) {
-  return runWithMovementLock(bot, owner, priority, () => _navigateWithRecoveryInner(bot, goal, { timeoutMs, abortSignal }));
+async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal, owner = 'navigation', priority = 50, walkOnly = false } = {}) {
+  return runWithMovementLock(bot, owner, priority, async () => {
+    const original = bot.pathfinder.movements;
+    if (!walkOnly || !original) return _navigateWithRecoveryInner(bot, goal, { timeoutMs, abortSignal });
+
+    const walking = Object.assign(Object.create(original), {
+      canDig: false, allow1by1towers: false, scafoldingBlocks: [], allowParkour: false, maxDropDown: 1,
+    });
+    bot.pathfinder.setMovements(walking);
+    try {
+      return await _navigateWithRecoveryInner(bot, goal, { timeoutMs, abortSignal });
+    } finally {
+      if (bot.pathfinder.movements === walking) bot.pathfinder.setMovements(original);
+    }
+  });
 }
 
 async function _navigateWithRecoveryInner(bot, goal, { timeoutMs = 35000, abortSignal } = {}) {
@@ -194,10 +208,12 @@ async function _navigateWithRecoveryInner(bot, goal, { timeoutMs = 35000, abortS
     let finished = false;
     let timer = null;
     let stuckTimer = null;
+    let jumpReleaseTimer = null;
 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
       if (stuckTimer) clearInterval(stuckTimer);
+      if (jumpReleaseTimer) clearTimeout(jumpReleaseTimer);
       bot.removeListener?.('goal_reached', onGoalReached);
       bot.removeListener?.('path_update', onPathUpdate);
       if (typeof bot.setControlState === 'function') {
@@ -250,15 +266,23 @@ async function _navigateWithRecoveryInner(bot, goal, { timeoutMs = 35000, abortS
       const moved = bot.entity.position.distanceTo(lastPos);
       lastPos = bot.entity.position.clone();
       const isMoving = typeof bot.pathfinder?.isMoving === 'function' ? bot.pathfinder.isMoving() : false;
-      if (moved < 0.35 && isMoving) {
+      const isWorking = (typeof bot.pathfinder?.isMining === 'function' && bot.pathfinder.isMining()) ||
+        (typeof bot.pathfinder?.isBuilding === 'function' && bot.pathfinder.isBuilding());
+      if (moved < 0.35 && isMoving && !isWorking) {
         stuckChecks += 1;
         if (stuckChecks === 1) {
           void tryOpenAdjacentClosedDoor(bot, activatedDoors);
         } else if (stuckChecks === 2) {
           void tryOpenAdjacentClosedDoor(bot, activatedDoors);
           // Gentle jump nudge to clear 1-block lips/slabs
-          bot.setControlState('jump', true);
-          setTimeout(() => bot.setControlState('jump', false), 300);
+          if (typeof bot.setControlState === 'function') {
+            bot.setControlState('jump', true);
+            if (jumpReleaseTimer) clearTimeout(jumpReleaseTimer);
+            jumpReleaseTimer = setTimeout(() => {
+              jumpReleaseTimer = null;
+              if (!finished) bot.setControlState('jump', false);
+            }, 300);
+          }
         } else if (stuckChecks >= 4) {
           fail('BOT_STUCK', 'Bot made no movement progress for 12 seconds and appears stuck.');
         }
@@ -398,7 +422,7 @@ async function travelToPosition(bot, target, { arriveRange = 3, config = {}, mem
           abortSignal,
         });
       } catch (err) {
-        if (!escapeUsed && ['NO_PATH', 'BOT_STUCK'].includes(err.code) && !abortSignal?.aborted) {
+        if (!escapeUsed && ['NO_PATH', 'BOT_STUCK', 'PATH_SEARCH_TIMEOUT'].includes(err.code) && !abortSignal?.aborted) {
           escapeUsed = true;
           const res = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
           if (res?.escaped) {
@@ -444,7 +468,7 @@ async function travelToPosition(bot, target, { arriveRange = 3, config = {}, mem
         if (err.code === 'CANCELLED') throw err;
       }
     }
-    if (!moved && !escapeUsed && lastErr && ['NO_PATH', 'BOT_STUCK'].includes(lastErr.code) && !abortSignal?.aborted) {
+    if (!moved && !escapeUsed && lastErr && ['NO_PATH', 'BOT_STUCK', 'PATH_SEARCH_TIMEOUT'].includes(lastErr.code) && !abortSignal?.aborted) {
       escapeUsed = true;
       const res = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
       if (res?.escaped) {
@@ -521,7 +545,7 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
     {
       name: 'move_to',
       category: 'movement',
-      description: 'Navigate to coordinates (x, y, z). Uses collision-checked flight in creative mode, ground pathfinding in survival.',
+      description: 'Navigate to a standing position (x, y, z). Creative flies. In Survival, use walkOnly for footholds and tree approaches to prevent digging and scaffolding.',
       parameters: {
         type: 'object',
         properties: {
@@ -535,11 +559,12 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
             default: 1.5,
             description: 'Arrival tolerance radius in blocks.',
           },
+          walkOnly: { type: 'boolean', default: false, description: 'Survival only: walk or step up existing footholds without breaking or placing blocks.' },
         },
         required: ['x', 'y', 'z'],
         additionalProperties: false,
       },
-      async execute({ x, y, z, range = 1.5 }, { bot, abortSignal }) {
+      async execute({ x, y, z, range = 1.5, walkOnly = false }, { bot, abortSignal }) {
         stopFollowMonitor(bot);
         const target = new Vec3(x, y, z);
         const safety = checkNavigationSafety(bot, target, config);
@@ -562,13 +587,28 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
             logger,
           });
         } else {
+          const blockName = bot.blockAt?.(target.floored())?.name || '';
+          const woodTarget = /(?:_log|_wood|_hyphae|(?:crimson|warped)_stem)$/.test(blockName);
+          if (woodTarget && target.y - bot.entity.position.y > range + 4) {
+            return {
+              ok: false, errorCode: 'ELEVATED_WOOD_TARGET',
+              error: 'The coordinates point to a high log. Go to a verified ground foothold, reach the surface if underground, or choose another trunk. Do not pillar to those coordinates.',
+            };
+          }
+          const walking = walkOnly || woodTarget;
           try {
             await navigateWithRecovery(bot, goal, {
               timeoutMs: config.safety.toolExecutionTimeoutMs,
               abortSignal,
+              walkOnly: walking,
             });
+            const feet = bot.entity.position;
+            const roundedFeet = new Vec3(Math.floor(feet.x), Math.round(feet.y), Math.floor(feet.z));
+            if (walkOnly && !goal.isEnd(feet.floored()) && !goal.isEnd(roundedFeet)) {
+              return { ok: false, errorCode: 'FOOTHOLD_NOT_REACHED', error: 'The bot did not reach the requested footing. Inspect the step or choose another route.' };
+            }
           } catch (err) {
-            if (!['NO_PATH', 'BOT_STUCK'].includes(err.code) || abortSignal?.aborted) throw err;
+            if (walking || !['NO_PATH', 'BOT_STUCK', 'PATH_SEARCH_TIMEOUT'].includes(err.code) || abortSignal?.aborted) throw err;
             const res = await escapeEnclosure(bot, target, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
             if (!res?.escaped) throw err;
             await navigateWithRecovery(bot, goal, {
@@ -806,6 +846,24 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
                 distanceFromHere: Number(curPos.distanceTo(new Vec3(savedBase.x, savedBase.y, savedBase.z)).toFixed(1)),
               }
             : null;
+
+        if (targetBlock && bot.registry?.blocksByName && Object.keys(bot.registry.blocksByName).length > 0) {
+          const cleanTarget = normalizeMinecraftName(targetBlock);
+          const candidateNames = [cleanTarget];
+          if (cleanTarget.endsWith('_ore') && !cleanTarget.startsWith('deepslate_')) {
+            candidateNames.push(`deepslate_${cleanTarget}`);
+          }
+          const validIds = candidateNames
+            .map((n) => bot.registry.blocksByName[n]?.id)
+            .filter((id) => id !== undefined);
+          if (validIds.length === 0) {
+            return {
+              ok: false,
+              errorCode: 'UNKNOWN_BLOCK_TYPE',
+              error: `Unknown Minecraft block type "${targetBlock}". Use an exact block name such as "oak_log", "birch_log", or "iron_ore".`,
+            };
+          }
+        }
 
         // Quick scan before hiking in case target already loaded in range
         const initialScan = scanForTarget();
@@ -1089,7 +1147,7 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
               abortSignal,
             });
           } catch (err) {
-            if (!['NO_PATH', 'BOT_STUCK'].includes(err.code) || abortSignal?.aborted) throw err;
+            if (!['NO_PATH', 'BOT_STUCK', 'PATH_SEARCH_TIMEOUT'].includes(err.code) || abortSignal?.aborted) throw err;
             const esc = await escapeEnclosure(bot, bestSurface, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
             if (!esc?.escaped) throw err;
             await navigateWithRecovery(bot, surfaceGoal, {

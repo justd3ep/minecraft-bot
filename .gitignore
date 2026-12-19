@@ -15,11 +15,16 @@ data/learnings.md
 data/autobuild-analysis/
 data/brain-skills/
 data/voyager-skills/
+data/retired-skill-exports/
+data/journals/
+data/playbook-archive/
 logs/*.log
 logs/*.log.*
 
 # Local-only test suite (kept on disk, not published)
 tests/*
+!tests/playbook-evidence.test.js
+!tests/auto-learner.test.js
 !tests/team-coordination.test.js
 !tests/team-reservations.test.js
 !tests/team-construction.test.js
@@ -27,6 +32,7 @@ tests/*
 !tests/team-fixtures.cjs
 !tests/adaptive-pathfinding.test.js
 !tests/survival-routine.test.js
+!tests/survival-and-hunting.test.js
 !tests/survival-starter.test.js
 !tests/mode-build-handoff.test.js
 !tests/player-navigation.test.js
@@ -36,6 +42,12 @@ tests/*
 !tests/smart-brain.test.js
 !tests/mining-access.test.js
 !tests/skill-model-integration.test.js
+!tests/learning-feedback.test.js
+!tests/reusable-skills.test.js
+!tests/daily-journal.test.js
+!tests/experience-brain.test.js
+!tests/voyager-learner.test.js
+!tests/local-thought-cache.test.js
 
 # OS / IDE
 .DS_Store

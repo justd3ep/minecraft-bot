@@ -223,6 +223,7 @@ function buildConfig(overrides = {}) {
       voyagerEnabled: parseBool(env.VOYAGER_LEARNING_ENABLED, true),
       voyagerCriticRetryEnabled: parseBool(env.VOYAGER_CRITIC_RETRY, true),
       writeSkills: parseBool(env.BRAIN_WRITE_SKILLS, true),
+      dailyJournalEnabled: parseBool(env.BRAIN_DAILY_JOURNAL, true),
       localOnly: parseBool(env.BRAIN_LOCAL_ONLY, true),
     },
     storage: {
@@ -230,6 +231,8 @@ function buildConfig(overrides = {}) {
       learningsMdPath: path.resolve(process.cwd(), String(env.LEARNINGS_MD_PATH || './data/learnings.md')),
       skillsDir: path.resolve(process.cwd(), String(env.SKILLS_DIR || './skills')),
       brainSkillsDir: path.resolve(process.cwd(), String(env.BRAIN_SKILLS_DIR || './data/brain-skills')),
+      dailyJournalDir: path.resolve(process.cwd(), String(env.BRAIN_JOURNAL_DIR ||
+        path.join(path.dirname(path.resolve(process.cwd(), String(env.BRAIN_SKILLS_DIR || './data/brain-skills'))), 'journals'))),
       voyagerSkillsDir: path.resolve(
         process.cwd(),
         String(

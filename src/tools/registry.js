@@ -103,7 +103,9 @@ class ToolRegistry {
       context.task.progress.executionContext ||= liveContext(context.bot, this.config);
     }
     if (!this.brain?.enabled) return this._executeTool(name, rawArgs, context);
-    const token = this.brain._safe(() => this.brain.beginAction(name, rawArgs, context));
+    const advice = this.brain._safe(() => this.brain.preflightAction?.(name, rawArgs, context));
+    if (advice) return { ...advice, tool: name };
+    const token = this.brain._safe(() => this.brain.beginAction(name, rawArgs, { ...context, toolCategory: this.tools.get(name)?.category }));
     let result;
     try {
       result = await this._executeTool(name, rawArgs, { ...context, _experienceParentId: token?.id });
@@ -112,7 +114,7 @@ class ToolRegistry {
       throw err;
     }
     const learning = this.brain._safe(() => this.brain.finishAction(token, result, context));
-    return learning ? { ...result, learning } : result;
+    return learning ? { ...result, ...(learning.rejectedSuccess ? { ok: false, ...learning.rejectedSuccess } : {}), learning } : result;
   }
 
   async _executeTool(name, rawArgs, context = {}) {

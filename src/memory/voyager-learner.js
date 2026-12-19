@@ -4,19 +4,14 @@ const fs = require('fs');
 const path = require('path');
 const EventEmitter = require('events');
 const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObjective, isUndoBuildObjective } = require('../ai/objective');
+const { isPortableWorkflow } = require('./portable-workflow');
+const { EVIDENCE_VERSION, observeProcedure, isPromotedProcedure } = require('./reusable-procedure');
+const { retireUnverifiedSkills } = require('./skill-cleanup');
+const { scopeFor } = require('../bot/runtime-context');
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'please', 'now',
   'some', 'more', 'your', 'about', 'can', 'you', 'bot', 'just', 'get', 'then',
-]);
-
-const VOLATILE_ARG_KEYS = new Set([
-  'x', 'y', 'z',
-  'minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ',
-  'originX', 'originY', 'originZ',
-  'centerX', 'centerY', 'centerZ',
-  'planId',
-  'projectId', 'componentId',
 ]);
 
 const READ_ONLY_TOOLS = new Set([
@@ -186,15 +181,6 @@ function tokenize(text) {
   return [...out].slice(0, 30);
 }
 
-function stripVolatileArgs(args) {
-  if (!args || typeof args !== 'object') return {};
-  const cleaned = {};
-  for (const [k, v] of Object.entries(args)) {
-    if (!VOLATILE_ARG_KEYS.has(k) && v !== undefined) cleaned[k] = v;
-  }
-  return cleaned;
-}
-
 function parseGoalSpec(instruction) {
   const text = String(instruction || '').trim().toLowerCase();
   if (!text) return { kind: 'general', target: '', aliases: [], count: null };
@@ -228,7 +214,7 @@ function parseGoalSpec(instruction) {
     }
   }
 
-  if (target.endsWith('s') && !GATHER_ALIASES[target] && !target.endsWith('boots') && !target.endsWith('leggings') && !target.endsWith('shears') && !target.endsWith('stairs') && !target.endsWith('planks') && target.length > 3) {
+  if (target.endsWith('s') && !target.endsWith('ss') && !GATHER_ALIASES[target] && !target.endsWith('boots') && !target.endsWith('leggings') && !target.endsWith('shears') && !target.endsWith('stairs') && !target.endsWith('planks') && target.length > 3) {
     const singular = target.slice(0, -1);
     target = singular;
   }
@@ -257,7 +243,7 @@ function normalizeSkillName(instruction, goalSpec) {
 
 function buildVoyagerCodePreview(skillName, steps) {
   const lines = [`async function ${skillName}(bot) {`];
-  for (const step of steps.slice(0, 8)) {
+  for (const step of steps) {
     const argStr = Object.keys(step.args || {}).length > 0 ? JSON.stringify(step.args) : '';
     lines.push(`  await tools.${step.tool}(${argStr});`);
   }
@@ -273,7 +259,7 @@ class VoyagerCritic {
   evaluate(task, { strictQuantity = false } = {}) {
     const history = Array.isArray(task?._toolHistory) ? task._toolHistory : [];
     const goalSpec = parseGoalSpec(task?.instruction || '');
-    const actionTools = history.filter((t) => t.ok && !READ_ONLY_TOOLS.has(t.name) &&
+    const actionTools = history.filter((t) => t.ok && t.summary?.learning?.verified !== false && !READ_ONLY_TOOLS.has(t.name) &&
       !(t.name === 'rollback_structure_edits' && t.args?.previewOnly === true));
 
     const startInv = task?._startSnapshot?.inventoryCounts || {};
@@ -288,7 +274,7 @@ class VoyagerCritic {
     const endHp = Number.isFinite(task?._endSnapshot?.health) ? task._endSnapshot.health : null;
     const healthDelta = startHp != null && endHp != null ? endHp - startHp : 0;
     const deaths = Number(task?._deaths || 0);
-    const harmful = deaths > 0 || healthDelta <= -10;
+    const harmful = deaths > 0 || healthDelta < 0 || (task._experienceHealthLoss || 0) > 0;
 
     // 1. Structure tasks obey strict construction verification already enforced
     const structureIssue = getStructureCompletionIssue(task);
@@ -388,9 +374,9 @@ class VoyagerCritic {
       };
     }
 
-    const verifiedSteps = actionTools.slice(0, 8).map((t) => ({
+    const verifiedSteps = actionTools.map((t) => ({
       tool: t.name,
-      args: stripVolatileArgs(t.args),
+      args: { ...(t.args || {}) },
     }));
 
     return {
@@ -423,9 +409,11 @@ class VoyagerLearner extends EventEmitter {
       config.storage?.voyagerSkillsDir ||
         path.join(path.dirname(path.resolve(config.storage?.brainSkillsDir || './data/brain-skills')), 'voyager-skills')
     );
-    this.scope = `${config.minecraft?.host || 'local'}:${config.minecraft?.port || 25565}/${config.minecraft?.username || 'bot'}`;
+    this.scope = scopeFor(config);
     this.critic = new VoyagerCritic();
     this.closed = false;
+
+    if (this.enabled) retireUnverifiedSkills(this.db, { apply: true });
 
     if (this.enabled && this.writeSkills) {
       fs.mkdirSync(this.skillsDir, { recursive: true });
@@ -457,7 +445,7 @@ class VoyagerLearner extends EventEmitter {
    * Observe final task outcome (completed or failed):
    * run Critic -> store/upgrade verified skill -> update Curriculum progress.
    */
-  recordTaskOutcome(task, { reward = 0, durationMs = 0 } = {}) {
+  recordTaskOutcome(task, { reward = 0, durationMs = 0, recordFailure = true } = {}) {
     if (!this.enabled || this.closed || !this.db?.open || !task?.instruction) return null;
 
     const strictVerdict = this.critic.evaluate(task, { strictQuantity: true });
@@ -468,41 +456,45 @@ class VoyagerLearner extends EventEmitter {
 
     // 2. Only Critic-verified, safe runs with constructive, portable steps enter the executable Skill Library
     let savedSkill = null;
-    const isPortableWorkflow =
-      strictVerdict.verifiedSteps.length > 0 &&
-      !strictVerdict.verifiedSteps.every((s) => s.tool === 'continue_project' && Object.keys(s.args || {}).length === 0);
-    if (isVerifiedSuccess && isPortableWorkflow) {
-      savedSkill = this._upsertSkill(task, strictVerdict, { reward, durationMs });
-    } else if (!strictVerdict.success || task.status === 'failed') {
+    const candidate = isVerifiedSuccess ? observeProcedure(this.db, this.scope, task, strictVerdict.goalSpec) : null;
+    if (candidate?.promoted) {
+      savedSkill = this._upsertSkill(task, { ...strictVerdict, verifiedSteps: candidate.steps }, { reward, durationMs, candidate });
+    } else if (recordFailure && (!strictVerdict.success || task.status === 'failed')) {
       // Existing skills need failure evidence even when a goal parser cannot
       // extract an item target, as with many building objectives.
-      const candidateName = normalizeSkillName(task.instruction, strictVerdict.goalSpec);
       this.db
-        .prepare('UPDATE voyager_skills SET fail_count = fail_count + 1 WHERE scope = ? AND skill_name = ?')
-        .run(this.scope, candidateName);
+        .prepare("UPDATE voyager_skills SET fail_count = fail_count + 1 WHERE scope = ? AND json_extract(preconditions_json,'$.procedureFingerprint') = ?")
+        .run(task.progress?.localThoughtScope || this.scope, task.progress?.procedureFingerprint || '');
+      const affected = this.db.prepare("SELECT * FROM voyager_skills WHERE scope=? AND json_extract(preconditions_json,'$.procedureFingerprint')=?")
+        .get(task.progress?.localThoughtScope || this.scope, task.progress?.procedureFingerprint || '');
+      if (affected) this._exportSkill(affected);
     }
 
     return {
       critic: strictVerdict,
       skill: savedSkill,
+      candidate,
     };
   }
 
-  _upsertSkill(task, criticResult, { reward = 0, durationMs = 0 } = {}) {
+  _upsertSkill(task, criticResult, { reward = 0, durationMs = 0, candidate } = {}) {
     const now = new Date().toISOString();
-    const skillName = normalizeSkillName(task.instruction, criticResult.goalSpec);
+    const skillName = `${criticResult.goalSpec.kind}_${candidate.goal.target.replace(/[^a-z0-9_]/g, '_').slice(0, 32)}_${candidate.fingerprint.slice(0, 12)}`;
     const existing = this.db
       .prepare('SELECT * FROM voyager_skills WHERE scope = ? AND skill_name = ?')
       .get(this.scope, skillName);
+    if (existing && existing.success_count >= candidate.successCount) { this._exportSkill(existing); return existing; }
 
     const startInv = task._startSnapshot?.inventoryCounts || {};
     const pickaxeTier = ['netherite', 'diamond', 'iron', 'stone', 'wooden'].find(
       (t) => (startInv[`${t}_pickaxe`] || 0) > 0
     ) || null;
     const preconditions = {
+      evidenceVersion: EVIDENCE_VERSION,
+      procedureFingerprint: candidate.fingerprint,
+      portable: isPortableWorkflow(criticResult.verifiedSteps),
       ...(pickaxeTier ? { minPickaxeTier: pickaxeTier } : {}),
-      dimension: task._startSnapshot?.dimension || 'overworld',
-      gameMode: task.progress?.executionContext?.gameMode || task._startSnapshot?.gameMode || null,
+      ...candidate.preconditions,
       hadCraftingTable: Boolean((startInv.crafting_table || 0) > 0),
       hadFurnace: Boolean((startInv.furnace || 0) > 0),
     };
@@ -514,7 +506,6 @@ class VoyagerLearner extends EventEmitter {
       ...steps.map((s) => s.tool),
     ])];
     const description = `Verified ${criticResult.goalSpec.kind} workflow for "${skillName}" (${steps.map((s) => s.tool).join(' -> ')})`;
-    const codePreview = buildVoyagerCodePreview(skillName, steps);
 
     let version = 1;
     let chosenSteps = steps;
@@ -547,20 +538,8 @@ class VoyagerLearner extends EventEmitter {
 
     let skillPath = existing?.skill_path || null;
     if (this.writeSkills) {
-      skillPath = path.join(this.skillsDir, `${skillName}.v${version}.json`);
-      const payload = {
-        name: skillName,
-        version,
-        description,
-        preconditions,
-        steps: chosenSteps,
-        expectedDeltas: criticResult.deltas,
-        codePreview,
-        updatedAt: now,
-      };
-      const tmp = `${skillPath}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(payload, null, 2), 'utf8');
-      fs.renameSync(tmp, skillPath);
+      const scopeDir = require('crypto').createHash('sha256').update(this.scope).digest('hex').slice(0, 16);
+      skillPath = path.join(this.skillsDir, scopeDir, `${skillName}.v${version}.json`);
     }
 
     const tx = this.db.transaction(() => {
@@ -572,7 +551,7 @@ class VoyagerLearner extends EventEmitter {
             best_reward, avg_duration_ms, code_preview, skill_path, updated_at
           ) VALUES (
             @scope, @skill_name, @version, @description, @keywords, @preconditions_json,
-            @steps_json, @expected_deltas_json, @critic_score, 1, 0,
+            @steps_json, @expected_deltas_json, @critic_score, @success_count, 0,
             @best_reward, @avg_duration_ms, @code_preview, @skill_path, @updated_at
           )
           ON CONFLICT(scope, skill_name) DO UPDATE SET
@@ -583,7 +562,7 @@ class VoyagerLearner extends EventEmitter {
             steps_json = @steps_json,
             expected_deltas_json = @expected_deltas_json,
             critic_score = ROUND((voyager_skills.critic_score * voyager_skills.success_count + @critic_score) / (voyager_skills.success_count + 1), 3),
-            success_count = voyager_skills.success_count + 1,
+            success_count = @success_count,
             best_reward = @best_reward,
             avg_duration_ms = @avg_duration_ms,
             code_preview = @code_preview,
@@ -600,6 +579,7 @@ class VoyagerLearner extends EventEmitter {
           steps_json: JSON.stringify(chosenSteps),
           expected_deltas_json: JSON.stringify(criticResult.deltas || {}),
           critic_score: criticResult.score,
+          success_count: candidate.successCount,
           best_reward: bestReward,
           avg_duration_ms: avgDuration,
           code_preview: buildVoyagerCodePreview(skillName, chosenSteps),
@@ -620,6 +600,8 @@ class VoyagerLearner extends EventEmitter {
       .prepare('SELECT * FROM voyager_skills WHERE scope = ? AND skill_name = ?')
       .get(this.scope, skillName);
 
+    this._exportSkill(record);
+
     this.emit('voyager_skill_learned', {
       skillName,
       version,
@@ -630,6 +612,50 @@ class VoyagerLearner extends EventEmitter {
     return record;
   }
 
+  _exportSkill(record) {
+    if (!this.writeSkills || !record) return;
+    const preconditions = JSON.parse(record.preconditions_json), steps = JSON.parse(record.steps_json);
+    if (!isPromotedProcedure(this.db, record.scope, preconditions, steps)) return;
+    const scopeDir = require('crypto').createHash('sha256').update(record.scope).digest('hex').slice(0, 16);
+    const root = path.join(this.skillsDir, scopeDir);
+    const status = record.fail_count >= 2 ? 'paused after repeated failures' : 'verified';
+    const payload = { name: record.skill_name, version: record.version, description: record.description, preconditions, steps,
+      expectedDeltas: JSON.parse(record.expected_deltas_json), codePreview: record.code_preview,
+      learningEvidence: { status, verifiedEpisodes: record.success_count, failures: record.fail_count,
+        promotionRule: 'At least two distinct safe episodes with observed objective evidence.' }, updatedAt: record.updated_at };
+    const markdownPath = path.join(root, record.skill_name, 'SKILL.md');
+    const markdown = [`# ${record.skill_name}`, '', 'Automatically maintained from verified execution evidence. This is a reusable procedure, not a task to execute now.', '',
+      `Status: ${status}. Version: ${record.version}. Verified episodes: ${record.success_count}. Failures: ${record.fail_count}.`,
+      'Updated after work; daily journal entries preserve individual outcomes. Additional failures can pause reuse without rewriting the proven steps.', '',
+      '## Preconditions', '', '```json', JSON.stringify(preconditions, null, 2), '```', '',
+      '## Procedure', '', ...steps.map((step,i) => `${i+1}. \`${step.tool}(${JSON.stringify(step.args || {})})\``), '',
+      preconditions.parameterizedCount ? 'The single operation count may follow the current requested quantity.' : 'Keep these proven quantities; intermediate recipe counts are not scaled automatically.', '',
+      '## Evidence', '', 'Expected inventory changes from the latest verified episode (other observations may have different requested quantities):', '',
+      '```json', JSON.stringify(payload.expectedDeltas, null, 2), '```', '',
+      'Re-check current resources and world context before reuse. A successful transcript alone does not verify a new skill.', ''].join('\n');
+    try {
+      for (const [file,body] of [[path.join(root, `${record.skill_name}.v${record.version}.json`), JSON.stringify(payload,null,2)], [markdownPath,markdown]]) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        if (fs.existsSync(file) && fs.readFileSync(file,'utf8') === body) continue;
+        const temporary = `${file}.${require('crypto').randomUUID()}.tmp`;
+        try { fs.writeFileSync(temporary,body); fs.renameSync(temporary,file); }
+        finally { if (fs.existsSync(temporary)) fs.unlinkSync(temporary); }
+      }
+    } catch (error) { this.logger?.warn(`Verified skill saved in SQLite; file export failed: ${error.message}`); }
+  }
+
+  refreshSkillFiles(task) {
+    if (!this.enabled || !this.db?.open || !task.progress?.procedureFingerprint) return null;
+    const scope = task.progress.localThoughtScope || this.scope, fingerprint = task.progress.procedureFingerprint;
+    const cached = this.db.prepare("SELECT success_count,fail_count FROM brain_thought_processes WHERE scope=? AND json_extract(preconditions_json,'$.procedureFingerprint')=?")
+      .get(scope, fingerprint);
+    if (cached) this.db.prepare("UPDATE voyager_skills SET success_count=MAX(success_count,?),fail_count=MAX(fail_count,?) WHERE scope=? AND json_extract(preconditions_json,'$.procedureFingerprint')=?")
+      .run(cached.success_count, cached.fail_count, scope, fingerprint);
+    const record = this.db.prepare("SELECT * FROM voyager_skills WHERE scope=? AND json_extract(preconditions_json,'$.procedureFingerprint')=?").get(scope, fingerprint);
+    if (record) this._exportSkill(record);
+    return record || null;
+  }
+
   _updateCurriculum(task, criticResult, isVerifiedSuccess) {
     const now = new Date().toISOString();
     const matchedNode = CURRICULUM_NODES.find((node) => {
@@ -638,12 +664,15 @@ class VoyagerLearner extends EventEmitter {
       const overlap = nodeWords.filter((w) => taskWords.has(w)).length;
       return overlap >= Math.min(2, nodeWords.length);
     });
+    // Conversation and arbitrary task titles are not progression milestones.
+    if (!matchedNode) return;
 
     const taskKey = matchedNode
       ? matchedNode.key
       : normalizeSkillName(task.instruction, criticResult.goalSpec);
     const tier = matchedNode ? matchedNode.tier : 0;
-    const status = isVerifiedSuccess ? 'completed' : 'failed';
+    const end = task._endSnapshot;
+    const status = isVerifiedSuccess && end && matchedNode.isSatisfied(end.inventoryCounts || {}, end.equipped || {}) ? 'completed' : 'failed';
 
     this.db
       .prepare(`
@@ -683,13 +712,17 @@ class VoyagerLearner extends EventEmitter {
         FROM voyager_skills s
         JOIN voyager_skill_tokens t
           ON s.scope = t.scope AND s.skill_name = t.skill_name
-        WHERE s.scope = ? AND t.token IN (${placeholders})
+        WHERE (s.scope = ? OR (json_extract(s.preconditions_json,'$.evidenceVersion') >= 2 AND json_extract(s.preconditions_json,'$.portable')=1))
+          AND t.token IN (${placeholders})
         LIMIT 50
       `)
       .all(this.scope, ...queryTokens);
 
     const scored = candidates.map((row) => {
       const steps = JSON.parse(row.steps_json || '[]');
+      const preconditions = JSON.parse(row.preconditions_json || '{}');
+      if (preconditions.retiredByAudit || !isPromotedProcedure(this.db, row.scope, preconditions, steps)) return { row, score: -Infinity };
+      if (row.scope !== this.scope && !isPortableWorkflow(steps)) return { row, score: -Infinity };
       // Filter stale non-portable single-project continue_project chains saved before projectId stripping
       if (steps.length > 0 && steps.every((s) => s.tool === 'continue_project')) {
         return { row, score: -Infinity };
@@ -707,10 +740,11 @@ class VoyagerLearner extends EventEmitter {
     });
 
     return scored
-      .filter(({ row, score, reliability }) => score > -Infinity && (row.fail_count < 3 || reliability >= 0.35))
+      .filter(({ row, score }) => score > -Infinity && row.fail_count < 2)
       .sort((a, b) => b.score - a.score)
       .slice(0, limit)
       .map(({ row, reliability }) => ({
+        shared: row.scope !== this.scope,
         name: row.skill_name,
         version: row.version,
         description: row.description,
@@ -801,7 +835,7 @@ class VoyagerLearner extends EventEmitter {
     const rows = this.db
       .prepare('SELECT * FROM voyager_skills WHERE scope = ? ORDER BY updated_at DESC, version DESC LIMIT ?')
       .all(this.scope, limit);
-    return rows.map((row) => ({
+    return rows.filter(row => isPromotedProcedure(this.db, row.scope, JSON.parse(row.preconditions_json), JSON.parse(row.steps_json))).map((row) => ({
       name: row.skill_name,
       version: row.version,
       description: row.description,
@@ -819,7 +853,7 @@ class VoyagerLearner extends EventEmitter {
       return { completed: [], failed: [], totalMilestones: CURRICULUM_NODES.length };
     }
     const rows = this.db
-      .prepare('SELECT task_key, task_title, status, attempts, last_critique, tier FROM voyager_curriculum WHERE scope = ? ORDER BY tier ASC, updated_at DESC')
+      .prepare('SELECT task_key, task_title, status, attempts, last_critique, tier FROM voyager_curriculum WHERE scope = ? AND tier > 0 ORDER BY tier ASC, updated_at DESC')
       .all(this.scope);
     return {
       completed: rows.filter((r) => r.status === 'completed'),
@@ -836,16 +870,19 @@ class VoyagerLearner extends EventEmitter {
       .prepare('SELECT COUNT(*) AS skills, COALESCE(SUM(MAX(0, version - 1)), 0) AS upgrades FROM voyager_skills WHERE scope = ?')
       .get(this.scope);
     const currCompleted = this.db
-      .prepare("SELECT COUNT(*) AS n FROM voyager_curriculum WHERE scope = ? AND status = 'completed'")
+      .prepare("SELECT COUNT(*) AS n FROM voyager_curriculum WHERE scope = ? AND tier > 0 AND status = 'completed'")
       .get(this.scope);
     const currFailed = this.db
-      .prepare("SELECT COUNT(*) AS n FROM voyager_curriculum WHERE scope = ? AND status = 'failed'")
+      .prepare("SELECT COUNT(*) AS n FROM voyager_curriculum WHERE scope = ? AND tier > 0 AND status = 'failed'")
       .get(this.scope);
+    const pending = this.db.prepare(`SELECT COUNT(*) AS n FROM reusable_procedures p WHERE scope=?
+      AND (SELECT COUNT(*) FROM reusable_procedure_evidence e WHERE e.scope=p.scope AND e.fingerprint=p.fingerprint)=1`).get(this.scope);
     return {
       skills: skillAgg?.skills || 0,
       upgradedVersions: skillAgg?.upgrades || 0,
       curriculumCompleted: currCompleted?.n || 0,
       curriculumFailed: currFailed?.n || 0,
+      pendingCandidates: pending?.n || 0,
     };
   }
 
@@ -856,11 +893,13 @@ class VoyagerLearner extends EventEmitter {
       : stateSnapshot?.gameMode;
     const skills = this.retrieveSkills(query, limit * 3)
       .filter(s => !mode || (s.preconditions.gameMode ? s.preconditions.gameMode === mode : !['creative', 'spectator'].includes(mode)))
+      .filter(s => !s.preconditions.dimension || s.preconditions.dimension === (stateSnapshot?.dimension || 'overworld'))
       .slice(0, limit)
       .map((s) => ({
       name: `${s.name}@v${s.version}`,
       criticScore: s.criticScore,
       successes: s.successCount,
+      shared: s.shared,
       steps: s.steps,
     }));
     const curriculumProgress = this.getCurriculumProgress();

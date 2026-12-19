@@ -8,9 +8,19 @@ const { getActiveBuildSite, formatActiveBuildHint } = require('../planning/build
 const { LocalThoughtCache } = require('../brain/local-thought-cache');
 const { verifyTaskCompletion } = require('../planning/completion-verifier');
 const { buildCompactPromptState } = require('../bot/events');
+const { focusStarterPlan } = require('../survival/survival-starter');
 const { normalizeGameMode } = require('../utils/game-mode');
 const { SkillLoader } = require('../skills/skill-loader');
 const path = require('path');
+
+function numberedSkillSteps(skill) {
+  if (!skill?.enabled) return [];
+  const lines = String(skill.body).split(/\r?\n/).filter(line => /^\d+\.\s/.test(line));
+  return lines.map((line, i) => ({
+    title: line.replace(/^\d+\.\s*/, '').slice(0, 120),
+    ...(skill.milestones?.length === lines.length ? { milestone: skill.milestones[i] } : {}),
+  }));
+}
 
 function compactSkillReminder(skills, maxChars = 1100) {
   const lines = [];
@@ -160,6 +170,8 @@ class Planner {
     efficiency.localBrainHits = (efficiency.localBrainHits || 0) + 1;
     task.progress.localBrainUsed = true;
     task.progress.localThoughtKey = match.thoughtKey;
+    task.progress.localThoughtScope = match.sourceScope || this.getLocalThoughtCache()?.scope;
+    task.progress.procedureFingerprint = match.procedureFingerprint || null;
 
     if (typeof onThought === 'function') {
       await onThought({
@@ -198,7 +210,7 @@ class Planner {
 
     const failToFallback = (reason, failedTool = null) => {
       if (match.source === 'cached_thought_process' && cache?.isEnabled()) {
-        cache.recordOutcome(match.thoughtKey, { ok: false });
+        cache.recordOutcome(match.thoughtKey, { ok: false, sourceScope: match.sourceScope, taskId: task.id });
       }
       task.progress.localBrainUsed = false;
       const doneList = executedTools.filter((t) => t.result?.ok).map((t) => `${t.name}(${JSON.stringify(t.args)})`).join(', ');
@@ -400,7 +412,7 @@ class Planner {
       cats.add('storage');
       matchedDomain = true;
     }
-    if (/\b(build|house|home|cabin|shelter|cottage|tower|bridge|wall|roof|floor|door|window|stair|repair|fix|patch|restore|schem|tropica|blueprint|place|edit|extend|expand|upper|clear|remodel|finish|undo|rollback|revert|continue|resume)\b|roll\s+back/i.test(text)) {
+    if (/\b(build|house|home|cabin|shelter|cottage|tower|bridge|wall|roof|floor|door|window|stair|climb|climbing|foothold|scaffold|repair|fix|patch|restore|schem|tropica|blueprint|place|edit|extend|expand|upper|clear|remodel|finish|undo|rollback|revert|continue|resume)\b|roll\s+back/i.test(text)) {
       cats.add('building');
       if (!isCreativeMode) {
         cats.add('mining');
@@ -431,12 +443,9 @@ class Planner {
    */
   async decomposeObjective({ instruction, stateSnapshot = null, memoryContext = null, requestedBy = null, abortSignal = null, requiredSkillIds = [] }) {
     // A pinned Markdown workflow supplies its checklist without a second model request.
-    const playbookSteps = requiredSkillIds.flatMap(id => {
-      const skill = this.skillLoader?.getSkill(id);
-      return skill?.enabled ? String(skill.body).split(/\r?\n/).filter(line => /^\d+\.\s/.test(line)) : [];
-    });
-    if (playbookSteps.length) return playbookSteps.map((line, index) => ({
-      index, title: line.replace(/^\d+\.\s*/, '').slice(0, 120), type: 'general', status: index === 0 ? 'in_progress' : 'pending',
+    const playbookSteps = requiredSkillIds.flatMap(id => numberedSkillSteps(this.skillLoader?.getSkill(id)));
+    if (playbookSteps.length) return playbookSteps.map((step, index) => ({
+      ...step, index, type: 'general', status: index === 0 ? 'in_progress' : 'pending',
     }));
     const localMatch = this.matchLocalThoughtProcess({ instruction, stateSnapshot, requestedBy });
     if (localMatch && Array.isArray(localMatch.steps) && localMatch.steps.length > 0) {
@@ -515,6 +524,18 @@ class Planner {
     this.preload();
     let systemPrompt = this._preloadedSystemPrompt;
 
+    if (task.requestedBy === 'survival-starter' && normalizeGameMode(bot?.game?.gameMode ?? stateSnapshot?.gameMode) === 'survival') {
+      // Older saved starter plans have numbered general steps but no milestone IDs.
+      // Only upgrade the original book plan. Player/tool-generated checklists keep their own cursor.
+      if (task.plan?.length && task.progress?.requiredSkillIds?.includes('early-survival') &&
+          task.plan.every((step, index) => step.index === index && step.type === 'general' && !step.milestone && !step.tool)) {
+        const book = numberedSkillSteps(this.skillLoader?.getSkill?.('early-survival'));
+        if (book.length === task.plan.length && book.every((s, i) => s.milestone && task.plan[i].title.split(' ')[0] === s.title.split(' ')[0])) {
+          task.plan.forEach((step, i) => { step.milestone = book[i].milestone; });
+        }
+      }
+      focusStarterPlan(task, stateSnapshot);
+    }
     const memoryContext = this.memoryManager
       ? this.memoryManager.getRelevantContext({
           query: task.instruction,
@@ -560,7 +581,7 @@ class Planner {
     const requiredIds = new Set(requiredSkills.map(skill => skill.id));
     const matchedSkills = [...requiredSkills, ...relevantSkills.filter(skill => !requiredIds.has(skill.id) &&
       (skill.id !== 'early-survival' || survivalGuidance))].slice(0, fastMode ? 2 : 3);
-    const promptSkill = skill => survivalGuidance && skill.id === survivalGuidance.id && task.requestedBy !== 'survival-starter'
+    const promptSkill = skill => survivalGuidance && skill.id === survivalGuidance.id
       ? { ...skill, body: 'The complete early-survival skill is pinned in the system message for every request. Apply only unmet prerequisites while preserving the current objective.' }
       : skill;
 
@@ -584,13 +605,6 @@ class Planner {
           round: 0,
         });
       }
-      if (typeof onThought === 'function' && learnedLessons.length > 0) {
-        await onThought({
-          thought: `Using ${learnedLessons.length} learned rule(s): ${learnedLessons.join(' | ')}`,
-          kind: 'playbook',
-          round: 0,
-        });
-      }
       const activeBuild = getActiveBuildSite({
         task,
         memoryManager: this.memoryManager,
@@ -606,13 +620,14 @@ class Planner {
           worldModel,
           learnedLessons,
           matchedSkills: matchedSkills.map(promptSkill),
-          taskPlan: task.plan,
+          taskPlan: task.plan?.[task.currentStep]?.milestone ? [task.plan[task.currentStep]] : task.plan,
           activeBuildSite: activeBuild,
           task,
         }),
       });
     } else {
       const checklistSummary =
+        task.plan?.[task.currentStep]?.milestone ? `Current survival milestone: ${currentStepTitle}` :
         Array.isArray(task.plan) && task.plan.length > 0
           ? `Checklist status: ${task.plan.map((s, idx) => `${idx + 1}.[${s.status}] ${s.title}`).join(' | ')}`
           : '';

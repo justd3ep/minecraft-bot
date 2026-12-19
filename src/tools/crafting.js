@@ -13,16 +13,34 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function gotoWithTimeout(bot, pos, range = 3, timeoutMs = 8000) {
+function resolveCraftItemName(bot, name) {
+  const item = normalizeMinecraftName(name);
+  if (bot.registry.itemsByName[item]) return item;
+  if (item.endsWith('s') && bot.registry.itemsByName[item.slice(0, -1)]) return item.slice(0, -1);
+  return item;
+}
+
+function nearbyCraftingTable(bot) {
+  const id = bot.registry.blocksByName?.crafting_table?.id;
+  return id === undefined ? null : bot.findBlock?.({ matching: id, maxDistance: 4 });
+}
+
+async function gotoWithTimeout(bot, pos, range = 3, timeoutMs = 10000, abortSignal = null) {
+  if (abortSignal?.aborted) throw Object.assign(new Error('Navigation cancelled.'), { code: 'CANCELLED' });
   if (bot.entity.position.distanceTo(pos) <= Math.max(3.5, range + 0.5)) {
     return;
   }
   let timer = null;
+  let onAbort = null;
   try {
     await Promise.race([
       bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, range)),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Navigation timed out')), timeoutMs);
+        timer = setTimeout(() => reject(Object.assign(new Error('Navigation timed out'), { code: 'NAVIGATION_TIMEOUT' })), timeoutMs);
+        if (abortSignal) {
+          onAbort = () => reject(Object.assign(new Error('Navigation cancelled.'), { code: 'CANCELLED' }));
+          abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
       }),
     ]);
   } catch (err) {
@@ -30,6 +48,7 @@ async function gotoWithTimeout(bot, pos, range = 3, timeoutMs = 8000) {
     throw err;
   } finally {
     if (timer) clearTimeout(timer);
+    if (abortSignal && onAbort) abortSignal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -56,10 +75,11 @@ async function findOrPlaceUtilityBlock(bot, blockName, memoryManager, abortSigna
     const block = bot.blockAt(pos);
     if (!block || block.name !== blockName) continue;
     try {
-      await gotoWithTimeout(bot, block.position, 3, 4500);
+      await gotoWithTimeout(bot, block.position, 3, 10000, abortSignal);
       if (abortSignal?.aborted) return null;
       return block;
     } catch (err) {
+      if (abortSignal?.aborted || err.code === 'CANCELLED') return null;
       lastGotoErr = err;
     }
   }
@@ -203,7 +223,7 @@ function createCraftingTools({ memoryManager }) {
         additionalProperties: false,
       },
       async execute({ itemName, count = 1 }, { bot, abortSignal }) {
-        const target = normalizeMinecraftName(itemName);
+        const target = resolveCraftItemName(bot, itemName);
         const item = bot.registry.itemsByName[target];
         if (!item) {
           return { ok: false, errorCode: 'UNKNOWN_ITEM', error: `Unknown item "${itemName}".` };
@@ -303,11 +323,37 @@ function createCraftingTools({ memoryManager }) {
 
         const before = countItem(bot, target);
 
+        let craftError;
         try {
           if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Crafting cancelled.' };
           await craftConfirmed(bot, recipe, iterations, craftingTable, abortSignal);
         } catch (craftErr) {
+          craftError = craftErr;
+        }
+        // Recover one transient rejection locally. Reopen the table, or use a
+        // nearby one after a 2×2 rejection. Verify restored ingredients and
+        // skip the retry if any output already arrived.
+        if (craftError?.gridRecovered && !abortSignal?.aborted &&
+            countItem(bot, target) === before && getMaxCraftIterations(bot, recipe) >= iterations) {
+          const table = craftingTable || nearbyCraftingTable(bot);
+          if (table) {
+            try {
+              await craftConfirmed(bot, recipe, iterations, table, abortSignal);
+              craftingTable = table;
+              craftError = null;
+            } catch (tableError) { craftError = tableError; }
+          }
+        }
+        if (craftError) {
+          const craftErr = craftError;
           const afterPartial = countItem(bot, target);
+          if (craftErr.code === 'CRAFT_RESULT_UNVERIFIED') {
+            return { ok: false, errorCode: craftErr.code, craftedItem: target,
+              craftedGain: craftErr.gridRecovered ? Math.max(0, afterPartial - before) : 0,
+              error: craftErr.gridRecovered
+                ? `${craftErr.message} Ingredients left in the player grid were returned to inventory.`
+                : craftErr.message };
+          }
           if (afterPartial > before && !/^CRAFT_(RESULT|SYNC)/.test(craftErr.code || '') && craftErr.code !== 'CANCELLED') {
             return {
               ok: true,
@@ -344,7 +390,7 @@ function createCraftingTools({ memoryManager }) {
           craftedGain: after - before,
           totalInInventory: after,
           usedCraftingTable: Boolean(craftingTable),
-          ...(iterations < requestedIterations ? { partial: true } : {}),
+          ...(after - before < count ? { partial: true } : {}),
         };
       },
     },

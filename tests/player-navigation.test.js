@@ -110,6 +110,45 @@ test('an exhausted path search reports its actual timeout without waiting for th
   await assert.rejects(navigateWithRecovery(f.bot, {}), { code: 'PATH_SEARCH_TIMEOUT' });
 });
 
+test('move_to declines a high log coordinate without starting a route', async t => {
+  const f = fixture(t);
+  f.bot.entity.position = new Vec3(-10, 42, 36);
+  f.bot.blockAt = pos => ({ name: 'birch_log', position: pos, boundingBox: 'block' });
+  const moveTo = createMovementTools({ config: f.config }).find(tool => tool.name === 'move_to');
+  const result = await moveTo.execute({ x: -11, y: 75, z: 35, range: 3 }, { bot: f.bot });
+  assert.equal(result.errorCode, 'ELEVATED_WOOD_TARGET');
+  assert.equal(f.legs.length, 0);
+});
+
+test('walking to a built step disables terrain edits and restores movement settings after failure', async t => {
+  const f = fixture(t);
+  const original = { canDig: true, allow1by1towers: true, scafoldingBlocks: [1] };
+  f.bot.pathfinder.movements = original;
+  f.bot.pathfinder.setMovements = movements => { f.bot.pathfinder.movements = movements; };
+  f.bot.afterLeg = () => {
+    const active = f.bot.pathfinder.movements;
+    assert.equal(active.canDig, false);
+    assert.equal(active.allow1by1towers, false);
+    assert.deepEqual(active.scafoldingBlocks, []);
+  };
+  const moveTo = createMovementTools({ config: f.config }).find(tool => tool.name === 'move_to');
+  const step = { x: 1, y: 65, z: 0, range: 0.5, walkOnly: true };
+  const result = await moveTo.execute(step, { bot: f.bot });
+  assert.deepEqual(result.arrivedAt, { x: 1, y: 65, z: 0 });
+  assert.equal(f.bot.pathfinder.movements, original);
+
+  f.bot.afterLeg = () => { f.bot.entity.position.y--; };
+  const missed = await moveTo.execute(step, { bot: f.bot });
+  assert.equal(missed.errorCode, 'FOOTHOLD_NOT_REACHED');
+  assert.equal(f.bot.pathfinder.movements, original);
+
+  f.bot.pathfinder.setGoal = goal => {
+    if (goal) queueMicrotask(() => f.bot.emit('path_update', { status: 'noPath' }));
+  };
+  await assert.rejects(moveTo.execute(step, { bot: f.bot }), { code: 'NO_PATH' });
+  assert.equal(f.bot.pathfinder.movements, original);
+});
+
 test('a player entity left over during dimension transition is not used as a new-world position', t => {
   const f = fixture(t);
   const entity = { id: 2, username: 'Owner', position: new Vec3(20, 64, 0) };
