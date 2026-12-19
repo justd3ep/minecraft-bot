@@ -18,8 +18,9 @@ data/voyager-skills/
 data/retired-skill-exports/
 data/journals/
 data/playbook-archive/
-logs/*.log
-logs/*.log.*
+logs/
+*.log
+*.log.*
 
 # Local-only test suite (kept on disk, not published)
 tests/*
