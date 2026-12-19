@@ -316,6 +316,9 @@ function createSchematicTools({ config, memoryManager, logger }) {
         await ensureNearBuildOrigin(bot, plan.origin, { config, abortSignal });
         const isBestEffort = plan.mode === 'survival_best_effort';
         const creativePlan = plan.mode === 'creative';
+        if (!component && creativePlan && !isCreative(bot)) {
+          return { ok: false, errorCode: 'CREATIVE_REQUIRED', error: 'Creative schematic mode requires creative game mode.' };
+        }
         if (component && creativePlan !== isCreative(bot)) {
           const { hasEntities } = getNbtFlags(plan.blueprint);
           if (hasEntities && !allowPartial) return { ok: false, errorCode: 'SCHEMATIC_PREFLIGHT_FAILED', error: 'Saved schematic contains non-block entities; player placement cannot reproduce them. The original design was retained.' };
