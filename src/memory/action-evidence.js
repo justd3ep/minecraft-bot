@@ -4,7 +4,7 @@ const { FOOD_DROPS } = require('../survival/food-hunting');
 
 const MOVEMENT_TOOLS = new Set(['move_to', 'follow_player', 'explore_area', 'return_to_base', 'flee']);
 const EQUIPMENT_TOOLS = new Set(['equip_item', 'unequip_item', 'equip_weapon']);
-const OBSERVATION_TOOLS = new Set(['get_inventory', 'get_player_status', 'look_around', 'get_nearby_players',
+const OBSERVATION_TOOLS = new Set(['get_inventory', 'get_player_status', 'look_around', 'look_snapshot', 'get_nearby_players',
   'find_nearest_block', 'find_nearest_entity', 'inspect_block', 'inspect_blocks', 'scan_structure', 'get_task_status', 'recall_memory']);
 const amount = (state, item) => Number(state?.inventory?.[item] || 0);
 

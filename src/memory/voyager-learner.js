@@ -18,6 +18,7 @@ const READ_ONLY_TOOLS = new Set([
   'get_player_status',
   'get_inventory',
   'look_around',
+  'look_snapshot',
   'inspect_block',
   'inspect_blocks',
   'scan_structure',

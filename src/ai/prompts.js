@@ -16,6 +16,7 @@ function buildSystemPrompt({ botUsername, config }) {
     '   - Keep a short concrete plan and execute known sequential steps in `run_checklist(goal, steps)` batches (e.g., collect_blocks -> craft_item -> equip_item -> build_schematic/edit_structure). Adapt only when new results require it. Split large/custom designs into components; do not try to emit an entire custom construction in one response.',
     '   - If you need discovery first (e.g. scan_structure, list_schematics, or open_chest), call it right away or as step 1, then run remaining steps together in the next checklist.',
     '   - Do NOT call get_player_status, get_inventory, or look_around unless actually stale, and NEVER stop mid-task just to narrate progress while work remains—keep finishing checklist items until verified done.',
+    '   - When stuck, boxed in, in a pit/cave, or unsure what is blocking movement, call `look_snapshot` ONCE to inspect the compact top-down + front cross-section grid, cardinal exits, skyLight/inCave flag, and entity line-of-sight.',
     '2. EQUIPMENT, ARMOR & OFF-HAND:',
     '   - Equipped armor (head, torso, legs, feet) and offHand items do NOT appear inside inventoryCounts; inspect `equipped` in LIVE PLAYER STATE.',
     '   - Use `equip_item(itemName, destination="off-hand")` for shields, totem_of_undying, torches, or off-hand gear, and head/torso/legs/feet for armor.',
@@ -25,6 +26,7 @@ function buildSystemPrompt({ botUsername, config }) {
     '   - Always use collect_blocks(blockType, count) to gather resources in ONE call (uses connected-vein BFS traversal automatically) instead of calling mine_block one-by-one.',
     '   - Use excavate_pattern(pattern="stairs_down"|"stairs_up"|"tunnel"|"flat"|"vein") for safe staircases to Y=16 or Y=-58, branch tunnels, or flattening build pads.',
     '   - find_nearest_block and collect_blocks on "<ore>" automatically include "deepslate_<ore>" — never search twice.',
+    '   - For wood, move to approachPosition or mine_block at the resource coordinates. On RECENT_ROUTE_FAILURE or SURFACE_ROUTES_BLOCKED, change target or widen the search; never replay the same failed approach.',
     '   - When find_nearest_block returns BLOCK_NOT_FOUND (e.g. spruce_log not in range), call `explore_area(direction="north"|"east"|"south"|"west", distance=110, targetBlock="<blockType>")` to travel 100-120 blocks outward without walking in circles or backtracking; once gathered, call `return_to_base` to walk back to your saved base/chosen flat build site.',
     '4. DEPENDENCY REASONING:',
     '   - Need planks/sticks? Logs -> planks -> sticks. Need stone/iron/diamond? Verify pickaxe tier in inventoryCounts.',
@@ -52,7 +54,7 @@ function buildSystemPrompt({ botUsername, config }) {
   ].join('\n');
 }
 
-function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryContext, worldModel, learnedLessons, matchedSkills, taskPlan, activeBuildSite, task = null }) {
+function buildContextPrompt({ instruction, requestedBy, stateSnapshot, spatialView = null, memoryContext, worldModel, learnedLessons, matchedSkills, taskPlan, activeBuildSite, task = null }) {
   const { formatActiveBuildHint, shouldResumePersistedBuild } = require('../planning/build-site-anchor');
   const sections = [
     `CURRENT OBJECTIVE: "${instruction}"`,
@@ -66,14 +68,18 @@ function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryCon
     const { resumeRequest } = require('../memory/build-projects');
     const { requestedTemplates } = require('../memory/project-state');
     const requested = requestedTemplates(instruction);
-    memoryContext = { ...memoryContext, activeBuildSite: resolvedBuildAnchor,
+    memoryContext = {
+      ...memoryContext, activeBuildSite: resolvedBuildAnchor,
       projects: (memoryContext.projects || []).filter(project => task?.progress?.projectId
         ? project.id === task.progress.projectId
-        : requestedBy !== 'survival-starter' && resumeRequest(instruction) && (!requested.length || requested.some(kind => requestedTemplates(project.instruction).includes(kind)))) };
+        : requestedBy !== 'survival-starter' && resumeRequest(instruction) && (!requested.length || requested.some(kind => requestedTemplates(project.instruction).includes(kind))))
+    };
   }
-  if (worldModel) worldModel = { ...worldModel, activeBuild: resolvedBuildAnchor,
+  if (worldModel) worldModel = {
+    ...worldModel, activeBuild: resolvedBuildAnchor,
     ...(worldModel.decision?.action === 'continue_build' && !resolvedBuildAnchor
-      ? { decision: { action: 'run_next_step', reason: 'Follow the current objective; no saved project is selected for continuation.' } } : {}) };
+      ? { decision: { action: 'run_next_step', reason: 'Follow the current objective; no saved project is selected for continuation.' } } : {})
+  };
   if (resolvedBuildAnchor) {
     sections.push(formatActiveBuildHint(resolvedBuildAnchor));
   } else if (require('./objective').getStructureObjective(instruction) === 'build' && !task?.progress?.projectId) {
@@ -82,6 +88,15 @@ function buildContextPrompt({ instruction, requestedBy, stateSnapshot, memoryCon
 
   if (stateSnapshot) {
     sections.push(`LIVE PLAYER STATE:\n${JSON.stringify(stateSnapshot)}`);
+  }
+  if (spatialView?.topDownNorthUp) {
+    sections.push([
+      `LIVE SPATIAL VISION (facing=${spatialView.facing}, skyLight=${spatialView.skyLight}, inCave=${spatialView.inCave}, standingOn=${spatialView.standingOn}):`,
+      `Legend: ${spatialView.legend}`,
+      `Top-down map (North up):\n${spatialView.topDownNorthUp}`,
+      `Exits: ${JSON.stringify(spatialView.exits)}`,
+      ...(spatialView.entities?.length ? [`Visible entities: ${JSON.stringify(spatialView.entities.slice(0, 8))}`] : []),
+    ].join('\n'));
   }
   if (task?.progress?.modeChange) {
     sections.push(`BUILD MODE HANDOFF: ${JSON.stringify(task.progress.modeChange)}. Keep the SAME objective, saved geometry, project ID and coordinates. In Survival check food/tools and gather/craft only missing materials, then continue_project. In Creative skip gathering/cooking and continue the saved build directly. A mode switch does not authorize a new site or a separate starter objective.`);

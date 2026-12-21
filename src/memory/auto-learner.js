@@ -667,6 +667,7 @@ class AutoLearner extends EventEmitter {
       'get_player_status',
       'get_inventory',
       'look_around',
+      'look_snapshot',
       'inspect_block',
       'scan_structure',
       'find_nearest_block',

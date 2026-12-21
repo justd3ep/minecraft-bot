@@ -10,6 +10,334 @@ const { scanCoversProject } = require('../planning/construction-verifier');
 const { isCreative } = require('../bot/creative');
 const { logReachableFrom, logApproaches } = require('./mining');
 const { navigationFailure } = require('../bot/navigation-failures');
+const { FOOD_DROPS } = require('../survival/food-hunting');
+const { visibleThreat } = require('../survival/threats');
+
+const SNAPSHOT_LEGEND = '@=you .=open +=step_up ^=cliff_up -=step_down v=drop_pit #=wall T=log L=leaves W=water ~=hazard C=crafting_table F=furnace B=bed X=chest D=door/fence O=ore H=hostile A=food_animal P=player i=drop ?=unloaded';
+const HAZARD_BLOCK_RE = /^(?:lava|flowing_lava|fire|soul_fire|campfire|soul_campfire|cactus|magma_block|powder_snow)$/;
+const CONTAINER_RE = /^(?:chest|trapped_chest|barrel|ender_chest)$/;
+const FURNACE_RE = /^(?:furnace|blast_furnace|smoker)$/;
+const DOOR_OR_FENCE_RE = /(?:_door|_trapdoor|_fence|_fence_gate|_wall)$|^iron_bars$/;
+
+function yawToFacing(yaw = 0) {
+  const fx = -Math.sin(yaw);
+  const fz = -Math.cos(yaw);
+  const dirs = [
+    { name: 'north', dx: 0, dz: -1 },
+    { name: 'northeast', dx: 1, dz: -1 },
+    { name: 'east', dx: 1, dz: 0 },
+    { name: 'southeast', dx: 1, dz: 1 },
+    { name: 'south', dx: 0, dz: 1 },
+    { name: 'southwest', dx: -1, dz: 1 },
+    { name: 'west', dx: -1, dz: 0 },
+    { name: 'northwest', dx: -1, dz: -1 },
+  ];
+  let best = dirs[0];
+  let bestDot = -Infinity;
+  for (const d of dirs) {
+    const norm = Math.hypot(d.dx, d.dz);
+    const dot = (fx * d.dx + fz * d.dz) / norm;
+    if (dot > bestDot) {
+      bestDot = dot;
+      best = d;
+    }
+  }
+  return best;
+}
+
+function classifySingleBlock(block) {
+  if (!block) return '?';
+  const name = block.name || '';
+  if (HAZARD_BLOCK_RE.test(name)) return '~';
+  if (name === 'water' || name === 'flowing_water') return 'W';
+  if (name === 'crafting_table') return 'C';
+  if (FURNACE_RE.test(name)) return 'F';
+  if (CONTAINER_RE.test(name)) return 'X';
+  if (name.endsWith('_bed')) return 'B';
+  if (DOOR_OR_FENCE_RE.test(name)) return 'D';
+  if (/_(?:log|stem|wood|hyphae)$/.test(name)) return 'T';
+  if (/_leaves$/.test(name)) return 'L';
+  if (/_ore$/.test(name)) return 'O';
+  if (block.boundingBox === 'block') return '#';
+  return '.';
+}
+
+function classifyTopDownCell(bot, x, baseY, z) {
+  const feet = bot.blockAt?.(new Vec3(x, baseY, z));
+  const head = bot.blockAt?.(new Vec3(x, baseY + 1, z));
+  const below = bot.blockAt?.(new Vec3(x, baseY - 1, z));
+  if (!feet && !head && !below) return '?';
+
+  const special = [feet, head].map(classifySingleBlock).find(ch => !['.', '#', '?', 'L'].includes(ch));
+  if (special) return special;
+  if (feet && classifySingleBlock(feet) === 'L') return 'L';
+  if (head && classifySingleBlock(head) === 'L') return 'L';
+  if (feet && classifySingleBlock(feet) === 'T') return 'T';
+
+  const feetSolid = feet?.boundingBox === 'block';
+  const headSolid = head?.boundingBox === 'block';
+  const belowSolid = below?.boundingBox === 'block';
+
+  if (feetSolid || headSolid) {
+    const above1 = bot.blockAt?.(new Vec3(x, baseY + 1, z));
+    const above2 = bot.blockAt?.(new Vec3(x, baseY + 2, z));
+    if (feetSolid && !headSolid && above1?.boundingBox === 'empty' && above2?.boundingBox === 'empty') {
+      const specialUp = classifySingleBlock(feet);
+      if (['C', 'F', 'X', 'B', 'T', 'O', 'D'].includes(specialUp)) return specialUp;
+      return '+';
+    }
+    const above3 = bot.blockAt?.(new Vec3(x, baseY + 3, z));
+    if (feetSolid && headSolid && above2?.boundingBox === 'empty' && above3?.boundingBox === 'empty') return '^';
+    const specialBlock = classifySingleBlock(feetSolid ? feet : head);
+    return specialBlock === '.' ? '#' : specialBlock;
+  }
+
+  if (belowSolid) {
+    const belowChar = classifySingleBlock(below);
+    if (belowChar === '~') return '~';
+    return '.';
+  }
+  const belowChar = classifySingleBlock(below);
+  if (belowChar === 'W' || belowChar === '~') return belowChar;
+
+  const below2 = bot.blockAt?.(new Vec3(x, baseY - 2, z));
+  if (below2?.boundingBox === 'block') return '-';
+  const below2Char = classifySingleBlock(below2);
+  if (below2Char === 'W' || below2Char === '~') return below2Char;
+  return 'v';
+}
+
+function summarizeExit(bot, feet, dx, dz) {
+  const target = feet.offset(dx, 0, dz);
+  const b0 = bot.blockAt?.(target);
+  const b1 = bot.blockAt?.(target.offset(0, 1, 0));
+  const bm1 = bot.blockAt?.(target.offset(0, -1, 0));
+  const bm2 = bot.blockAt?.(target.offset(0, -2, 0));
+  const b2 = bot.blockAt?.(target.offset(0, 2, 0));
+  if (!b0 || !b1) return { status: 'unloaded' };
+  if (HAZARD_BLOCK_RE.test(b0.name || '') || HAZARD_BLOCK_RE.test(bm1?.name || '')) {
+    return { status: 'hazard', block: b0.boundingBox === 'block' ? b0.name : bm1?.name };
+  }
+  if (b0.name === 'water' || bm1?.name === 'water') return { status: 'water' };
+  if (b0.boundingBox === 'empty' && b1.boundingBox === 'empty') {
+    if (bm1?.boundingBox === 'block') return { status: 'open', dy: 0 };
+    if (bm2?.boundingBox === 'block') return { status: 'step_down', dy: -1 };
+    let drop = 2;
+    for (let d = 3; d <= 6; d++) {
+      if (bot.blockAt?.(target.offset(0, -d, 0))?.boundingBox === 'block') break;
+      drop++;
+    }
+    return { status: 'pit_drop', dy: -drop };
+  }
+  if (b0.boundingBox === 'block' && b1.boundingBox === 'empty' && (!b2 || b2.boundingBox === 'empty')) {
+    return { status: 'step_up', dy: 1, stepBlock: b0.name };
+  }
+  const blocker = b0.boundingBox === 'block' ? b0 : b1;
+  return {
+    status: 'blocked',
+    block: blocker?.name || 'solid',
+    position: { x: blocker.position.x, y: blocker.position.y, z: blocker.position.z },
+  };
+}
+
+function renderFirstPersonAscii(bot, { width = 35, height = 11, maxDist = 18 } = {}) {
+  const eyeHeight = Number(bot.entity.eyeHeight) || 1.62;
+  const eye = bot.entity.position.offset(0, eyeHeight, 0);
+  const yaw = bot.entity.yaw ?? 0;
+  const pitch = bot.entity.pitch ?? 0;
+  const fovH = (85 * Math.PI) / 180;
+  const fovV = (55 * Math.PI) / 180;
+  const useRaycast = typeof bot.world?.raycast === 'function';
+
+  // Camera basis (Mineflayer yaw=0 faces -Z, +yaw turns left toward -X)
+  const cosP = Math.cos(pitch);
+  const sinP = Math.sin(pitch);
+  const forward = new Vec3(-Math.sin(yaw) * cosP, sinP, -Math.cos(yaw) * cosP);
+  const right = new Vec3(Math.cos(yaw), 0, -Math.sin(yaw));
+  const up = new Vec3(Math.sin(yaw) * sinP, cosP, Math.cos(yaw) * sinP);
+
+  const screen = [];
+  const depthBuf = [];
+  for (let row = 0; row < height; row++) {
+    const sy = (0.5 - (row + 0.5) / height) * 2 * Math.tan(fovV / 2);
+    const chars = [];
+    const depths = [];
+    for (let col = 0; col < width; col++) {
+      const sx = ((col + 0.5) / width - 0.5) * 2 * Math.tan(fovH / 2);
+      const dir = forward.plus(right.scaled(sx)).plus(up.scaled(sy)).normalize();
+      let hitBlock = null;
+      let hitDist = maxDist;
+      if (useRaycast) {
+        const ray = bot.world.raycast(eye, dir, maxDist);
+        if (ray?.position) {
+          hitBlock = bot.blockAt?.(ray.position) || ray;
+          hitDist = eye.distanceTo(ray.intersect || ray.position.offset(0.5, 0.5, 0.5));
+        }
+      } else {
+        for (let d = 0.6; d <= maxDist; d += 0.5) {
+          const p = eye.plus(dir.scaled(d)).floored();
+          const b = bot.blockAt?.(p);
+          if (b && (b.boundingBox === 'block' || b.name === 'water' || b.name === 'flowing_water' || HAZARD_BLOCK_RE.test(b.name || ''))) {
+            hitBlock = b;
+            hitDist = d;
+            break;
+          }
+        }
+      }
+      depths.push(hitDist);
+      if (!hitBlock) {
+        chars.push(' ');
+        continue;
+      }
+      const ch = classifySingleBlock(hitBlock);
+      if (ch !== '#') chars.push(ch);
+      else if (hitDist < 4) chars.push('#');
+      else if (hitDist < 8) chars.push('=');
+      else chars.push(':');
+    }
+    screen.push(chars);
+    depthBuf.push(depths);
+  }
+
+  // Project nearby entities into the ASCII camera (depth-tested against blocks)
+  const tanH = Math.tan(fovH / 2);
+  const tanV = Math.tan(fovV / 2);
+  for (const entity of Object.values(bot.entities || {})) {
+    if (!entity || entity === bot.entity || !entity.position) continue;
+    const target = entity.position.offset(0, (entity.height || 1.4) * 0.55, 0);
+    const delta = target.minus(eye);
+    const depth = delta.dot(forward);
+    if (depth <= 0.4 || depth > maxDist) continue;
+    const nx = delta.dot(right) / (depth * tanH);
+    const ny = delta.dot(up) / (depth * tanV);
+    if (Math.abs(nx) > 1 || Math.abs(ny) > 1) continue;
+    const col = Math.min(width - 1, Math.max(0, Math.floor(((nx + 1) / 2) * width)));
+    const row = Math.min(height - 1, Math.max(0, Math.floor(((1 - ny) / 2) * height)));
+    if (depth >= depthBuf[row][col] - 0.15) continue;
+    const name = normalizeMinecraftName(entity.username || entity.name || '');
+    let marker = null;
+    if (entity.name === 'item' || entity.type === 'object') marker = 'i';
+    else if (entity.type === 'player') marker = 'P';
+    else if (entity.type === 'hostile' || HOSTILE_MOB_TYPES.has(name)) marker = 'H';
+    else if (Object.hasOwn(FOOD_DROPS, name)) marker = 'A';
+    if (marker) {
+      screen[row][col] = marker;
+      depthBuf[row][col] = depth;
+    }
+  }
+
+  return screen.map(r => r.join('')).join('\n');
+}
+
+function buildSpatialSnapshot(bot, { radius = 6 } = {}) {
+  const pos = bot.entity.position;
+  const feet = pos.floored();
+  const r = Math.max(3, Math.min(12, Math.floor(radius)));
+  const facing = yawToFacing(bot.entity.yaw ?? 0);
+  const botBlock = bot.blockAt?.(feet);
+  const skyLight = typeof botBlock?.skyLight === 'number' ? botBlock.skyLight : null;
+  let roofBlocks = 0;
+  for (let dy = 2; dy <= 14; dy++) {
+    const above = bot.blockAt?.(feet.offset(0, dy, 0));
+    if (!above || above.boundingBox !== 'block') continue;
+    if (/(?:_leaves|_log|_wood|vine|mushroom_block)$/.test(above.name || '')) continue;
+    roofBlocks++;
+  }
+  const inCave = skyLight !== null && skyLight <= 2 && roofBlocks >= 2;
+
+  // Build top-down grid (north = top row, west = left col)
+  const grid = [];
+  for (let dz = -r; dz <= r; dz++) {
+    const row = [];
+    for (let dx = -r; dx <= r; dx++) {
+      row.push(dx === 0 && dz === 0 ? '@' : classifyTopDownCell(bot, feet.x + dx, feet.y, feet.z + dz));
+    }
+    grid.push(row);
+  }
+
+  // Overlay visible/nearby entities onto the grid + build structured list
+  const entities = [];
+  const droppedItems = [];
+  for (const entity of Object.values(bot.entities || {})) {
+    if (!entity || entity === bot.entity || !entity.position) continue;
+    const dist = pos.distanceTo(entity.position);
+    if (dist > Math.max(r + 6, 16)) continue;
+    const name = normalizeMinecraftName(entity.username || entity.name || entity.displayName || 'entity');
+    const relX = Math.floor(entity.position.x) - feet.x;
+    const relZ = Math.floor(entity.position.z) - feet.z;
+    const relY = Number((entity.position.y - pos.y).toFixed(1));
+    let marker = null;
+    if (entity.name === 'item' || entity.type === 'object') {
+      const item = entity.getDroppedItem?.();
+      if (item) {
+        marker = 'i';
+        droppedItems.push({ item: item.name, count: item.count || 1, distance: Number(dist.toFixed(1)), dy: relY });
+      }
+    } else if (entity.type === 'player') {
+      marker = 'P';
+    } else if (entity.type === 'hostile' || HOSTILE_MOB_TYPES.has(name)) {
+      marker = 'H';
+    } else if (Object.hasOwn(FOOD_DROPS, name)) {
+      marker = 'A';
+    }
+    if (marker && Math.abs(relX) <= r && Math.abs(relZ) <= r && !(relX === 0 && relZ === 0)) {
+      const current = grid[relZ + r][relX + r];
+      if (marker === 'H' || (marker === 'P' && current !== 'H') || (marker === 'A' && !['H', 'P'].includes(current)) || (marker === 'i' && !['H', 'P', 'A'].includes(current))) {
+        grid[relZ + r][relX + r] = marker;
+      }
+    }
+    if (marker && marker !== 'i') {
+      entities.push({
+        id: entity.id,
+        name,
+        kind: marker === 'H' ? 'hostile' : marker === 'A' ? 'food_animal' : 'player',
+        distance: Number(dist.toFixed(1)),
+        dy: relY,
+        los: visibleThreat(bot, entity),
+        position: { x: Math.round(entity.position.x), y: Math.round(entity.position.y), z: Math.round(entity.position.z) },
+      });
+    }
+  }
+  entities.sort((a, b) => a.distance - b.distance);
+  droppedItems.sort((a, b) => a.distance - b.distance);
+
+  const topDownMap = grid.map(row => row.join('')).join('\n');
+
+  // Front vertical slice (dy = +3 down to -2, distance 1..6 ahead along facing direction)
+  const frontRows = [];
+  for (let dy = 3; dy >= -2; dy--) {
+    let line = `${dy >= 0 ? '+' : ''}${dy} | ${dy === 0 || dy === 1 ? '@' : ' '} `;
+    for (let step = 1; step <= 6; step++) {
+      const p = feet.offset(facing.dx * step, dy, facing.dz * step);
+      line += classifySingleBlock(bot.blockAt?.(p));
+    }
+    frontRows.push(line);
+  }
+
+  const exits = {
+    north: summarizeExit(bot, feet, 0, -1),
+    east: summarizeExit(bot, feet, 1, 0),
+    south: summarizeExit(bot, feet, 0, 1),
+    west: summarizeExit(bot, feet, -1, 0),
+  };
+
+  return {
+    ok: true,
+    position: { x: feet.x, y: feet.y, z: feet.z },
+    facing: facing.name,
+    standingOn: bot.blockAt?.(feet.offset(0, -1, 0))?.name || 'unknown',
+    skyLight,
+    inCave,
+    radius: r,
+    legend: `${SNAPSHOT_LEGEND} (first-person: #=near =/mid :=far)`,
+    firstPersonView: renderFirstPersonAscii(bot),
+    topDownNorthUp: topDownMap,
+    frontSliceFacing: frontRows.join('\n'),
+    exits,
+    entities: entities.slice(0, 15),
+    droppedItems: droppedItems.slice(0, 10),
+  };
+}
 
 function createPerceptionTools({ config, memoryManager }) {
   return [
@@ -154,6 +482,27 @@ function createPerceptionTools({ config, memoryManager }) {
           notableBlocks,
           nearbyEntities: nearbyEntities.slice(0, 20),
         };
+      },
+    },
+    {
+      name: 'look_snapshot',
+      category: 'perception',
+      description: 'Fast compact visual spatial snapshot around the bot: first-person ASCII camera view (raycasted forward view with distance shading and entities), top-down North-up grid map (walls, pits, drops, water, lava, logs, stations, hostiles, animals, items), front vertical cross-section slice, cardinal exit status, skyLight/inCave flag, and entity LOS list. Use when stuck, navigating pits/caves, or inspecting tight surroundings.',
+      parameters: {
+        type: 'object',
+        properties: {
+          radius: {
+            type: 'integer',
+            minimum: 3,
+            maximum: 12,
+            default: 7,
+            description: 'Half-width of the top-down grid map (default 7 -> 15x15 grid).',
+          },
+        },
+        additionalProperties: false,
+      },
+      async execute({ radius = 7 }, { bot }) {
+        return buildSpatialSnapshot(bot, { radius });
       },
     },
     {
@@ -537,4 +886,5 @@ function createPerceptionTools({ config, memoryManager }) {
 
 module.exports = {
   createPerceptionTools,
+  buildSpatialSnapshot,
 };

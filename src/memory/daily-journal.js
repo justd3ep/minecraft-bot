@@ -7,7 +7,7 @@ const { getTaskStructureObjective, isGameplayObjective } = require('../ai/object
 const { verifyTaskCompletion } = require('../planning/completion-verifier');
 
 const NON_WORK = new Set(['send_chat', 'remember_fact', 'save_location', 'recall_memory', 'get_inventory',
-  'get_player_status', 'look_around', 'get_nearby_players', 'get_task_status']);
+  'get_player_status', 'look_around', 'look_snapshot', 'get_nearby_players', 'get_task_status']);
 const text = value => String(value ?? '').replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 260);
 const markdown = value => text(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/[\\`*_\[\]#|]/g, '\\$&');
 const scopeKey = scope => crypto.createHash('sha256').update(scope).digest('hex').slice(0, 20);

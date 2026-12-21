@@ -610,12 +610,22 @@ class Planner {
         memoryManager: this.memoryManager,
         dimension: stateSnapshot?.dimension || bot?.game?.dimension || 'overworld',
       });
+      let spatialView = null;
+      if (bot?.entity?.position && typeof bot.blockAt === 'function') {
+        try {
+          const { buildSpatialSnapshot } = require('../tools/perception');
+          spatialView = buildSpatialSnapshot(bot, { radius: 5 });
+        } catch (_err) {
+          spatialView = null;
+        }
+      }
       messages.push({
         role: 'user',
         content: buildContextPrompt({
           instruction: task.instruction,
           requestedBy: task.requestedBy,
           stateSnapshot,
+          spatialView,
           memoryContext,
           worldModel,
           learnedLessons,
