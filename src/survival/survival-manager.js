@@ -146,11 +146,14 @@ class SurvivalManager {
       let responseResult;
       const target = threats[0];
       const armed = /_(sword|axe)$|^(trident|mace)$/.test(gear.equippedWeapon || '');
-      const canDefend = target && target.name !== 'creeper' && threats.length === 1 &&
+      const nearbyPack = (survival.nearbyHostiles || []).some(h =>
+        h.id !== target?.id && (h.name === 'creeper' ? h.distance <= 16 : h.distance <= 20)
+      );
+      const canDefend = target && target.name !== 'creeper' && threats.length === 1 && !nearbyPack &&
         this.config.safety.autoDefendEnabled && this.config.safety.allowHostileCombat &&
         (bot.health ?? 20) > Math.max(10, this.config.safety.lowHealthThreshold) && (bot.food ?? 20) > 8 && armed &&
         (RANGED_MOBS.has(target.name) || target.distance <= 8) &&
-        (!RANGED_MOBS.has(target.name) || gear.equippedShield || target.distance <= 8);
+        (!RANGED_MOBS.has(target.name) || gear.equippedShield || ((bot.health ?? 20) >= 14 && target.distance <= 8));
       if (canDefend) {
         responseResult = await this.registry.executeTool('attack_entity', { entityId: target.id },
           { bot, memoryManager: this.memoryManager, abortSignal: controller.signal });
@@ -159,17 +162,33 @@ class SurvivalManager {
       const remaining = urgentThreats(bot, evaluateSurvivalState(bot, this.config), { attackerId });
       if (remaining.length) {
         const key = escapeStateKey(bot, remaining);
+        const posKey = `${bot.game?.dimension}:${bot.entity.position.floored()}`;
         const blocked = this._blockedEscape;
+        const hpNow = bot.health ?? 20;
+        const immediateContact = remaining.some(h => h.id === attackerId || h.name === 'creeper' || h.distance <= 5);
+        const sameSpotStuck = this._stuckFlee?.bot === bot && this._stuckFlee.entity === bot.entity &&
+          this._stuckFlee.posKey === posKey && this._stuckFlee.until > Date.now() &&
+          hpNow >= this._stuckFlee.health && !immediateContact;
         if (blocked?.bot === bot && blocked.entity === bot.entity && blocked.key === key && blocked.until > Date.now()) {
           responseResult = blocked.result;
+        } else if (sameSpotStuck) {
+          responseResult = this._stuckFlee.result;
         } else {
           responseResult = await this.registry.executeTool(
             'flee',
             { distance: 24, preferBase: false, ...(attackerId === undefined ? {} : { attackerId }) },
             { bot, memoryManager: this.memoryManager, abortSignal: controller.signal }
           );
-          this._blockedEscape = responseResult.errorCode === 'ESCAPE_UNVERIFIED' && responseResult.distanceMoved < 0.75
+          const noMove = responseResult.errorCode === 'ESCAPE_UNVERIFIED' && responseResult.distanceMoved < 0.75;
+          this._blockedEscape = noMove
             ? { bot, entity: bot.entity, key, until: Date.now() + 2500, result: responseResult } : null;
+          if (noMove) {
+            const count = this._stuckFlee?.posKey === posKey ? this._stuckFlee.count + 1 : 1;
+            const cooldownMs = count >= 2 ? 10000 : 2500;
+            this._stuckFlee = { bot, entity: bot.entity, posKey, count, health: hpNow, until: Date.now() + cooldownMs, result: responseResult };
+          } else {
+            this._stuckFlee = null;
+          }
         }
         const afterFlee = urgentThreats(bot, evaluateSurvivalState(bot, this.config), { attackerId });
         const hasEatingWindow = (bot.food ?? 20) <= 8 && responseResult.distanceMoved >= 4 && afterFlee.length > 0 &&
@@ -184,12 +203,13 @@ class SurvivalManager {
         }
       }
 
-      // Try eating from inventory first
-      const foodItem = (bot.food ?? 20) < 18 && findBestFoodInInventory(bot);
+      // Try eating from inventory first (avoid wasting raw meat while not urgently starving/low HP)
+      const allowRaw = (bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8;
+      const foodItem = (bot.food ?? 20) < 18 && findBestFoodInInventory(bot, { allowRaw });
       if (foodItem) {
         const eatRes = await this.registry.executeTool(
           'eat_food',
-          {},
+          { allowRaw },
           { bot, memoryManager: this.memoryManager, abortSignal: controller.signal }
         );
         if (this.autoLearner && eatRes.ok) {
@@ -207,14 +227,18 @@ class SurvivalManager {
         return { ok: eatRes.ok, action: 'flee_and_eat', eatRes };
       }
 
-      // No food in inventory & hunger < 18 -> hunt passive food mobs safely if clear of close hostiles
+      // No food in inventory & actually hungry -> hunt passive food mobs only when clear of hostiles.
       const postFleeSurvival = evaluateSurvivalState(bot, this.config);
-      const stillInDanger = (postFleeSurvival.nearbyHostiles || []).some((h) => h.distance <= 8);
+      const stillInDanger = (postFleeSurvival.nearbyHostiles || []).some((h) =>
+        h.distance <= 12 ||
+        (h.name === 'creeper' && h.distance <= 16) ||
+        (RANGED_MOBS.has(h.name) && h.distance <= 20)
+      );
 
       if (
         !stillInDanger &&
         this.config.safety.allowFoodHunting !== false &&
-        (bot.food ?? 20) < 18 &&
+        (bot.food ?? 20) <= 14 &&
         now - this._lastHuntAt > 15000
       ) {
         this._lastHuntAt = now;
@@ -251,6 +275,7 @@ class SurvivalManager {
       this._emergencyRunning = false;
       this._emergencyController = null;
       const current = !this.routine || generation === this.routine.commandGeneration;
+      if (current && immediate.length && this.routine) this.routine.resumeAfterThreat = this.routine.now() + 3000;
       if (current && interruptedTask && this.routine && (immediate.length || !safe)) {
         this.routine.pausedTaskId ||= interruptedTask;
         if (immediate.length) this.routine.resumeAfterThreat = this.routine.now() + 3000;

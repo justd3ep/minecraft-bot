@@ -5,6 +5,22 @@ const { Vec3 } = require('vec3');
 const RANGED_MOBS = new Set(['skeleton', 'stray', 'bogged', 'pillager', 'witch', 'blaze', 'ghast', 'guardian', 'elder_guardian', 'shulker', 'breeze']);
 const HAZARDS = /lava|fire|magma|cactus|campfire|powder_snow|sweet_berry/;
 const SPIDERS = new Set(['spider', 'cave_spider']);
+const threatMemory = new WeakMap();
+
+function recentThreats(bot) {
+  let state = threatMemory.get(bot);
+  if (!state) {
+    state = { entries: new Map() };
+    threatMemory.set(bot, state);
+    bot.on?.('spawn', () => state.entries.clear());
+  }
+  const context = `${bot.game?.dimension}/${bot.game?.gameMode}`;
+  if (state.context !== context || state.entity !== bot.entity) state.entries.clear();
+  state.context = context;
+  state.entity = bot.entity;
+  for (const [id, until] of state.entries) if (until <= Date.now()) state.entries.delete(id);
+  return state.entries;
+}
 
 function visibleThreat(bot, entity, feet = bot.entity?.position) {
   if (!entity?.position || !feet) return false;
@@ -18,18 +34,23 @@ function visibleThreat(bot, entity, feet = bot.entity?.position) {
 }
 
 function urgentThreats(bot, survival, { attackerId } = {}) {
+  const recent = recentThreats(bot);
   return (survival.nearbyHostiles || []).filter(h => {
     const name = String(h.name).toLowerCase();
     if (name === 'enderman' && h.id !== attackerId) return false;
     const entity = bot.entities?.[h.id] || { position: new Vec3(h.position.x, h.position.y, h.position.z) };
-    if (entity.isValid === false || entity.health === 0) return false;
+    if (entity.isValid === false || entity.health === 0) { recent.delete(h.id); return false; }
     if (h.id !== attackerId && SPIDERS.has(name) && bot.time?.isDay && !bot.isRaining) {
       const block = bot.blockAt?.(entity.position.floored());
       if (Math.max(block?.skyLight || 0, block?.light || 0) >= 12) return false;
     }
     const radius = name === 'creeper' ? 12 : RANGED_MOBS.has(name) ? 24
       : /^(?:zombie(?:_villager)?|husk|drowned)$/.test(name) || SPIDERS.has(name) ? 16 : 12;
-    return h.distance <= radius && (h.id === attackerId || h.distance <= 3 || visibleThreat(bot, entity));
+    const immediate = h.distance <= radius && (h.id === attackerId || h.distance <= 3 || visibleThreat(bot, entity));
+    if (immediate && !RANGED_MOBS.has(name)) recent.set(h.id, Date.now() + 8000);
+    // Clearing a trigger radius or briefly passing behind a tree is not a safe
+    // escape. Keep recent pursuers active until there is additional separation.
+    return immediate || (!RANGED_MOBS.has(name) && recent.has(h.id) && h.distance <= radius + 8);
   }).sort((a, b) => (a.name === 'creeper' ? -1 : 0) - (b.name === 'creeper' ? -1 : 0) || a.distance - b.distance);
 }
 
@@ -85,7 +106,8 @@ function escapeCandidates(bot, threats, distance) {
     }
   }
   // Short direct escapes start moving without waiting for a large A* search.
-  return points.sort((a, b) => Number(b.direct) - Number(a.direct) || (a.direct ? a.point.distanceTo(start) - b.point.distanceTo(start) : b.gain - a.gain));
+  return points.sort((a, b) => Number(b.direct) - Number(a.direct) ||
+    (a.direct ? Math.round(a.point.distanceTo(start) * 10) - Math.round(b.point.distanceTo(start) * 10) || b.gain - a.gain : b.gain - a.gain));
 }
 
 function nearbyEscapeStep(bot, threats, unavailable) {

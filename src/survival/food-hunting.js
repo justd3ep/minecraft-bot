@@ -6,6 +6,7 @@ const { goals } = require('mineflayer-pathfinder');
 const { Vec3 } = require('vec3');
 const { visibleThreat } = require('./threats');
 const { rankWalkRoutes } = require('./route-probe');
+const { navigationFailure } = require('../bot/navigation-failures');
 
 const FOOD_DROPS = Object.freeze({ cow: 'beef', mooshroom: 'beef', pig: 'porkchop', sheep: 'mutton', chicken: 'chicken', rabbit: 'rabbit' });
 const LAND_FOOD_ANIMALS = new Set(Object.keys(FOOD_DROPS));
@@ -84,9 +85,25 @@ function canHuntFoodAnimal(bot, entity, memoryManager) {
   return !foodAnimalBlocker(bot, entity, memoryManager, new Map());
 }
 
+function isInCave(bot, position) {
+  const feet = position.floored();
+  const mobBlock = bot.blockAt?.(feet);
+  if (typeof mobBlock?.skyLight !== 'number' || mobBlock.skyLight > 2) return false;
+  let roofBlocks = 0;
+  for (let dy = 2; dy <= 14; dy++) {
+    const above = bot.blockAt?.(feet.offset(0, dy, 0));
+    if (!above || above.boundingBox !== 'block') continue;
+    if (/(?:_leaves|_log|_wood|vine|mushroom_block)$/.test(above.name || '')) continue;
+    if (++roofBlocks >= 2) return true;
+  }
+  return false;
+}
+
 function findFoodAnimal(bot, { maxDistance, mobType, entityId, memoryManager, shouldTry = () => true, diagnostics }) {
   const animals = entityId === undefined ? Object.values(bot.entities || {}) : [bot.entities?.[entityId]];
   const origin = bot.entity.position;
+  const botBlock = bot.blockAt?.(origin.floored());
+  const botOnSurface = typeof botBlock?.skyLight === 'number' && botBlock.skyLight >= 8;
   const candidates = animals.filter(entity => {
     if (!entity?.position || origin.distanceTo(entity.position) > maxDistance) return false;
     const name = normalizeMinecraftName(entity.name || '');
@@ -98,7 +115,13 @@ function findFoodAnimal(bot, { maxDistance, mobType, entityId, memoryManager, sh
   const eligible = [];
   const limit = bot.pathfinder?.getPathFromTo ? 3 : 1;
   for (const entity of candidates) {
-    const reason = !shouldTry(entity) ? 'unavailable for this hunt' : foodAnimalBlocker(bot, entity, memoryManager, blocks);
+    let reason = !shouldTry(entity) ? 'unavailable for this hunt' : null;
+    if (!reason && entityId === undefined) {
+      if (Math.abs(entity.position.y - origin.y) > 10) reason = 'too far above or below';
+      else if (navigationFailure(bot, 'animal', entity.position)) reason = 'recent route failure';
+      else if (botOnSurface && isInCave(bot, entity.position)) reason = 'in cave';
+    }
+    if (!reason) reason = foodAnimalBlocker(bot, entity, memoryManager, blocks);
     if (reason && diagnostics) {
       diagnostics.rejected ||= {};
       diagnostics.rejected[reason] = (diagnostics.rejected[reason] || 0) + 1;

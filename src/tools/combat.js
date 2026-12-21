@@ -7,6 +7,7 @@ const { pickupDropsNear } = require('./mining');
 const { fleeThreats } = require('../survival/escape');
 const { urgentThreats, RANGED_MOBS, visibleThreat } = require('../survival/threats');
 const { FOOD_DROPS, FoodApproachGoal, canHuntFoodAnimal, findFoodAnimal } = require('../survival/food-hunting');
+const { rememberNavigationFailure } = require('../bot/navigation-failures');
 const { goals } = require('mineflayer-pathfinder');
 const { navigateMiningGoal } = require('./mining-navigation');
 
@@ -145,10 +146,11 @@ function createCombatTools({ config, memoryManager }) {
         type: 'object',
         properties: {
           foodName: { type: 'string', description: 'Optional specific food item name.' },
+          allowRaw: { type: 'boolean', description: 'Allow eating raw meat (beef, porkchop, mutton, chicken, rabbit, fish). Defaults to true only when food <= 8 or health <= 8.' },
         },
         additionalProperties: false,
       },
-      async execute({ foodName }, { bot, abortSignal }) {
+      async execute({ foodName, allowRaw }, { bot, abortSignal }) {
         if (String(bot?.game?.gameMode || '').toLowerCase() === 'creative') {
           return {
             ok: true,
@@ -165,15 +167,25 @@ function createCombatTools({ config, memoryManager }) {
           };
         }
 
+        const rawAllowed = typeof allowRaw === 'boolean'
+          ? allowRaw
+          : Boolean(foodName) || (bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8;
         let item = null;
         if (foodName) {
           const norm = normalizeMinecraftName(foodName);
           item = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
         } else {
-          item = findBestFoodInInventory(bot);
+          item = findBestFoodInInventory(bot, { allowRaw: rawAllowed });
         }
 
         if (!item) {
+          if (!foodName && !rawAllowed && findBestFoodInInventory(bot, { allowRaw: true })) {
+            return {
+              ok: false,
+              errorCode: 'RAW_FOOD_ONLY',
+              error: 'Only raw meat is in inventory. Cook it in a furnace first, or pass allowRaw=true if urgent.',
+            };
+          }
           return {
             ok: false,
             errorCode: 'NO_FOOD_IN_INVENTORY',
@@ -193,7 +205,7 @@ function createCombatTools({ config, memoryManager }) {
             const norm = normalizeMinecraftName(foodName);
             nextItem = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
           } else {
-            nextItem = findBestFoodInInventory(bot);
+            nextItem = findBestFoodInInventory(bot, { allowRaw: rawAllowed });
           }
           if (!nextItem) break;
           await bot.equip(nextItem, 'hand');
@@ -509,7 +521,8 @@ function createCombatTools({ config, memoryManager }) {
                 if (bot.pvp.target !== target) done();
               };
               let checkedPosition = target.position.floored().toString();
-              let lastFeet = bot.entity.position.clone();
+              let bestDistance = bot.entity.position.distanceTo(target.position);
+              let lastHealth = target.health;
               let lastApproach = Date.now();
               let lastGuardCheck = 0;
               const onDeath = entity => {
@@ -527,8 +540,10 @@ function createCombatTools({ config, memoryManager }) {
                 if (!bot.entities?.[target.id] || target.isValid === false) return onAbort();
                 const now = Date.now();
                 const distance = bot.entity.position.distanceTo(target.position);
-                if ((distance <= (bot.pvp.attackRange ?? 3.2) && visibleThreat(bot, target)) || lastFeet.distanceTo(bot.entity.position) >= 0.35) {
-                  lastFeet = bot.entity.position.clone();
+                const dealtDamage = typeof target.health === 'number' && typeof lastHealth === 'number' && target.health < lastHealth;
+                if (dealtDamage) lastHealth = target.health;
+                if ((distance <= (bot.pvp.attackRange ?? 3.2) && visibleThreat(bot, target)) || dealtDamage || distance < bestDistance - 0.5) {
+                  bestDistance = Math.min(bestDistance, distance);
                   lastApproach = now;
                 } else if (now - lastApproach >= 6500) {
                   pathStalled = true;
@@ -575,6 +590,8 @@ function createCombatTools({ config, memoryManager }) {
               const gain = await collectHuntMeat(bot, target.position || mobPos, raw, before, abortSignal, danger);
               meatCollected += gain;
               if (gain > 0) mealsWithPickup++;
+            } else if ((pathStalled || attackTimedOut) && !abortSignal?.aborted) {
+              rememberNavigationFailure(bot, 'animal', target.position || mobPos, pathStalled ? 'FOOD_PATH_STALLED' : 'FOOD_HUNT_TIMEOUT');
             }
             if (attackTimedOut || huntBlocked) break;
           }

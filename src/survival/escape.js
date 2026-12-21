@@ -90,7 +90,7 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
   if (original) {
     movements = Object.assign(Object.create(original), {
       canDig: false, allowSprinting: true, allow1by1towers: false,
-      allowParkour: false, maxDropDown: 1, scafoldingBlocks: [],
+      allowParkour: true, maxDropDown: 2, scafoldingBlocks: [],
     });
     bot.pathfinder.setMovements?.(movements);
   }
