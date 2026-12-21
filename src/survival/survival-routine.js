@@ -1,5 +1,7 @@
 'use strict';
 
+const fs = require('fs');
+const path = require('path');
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { gameModeFrom } = require('../utils/game-mode');
@@ -7,7 +9,7 @@ const { evaluateSurvivalState, checkBlockBreakPermission } = require('../utils/s
 const { findBestFoodInInventory } = require('../bot/events');
 const { createLearnedRiskCost } = require('../bot/learned-navigation-risk');
 const { FUEL_ITEMS } = require('../planning/crafting-planner');
-const { urgentThreats, visibleThreat } = require('./threats');
+const { urgentThreats, visibleThreat, safeFeet } = require('./threats');
 const { FOOD_DROPS, findFoodAnimal } = require('./food-hunting');
 const { WOOL_COLORS, isOverworld, canSleepNow, sheepWool } = require('./night-survival');
 const { preferWalkableBlocks, logReachableFrom, logApproaches } = require('../tools/mining');
@@ -47,10 +49,11 @@ class SurvivalRoutine {
     this.visited = new Set();
     this.commandGeneration = 0;
     this.craftingFaults = new Map();
+    this.craftFailureCodes = new Map();
     this.automaticCraftingPaused = false;
   }
 
-  get holdsTasks() { return this.urgent || this.campHolding || this.bot?.isSleeping || this.survivalManager._emergencyRunning; }
+  get holdsTasks() { return this.urgent || this.campHolding || this.bot?.isSleeping || this.survivalManager._emergencyRunning || this.now() < this.resumeAfterThreat; }
 
   get localProgressionEnabled() {
     return this.config.safety.survivalLocalProgressionEnabled !== false && this.config.safety.survivalAutoStartEnabled !== false &&
@@ -69,6 +72,13 @@ class SurvivalRoutine {
     this.failureWarnings = new Map();
     this.lastActionLog = { label: null, at: -Infinity };
     this.harvestStreakFailures = 0;
+    this.stoneStreakFailures = 0;
+    this.huntStreakFailures = 0;
+    this.emergencyHideout = null;
+    this._idlePos = bot.entity.position.clone();
+    this._idleAt = this.now();
+    this._lastIdleNudgeAt = -Infinity;
+    this._lastLiveViewAt = -Infinity;
     this.modelHandoffReady = false;
     this.jobProgressAt = this.now();
     this.searchSteps = 0;
@@ -84,6 +94,7 @@ class SurvivalRoutine {
     this.pausedTaskId = null;
     this.suspended = false;
     this.craftingFaults.clear();
+    this.craftFailureCodes.clear();
     this.automaticCraftingPaused = false;
     this.nextFoodBreak = 0;
     this.nextHuntStatus = 0;
@@ -92,7 +103,7 @@ class SurvivalRoutine {
     this.needsCookingFuel = false;
     this.pendingIron = false;
     this.needsIronFuel = false;
-    this.onDeath = () => { this.dead = true; this.campHolding = false; this.scoreboard.death(); this.interrupt(); this.survivalManager._emergencyController?.abort(); };
+    this.onDeath = () => { this.dead = true; this.campHolding = false; this.emergencyHideout = null; this.scoreboard.death(); this.interrupt(); this.survivalManager._emergencyController?.abort(); };
     this.onSpawn = () => {
       this.dead = false;
       this.biomeSurvey = null;
@@ -114,6 +125,11 @@ class SurvivalRoutine {
       this.automaticCraftingPaused = false;
       this.lastActionLog = { label: null, at: -Infinity };
       this.harvestStreakFailures = 0;
+      this.huntStreakFailures = 0;
+      this.emergencyHideout = null;
+      this._idlePos = bot.entity.position.clone();
+      this._idleAt = this.now();
+      this._lastIdleNudgeAt = -Infinity;
     };
     let context = `${gameModeFrom(bot)}/${bot.game?.dimension}`;
     this.onGame = () => {
@@ -122,6 +138,7 @@ class SurvivalRoutine {
       context = current;
       this.biomeSurvey = null;
       this.campHolding = false;
+      this.emergencyHideout = null;
       this.jobProgressAt = this.now();
       this.modelHandoffReady = false;
       this.searchSteps = 0;
@@ -178,6 +195,7 @@ class SurvivalRoutine {
     this.suspended = false;
     this.campHolding = false;
     this.craftingFaults.clear();
+    this.craftFailureCodes.clear();
     this.automaticCraftingPaused = false;
     this.pausedTaskId = null; // A new human objective supersedes an old emergency resume.
     this.searchSteps = 0;
@@ -237,8 +255,16 @@ class SurvivalRoutine {
   }
 
   noteHuntStatus(message) {
-    if (this.now() < this.nextHuntStatus) return;
-    this.nextHuntStatus = this.now() + 15000;
+    const now = this.now();
+    const cooldownOnly = /\(unavailable for this hunt\)\.$/.test(message);
+    if (cooldownOnly) {
+      this.logger?.debug?.(`[Survival] ${message}`);
+      return;
+    }
+    if (now < this.nextHuntStatus || (this._lastHuntStatusMsg === message && now < (this._lastHuntStatusAt || 0) + 60000)) return;
+    this.nextHuntStatus = now + 15000;
+    this._lastHuntStatusMsg = message;
+    this._lastHuntStatusAt = now;
     this.logger?.info?.(`[Survival] ${message}`);
   }
 
@@ -397,6 +423,8 @@ class SurvivalRoutine {
 
   huntAction(bot, counts, { urgent = false, nearbyOnly = false } = {}) {
     if (this.pendingCooking || this.config.safety.allowFoodHunting === false || Object.keys(COOKING).some(name => counts[name] > 0)) return null;
+    if (!urgent && this.biome?.underground) return null;
+    if (!urgent && !this.ready({ key: 'hunt:stall:cooldown' })) return null;
     const armed = Object.keys(counts).some(name => /_(sword|axe)$/.test(name));
     if (!urgent && !armed && !nearbyOnly && this.config.safety.survivalBootstrapEnabled !== false) return null;
     const radius = nearbyOnly ? (armed ? 16 : 6) : 64;
@@ -426,7 +454,7 @@ class SurvivalRoutine {
     const woolCount = color => counts[`${color}_wool`] || 0;
     const bedColor = colors.find(color => woolCount(color) >= 3);
     if (!bedColor) {
-      if (this.config.safety.allowFoodHunting === false) return null;
+      if (this.config.safety.allowFoodHunting === false || this.biome?.underground) return null;
       const maxDistance = Math.min(48, this.config.safety.survivalSearchRadius ?? 64);
       const settings = { mobType: 'sheep', maxDistance, memoryManager: this.memoryManager };
       const eligible = sheep => this.ready({ key: `hunt:${sheep.id}` }) && this.routeReady(bot, `hunt:${sheep.id}`, sheep.position) && sheepWool(bot, sheep) !== null;
@@ -472,9 +500,10 @@ class SurvivalRoutine {
     const usesSticks = /_(?:pickaxe|axe|shovel)$/.test(target);
     const plank = names.find(n => n.endsWith('_planks') && counts[n] >= 2);
     const plankCount = names.filter(n => n.endsWith('_planks')).reduce((sum, n) => sum + counts[n], 0);
+    const hasMatchingWoodenPlanks = names.some(n => n.endsWith('_planks') && counts[n] >= 3);
     const needsTable = !table && !returnToTable;
-    const woodNeeded = needsTable || (target.startsWith('wooden_') && plankCount < 3) || (usesSticks && (counts.stick || 0) < 2 && !plank);
-    if (woodNeeded && plankCount < (needsTable ? 4 : 3)) {
+    const woodNeeded = needsTable || (target.startsWith('wooden_') && !hasMatchingWoodenPlanks) || (usesSticks && (counts.stick || 0) < 2 && !plank);
+    if (woodNeeded && (needsTable ? plankCount < 4 : !hasMatchingWoodenPlanks)) {
       const log = names.find(n => planksForWood(bot, n));
       if (log) return craft(planksForWood(bot, log), 4);
       return this.treeAction(bot);
@@ -483,11 +512,134 @@ class SurvivalRoutine {
     if (usesSticks && (counts.stick || 0) < 2) return craft('stick', 4);
     const stoneNeeded = target === 'furnace' ? 8 : target === 'stone_shovel' ? 1 : target.startsWith('stone_') ? 3 : 0;
     if ((counts.cobblestone || 0) < stoneNeeded) {
-      return this.harvest(bot, b => b.name === 'stone', 'Gather exposed stone for starter equipment', b =>
-        Math.abs(b.position.y - bot.entity.position.y) <= 3 &&
-        [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]].some(v => bot.blockAt(b.position.offset(...v))?.name === 'air'));
+      if (this.ready({ key: 'harvest:stone:cooldown' })) {
+        const exposed = this.harvest(bot, b => b.name === 'stone', 'Gather exposed stone for starter equipment', b =>
+          Math.abs(b.position.y - bot.entity.position.y) <= 3 &&
+          [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]].some(v => bot.blockAt(b.position.offset(...v))?.name === 'air'));
+        if (exposed) return exposed;
+      }
+      if (names.some(n => /_pickaxe$/.test(n)) && this.ready({ key: 'stone:staircase' })) {
+        return this.stoneStaircaseAction(bot);
+      }
+      return null;
     }
     return craft(target);
+  }
+
+  stoneStaircaseAction(bot) {
+    if (typeof bot.blockAt !== 'function' || !bot.entity?.position) return null;
+    const feet = bot.entity.position.floored();
+    const dim = bot.game?.dimension || 'overworld';
+    const dirs = [
+      { name: 'north', dx: 0, dz: -1 },
+      { name: 'east', dx: 1, dz: 0 },
+      { name: 'south', dx: 0, dz: 1 },
+      { name: 'west', dx: -1, dz: 0 },
+    ];
+    for (const d of dirs) {
+      let safe = true;
+      for (let step = 1; step <= 4 && safe; step++) {
+        const base = feet.offset(d.dx * step, -step, d.dz * step);
+        for (const dy of [0, 1, 2]) {
+          const p = base.offset(0, dy, 0);
+          if (this.memoryManager?.isProtectedPosition?.(p, dim)?.protected) { safe = false; break; }
+          const blk = bot.blockAt(p);
+          if (blk && /lava|water|flowing_lava|flowing_water/.test(blk.name || '')) { safe = false; break; }
+        }
+      }
+      if (!safe) continue;
+      return {
+        key: 'stone:staircase',
+        label: 'Dig a short safe staircase for cobblestone',
+        tool: 'excavate_pattern',
+        args: { pattern: 'stairs_down', direction: d.name, width: 1, height: 2, depth: 4, maxBlocks: 16 },
+        timeoutMs: 25000,
+        allowDig: true,
+        pickup: true,
+      };
+    }
+    return null;
+  }
+
+  emergencyHideoutAction(bot, counts, { urgent = false } = {}) {
+    if (!isOverworld(bot) || !Number.isFinite(bot.time?.timeOfDay) || typeof bot.blockAt !== 'function') return null;
+    const time = bot.time.timeOfDay;
+    const isNight = time >= 12541 && time <= 23458;
+    const feet = bot.entity.position.floored();
+    const dim = bot.game?.dimension || 'overworld';
+    const DISPOSABLE_RE = /^(?:dirt|cobblestone|cobbled_deepslate|netherrack|[a-z_]+_planks)$/;
+    const REPLACEABLE_RE = /^(?:air|cave_air|short_grass|tall_grass|fern)$/;
+
+    // Open our own hideout plug automatically at dawn (or if urgent exit needed)
+    if (this.emergencyHideout && this.emergencyHideout.dimension === dim) {
+      const h = this.emergencyHideout;
+      if (feet.distanceTo(h.center) > 2) {
+        this.emergencyHideout = null;
+      } else if (!isNight || urgent) {
+        const exit = h.exitBlock;
+        const blk = exit && bot.blockAt(exit);
+        if (blk && blk.boundingBox === 'block' && DISPOSABLE_RE.test(blk.name || '') &&
+            !this.memoryManager?.isProtectedPosition?.(exit, dim)?.protected && this.ready({ key: `hideout:open:${exit}` })) {
+          return {
+            key: `hideout:open:${exit}`,
+            label: 'Open emergency night hideout',
+            tool: 'mine_block',
+            args: { x: exit.x, y: exit.y, z: exit.z },
+            allowDig: true,
+            onResult: res => { if (res?.ok) this.emergencyHideout = null; },
+          };
+        }
+        this.emergencyHideout = null;
+        return null;
+      }
+    }
+
+    if (!isNight || urgent || this.campHolding || bot.isSleeping) return null;
+    if (Object.keys(counts).some(n => n.endsWith('_bed'))) return null;
+    const nearbyBeds = bot.findBlocks?.({ matching: b => b?.name?.endsWith?.('_bed'), maxDistance: 12, count: 1 }) || [];
+    if (nearbyBeds.length) return null;
+    if (this.memoryManager?.isProtectedPosition?.(feet, dim)?.protected) return null;
+
+    const slots = [
+      feet.offset(1, 0, 0), feet.offset(-1, 0, 0), feet.offset(0, 0, 1), feet.offset(0, 0, -1),
+      feet.offset(1, 1, 0), feet.offset(-1, 1, 0), feet.offset(0, 1, 1), feet.offset(0, 1, -1),
+      feet.offset(0, 2, 0), // roof last so walls close first
+    ];
+    const missing = slots.filter(p => bot.blockAt(p)?.boundingBox !== 'block');
+    if (missing.length === 0) {
+      this.emergencyHideout ||= { center: feet.clone(), dimension: dim, exitBlock: feet.offset(1, 1, 0) };
+      return { hold: true, label: 'Wait safely inside emergency hideout until dawn' };
+    }
+    if (!this.emergencyHideout && missing.length > 9) return null;
+    const blockEntry = Object.entries(counts)
+      .filter(([name, count]) => count > 0 && DISPOSABLE_RE.test(name))
+      .sort((a, b) => b[1] - a[1])[0];
+    if (!blockEntry) return null;
+    const totalDisposable = Object.entries(counts)
+      .filter(([name, count]) => count > 0 && DISPOSABLE_RE.test(name))
+      .reduce((sum, [, count]) => sum + count, 0);
+    if (!this.emergencyHideout && totalDisposable < Math.min(4, missing.length)) return null;
+
+    const target = missing.find(p => REPLACEABLE_RE.test(bot.blockAt(p)?.name || '') &&
+      !this.memoryManager?.isProtectedPosition?.(p, dim)?.protected &&
+      this.ready({ key: `hideout:place:${p}` }));
+    if (!target) return null;
+    const blockType = blockEntry[0];
+    return {
+      key: `hideout:place:${target}`,
+      label: `Seal emergency night hideout with ${blockType}`,
+      tool: 'place_block',
+      args: { blockType, x: target.x, y: target.y, z: target.z },
+      timeoutMs: 8000,
+      verify: () => bot.blockAt(target)?.boundingBox === 'block',
+      onResult: res => {
+        if (!res?.ok) return;
+        this.emergencyHideout ||= { center: feet.clone(), dimension: dim, exitBlock: null };
+        if (!this.emergencyHideout.exitBlock && (target.y === feet.y + 1 || target.y === feet.y + 2)) {
+          this.emergencyHideout.exitBlock = target.clone();
+        }
+      },
+    };
   }
 
   exploreAction(bot, purpose) {
@@ -521,9 +673,95 @@ class SurvivalRoutine {
     return rankWalkRoutes(bot, safe)[0]?.action || null;
   }
 
+  idleNudgeAction(bot, survival) {
+    if (typeof bot.blockAt !== 'function' || !bot.entity?.position) return null;
+    if (this.now() - (this._idleAt ?? this.now()) < 3000) return null;
+    if (this.now() - (this._lastIdleNudgeAt ?? -Infinity) < 4000) return null;
+    if (this.suspended || this.campHolding || bot.isSleeping || bot.targetDigBlock || bot._autoEating || this.pendingCooking) return null;
+    if (bot._playerNavigationActive || bot._followingPlayerName) return null;
+    if (this.taskManager.activeTask || this.taskManager.processing || this.taskManager.queue?.length) return null;
+    if (this.now() < this.resumeAfterThreat) return null;
+
+    const feet = bot.entity.position.floored();
+    const hostiles = survival?.nearbyHostiles || [];
+    const dim = bot.game?.dimension || 'overworld';
+    const candidates = [];
+    for (let dx = -4; dx <= 4; dx++) {
+      for (let dz = -4; dz <= 4; dz++) {
+        const dist = Math.hypot(dx, dz);
+        if (dist < 1.5 || dist > 4.5) continue;
+        for (const dy of [0, -1, 1, -2, 2]) {
+          const p = feet.offset(dx, dy, dz);
+          if (!safeFeet(bot, p)) continue;
+          if (this.memoryManager?.isProtectedPosition?.(p, dim)?.protected) continue;
+          const clearance = hostiles.length
+            ? Math.min(...hostiles.map(h => p.distanceTo(new Vec3(h.position.x, h.position.y, h.position.z))))
+            : 99;
+          const curClearance = hostiles.length
+            ? Math.min(...hostiles.map(h => bot.entity.position.distanceTo(new Vec3(h.position.x, h.position.y, h.position.z))))
+            : 99;
+          if (hostiles.length && clearance < curClearance - 0.5) continue;
+          if (!this.ready({ key: `idle:${p}` })) continue;
+          const key = `idle:${p}`;
+          candidates.push({
+            p,
+            key,
+            score: (hostiles.length ? clearance * 2 : 0) + (feet.y >= 85 && dy < 0 ? 1.5 : 0) + dist * 0.2,
+          });
+          break;
+        }
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => b.score - a.score);
+    const chosen = candidates[0].p;
+    this._lastIdleNudgeAt = this.now();
+    this._idleAt = this.now();
+    return {
+      key: `idle:${chosen}`,
+      label: 'Move off idle spot',
+      tool: 'move_to',
+      args: { x: chosen.x, y: chosen.y, z: chosen.z, range: 0.75, walkOnly: true },
+      timeoutMs: 4500,
+    };
+  }
+
   async tick() {
     const bot = this.bot;
     if (!this.isLive(bot)) { this.interrupt(); return; }
+    if (!this._idlePos || bot.entity.position.distanceTo(this._idlePos) >= 0.75) {
+      this._idlePos = bot.entity.position.clone();
+      this._idleAt = this.now();
+    }
+    if (typeof bot.blockAt === 'function' && !process.env.NODE_TEST_CONTEXT && this.now() - (this._lastLiveViewAt ?? -Infinity) >= 2000) {
+      this._lastLiveViewAt = this.now();
+      try {
+        const { buildSpatialSnapshot } = require('../tools/perception');
+        const snap = buildSpatialSnapshot(bot, { radius: 6 });
+        const time = bot.time?.timeOfDay ?? '?';
+        const phase = Number.isFinite(time) ? (time >= 12541 && time <= 23458 ? 'night' : time >= 11200 ? 'dusk' : 'day') : 'unknown';
+        const text = [
+          `Time: ${new Date(this.now()).toISOString()} | ${bot.username || 'bot'} @ (${snap.position.x}, ${snap.position.y}, ${snap.position.z}) facing ${snap.facing}`,
+          `HP: ${Math.round((bot.health ?? 20) * 10) / 10}/20 | Food: ${bot.food ?? 20}/20 | Phase: ${phase} (${time}) | skyLight: ${snap.skyLight} | inCave: ${snap.inCave}`,
+          `Job: ${this.job || 'idle'} | Standing on: ${snap.standingOn}`,
+          `Legend: ${snap.legend}`,
+          '',
+          '--- FIRST-PERSON VIEW (35x11) ---',
+          snap.firstPersonView,
+          '',
+          '--- TOP-DOWN MAP (North up) ---',
+          snap.topDownNorthUp,
+          '',
+          `Exits: ${JSON.stringify(snap.exits)}`,
+          `Entities: ${JSON.stringify(snap.entities.slice(0, 8))}`,
+          `Drops: ${JSON.stringify(snap.droppedItems.slice(0, 6))}`,
+        ].join('\n');
+        const outPath = path.join(process.cwd(), 'logs', 'live-view.txt');
+        fs.writeFile(outPath, text, () => {});
+      } catch (_err) {
+        // Live view dump is best-effort only
+      }
+    }
     this.biome = biomeAt(bot);
     if (!this.biomeSurvey || this.now() - this.biomeSurvey.at >= 10000 ||
         bot.entity.position.distanceTo(this.biomeSurvey.position) >= 16) {
@@ -553,19 +791,28 @@ class SurvivalRoutine {
       if (danger) {
         this.interrupt();
         if (threats.length && !this.survivalManager._emergencyRunning) return this.survivalManager.handleAttacked(bot, { proactive: true });
-      } else if (!this.urgent && (hungry || injured)) this.interrupt();
+      } else if (!this.urgent && (hungry || injured) &&
+        (!this.pendingCooking || (bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8)) this.interrupt();
       return;
     }
     if (this.survivalManager._emergencyRunning || (bot._autoEating && !threats.length)) return;
     if (survival.shouldRetreat) return this.survivalManager.handleCriticalHealth(bot, survival);
     if (threats.length) return this.survivalManager.handleAttacked(bot, { attacker: bot.entities?.[threats[0].id], proactive: true });
     if (danger || bot.pvp?.target) return;
+    if (this.now() < this.resumeAfterThreat) {
+      this.job = 'recover-after-threat';
+      const allowRaw = (bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8;
+      if ((bot.food ?? 20) < 18 && this.config.safety.autoEatEnabled !== false && findBestFoodInInventory(bot, { allowRaw }) && this.ready({ key: 'eat' })) {
+        return this.run(bot, { key: 'eat', label: 'Eat while recovering after a threat', tool: 'eat_food', args: { allowRaw } }, true);
+      }
+      return;
+    }
     if (this.taskManager.pendingModeHandoff && bot.entity?.onGround === false) return;
     const counts = this.counts(bot);
     const urgent = hungry || injured;
-    if (this.config.safety.autoEatEnabled !== false && (bot.food ?? 20) <= 8 && findBestFoodInInventory(bot) && this.ready({ key: 'eat' })) {
+    if (this.config.safety.autoEatEnabled !== false && (bot.food ?? 20) <= 8 && findBestFoodInInventory(bot, { allowRaw: true }) && this.ready({ key: 'eat' })) {
       this.job = 'eat';
-      return this.run(bot, { key: 'eat', label: 'Eat before leaving for camp', tool: 'eat_food', args: {} }, true);
+      return this.run(bot, { key: 'eat', label: 'Eat before leaving for camp', tool: 'eat_food', args: { allowRaw: true } }, true);
     }
     const playerMoving = bot._playerNavigationActive || bot._followingPlayerName;
     // Acquire usable local prerequisites before a village trip or optional
@@ -578,7 +825,12 @@ class SurvivalRoutine {
       if (starter) {
         this.job = 'starter-kit';
         if (this.ready(starter)) return this.run(bot, starter, false);
-        if (starter.tool === 'craft_item') return; // Keep the current workstation during a retry delay.
+        const lastCode = this.craftFailureCodes?.get(starter.key);
+        if (starter.tool === 'craft_item' && lastCode !== 'MISSING_INGREDIENTS') return; // Keep the current workstation during a transient retry delay.
+        if (starter.tool === 'craft_item' && lastCode === 'MISSING_INGREDIENTS') {
+          const wood = this.treeAction(bot);
+          if (this.ready(wood)) return this.run(bot, wood, false);
+        }
       }
     }
     if (this.localProgressionEnabled && !this.biome?.underground && !this.suspended && !this.campHolding && !playerMoving &&
@@ -597,26 +849,52 @@ class SurvivalRoutine {
     this.campHolding = false;
     if (this.config.safety.survivalBootstrapEnabled !== false && !this.suspended && !bot._playerNavigationActive && !bot._followingPlayerName &&
         (!this.taskManager.activeTask || bot.time?.timeOfDay >= 11200 || this.taskManager.activeTask.requestedBy === 'survival-starter')) {
+      const allowRawHere = (bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8;
       const canEatHere = this.config.safety.autoEatEnabled !== false &&
-        Boolean(findBestFoodInInventory(bot, { allowRaw: (bot.food ?? 20) <= 8 || (bot.health ?? 20) <= 8 }));
+        Boolean(findBestFoodInInventory(bot, { allowRaw: allowRawHere }));
       const camp = this.camp.action(bot, counts, this, { urgent: urgent && !canEatHere });
       if (camp?.hold) {
         this.campHolding = true;
         this.job = 'shelter';
-        if (urgent && canEatHere) return this.run(bot, { key: 'eat', label: 'Eat inside the camp shelter', tool: 'eat_food', args: {} }, true);
+        if (urgent && canEatHere) return this.run(bot, { key: 'eat', label: 'Eat inside the camp shelter', tool: 'eat_food', args: { allowRaw: allowRawHere } }, true);
         return;
       }
       if (camp && this.ready(camp)) {
-        this.job = 'prepare-camp';
-        return this.run(bot, camp, Boolean(this.taskManager.activeTask || this.pausedTaskId || urgent));
+        const active = this.taskManager.activeTask;
+        const canInterrupt = urgent || Boolean(this.pausedTaskId) ||
+          ['sleep_in_bed', 'activate_block'].includes(camp.tool) ||
+          /Enter the camp|Return to camp before nightfall/.test(camp.label || '');
+        if (!active || canInterrupt) {
+          this.job = 'prepare-camp';
+          return this.run(bot, camp, Boolean(urgent || this.pausedTaskId || (active && canInterrupt)));
+        }
       }
     }
     if (leavingShelter) this.taskManager._processNext();
     if (!this.suspended && !bot._playerNavigationActive && !bot._followingPlayerName) {
-      const night = this.nightAction(bot, counts, { prepare: !urgent && (!this.localProgressionEnabled ||
-        !Number.isFinite(bot.time?.timeOfDay) || bot.time.timeOfDay >= 6500) });
+      const active = this.taskManager.activeTask;
+      const isStarter = active?.requestedBy === 'survival-starter';
+      const allowPrep = !urgent && (!active || (isStarter && this.ready({ key: 'night:wool:interrupt' }))) &&
+        (!this.localProgressionEnabled || !Number.isFinite(bot.time?.timeOfDay) || bot.time.timeOfDay >= 6500);
+      const night = this.nightAction(bot, counts, { prepare: allowPrep });
       if (this.ready(night) && ((bot.food ?? 20) > 8 || !this.readyFoodCount(bot))) {
-        return this.run(bot, night, Boolean(this.taskManager.activeTask || this.pausedTaskId || night.tool === 'sleep_in_bed'));
+        const interruptActive = Boolean(this.pausedTaskId) || night.tool === 'sleep_in_bed' ||
+          (isStarter && this.ready({ key: 'night:wool:interrupt' }));
+        if (!active || interruptActive) {
+          return this.run(bot, night, Boolean(this.pausedTaskId || (active && interruptActive) || night.tool === 'sleep_in_bed'));
+        }
+      }
+      if (!active && !this.campHolding) {
+        const hideout = this.emergencyHideoutAction(bot, counts, { urgent });
+        if (hideout?.hold) {
+          this.campHolding = true;
+          this.job = 'emergency-shelter';
+          return;
+        }
+        if (hideout && this.ready(hideout)) {
+          this.job = 'emergency-shelter';
+          return this.run(bot, hideout, false);
+        }
       }
     }
     if (this.pausedTaskId && !hungry && !injured && !danger) {
@@ -630,14 +908,16 @@ class SurvivalRoutine {
     const mealTarget = this.config.safety.survivalCookedFoodReserve ?? 20;
     const meals = this.cookedFoodCount(bot);
     const starter = active?.requestedBy === 'survival-starter';
-    const needsFoodBreak = active && !this.suspended && !this.pausedTaskId && !bot._playerNavigationActive && !bot._followingPlayerName &&
-      this.now() >= this.nextFoodBreak && (starter ? meals < mealTarget : (bot.food ?? 20) < 20 && this.readyFoodCount(bot) === 0);
+    const isFoodRecovery = Boolean(starter && /\b(stock[- ]food|food)\b/i.test(active?.instruction || ''));
+    const needsFoodBreak = active && !isFoodRecovery && !this.suspended && !this.pausedTaskId && !bot._playerNavigationActive && !bot._followingPlayerName &&
+      this.now() >= this.nextFoodBreak && this.ready({ key: 'hunt:stall:cooldown' }) &&
+      (starter ? meals < mealTarget : (bot.food ?? 20) < 20 && this.readyFoodCount(bot) === 0);
     if (!urgent && needsFoodBreak) {
       const action = this.foodAction(bot, counts, { nearbyOnly: true });
       // Only pause healthy work for an immediate food source. Let the existing
       // hunger response handle exploration, station setup and fuel gathering.
       if (this.ready(action) && ['hunt_food', 'smelt_item'].includes(action.tool)) {
-        this.nextFoodBreak = this.now() + 20000;
+        this.nextFoodBreak = this.now() + 30000;
         return this.run(bot, { ...action, foodBreak: true }, true);
       }
     }
@@ -649,7 +929,7 @@ class SurvivalRoutine {
     if (!this.taskManager.activeTask) this.recoverCampBatch(bot);
     if (this.config.safety.autoEatEnabled !== false && urgent && findBestFoodInInventory(bot, { allowRaw })) {
       this.job = 'eat';
-      action = { key: 'eat', label: 'Eat before hunger becomes dangerous', tool: 'eat_food', args: {} };
+      action = { key: 'eat', label: 'Eat before hunger becomes dangerous', tool: 'eat_food', args: { allowRaw } };
       if (!this.ready(action)) return;
     } else if ((needsSupplies && (urgent || !local)) || this.pendingCooking) {
       this.job = 'stock-food';
@@ -680,13 +960,21 @@ class SurvivalRoutine {
     }
     if (!action && (urgent || needsSupplies || needsStarter || (local && this.job !== 'ready')) && !this.suspended) {
       const feet = bot.entity.position.floored();
-      const surface = { key: 'biome:surface', label: 'Look for a safe route out of the cave', tool: 'go_to_surface',
+      const surfaceWalk = { key: 'biome:surface', label: 'Look for a safe route out of the cave', tool: 'go_to_surface',
         args: { searchRadius: 6, walkOnly: true }, routeTarget: feet };
-      if (this.biome?.underground && (needsStarter || readyFoodPoints(bot) < (this.config.safety.survivalFoodReserve ?? 24)) &&
-          this.ready(surface) && this.routeReady(bot, surface.key, feet)) action = surface;
-      else action = this.exploreAction(bot, urgent ? 'food' : needsStarter ? 'wood' : needsSupplies ? 'food' : null);
+      const surfaceClimb = { key: 'biome:surface:dig', label: 'Dig a safe way out of the cave', tool: 'go_to_surface',
+        args: { searchRadius: 8, walkOnly: false }, timeoutMs: 45000, allowDig: true, routeTarget: feet };
+      if (this.biome?.underground && (needsStarter || readyFoodPoints(bot) < (this.config.safety.survivalFoodReserve ?? 24))) {
+        if (this.ready(surfaceWalk) && this.routeReady(bot, surfaceWalk.key, feet)) action = surfaceWalk;
+        else if (this.ready(surfaceClimb) && this.routeReady(bot, surfaceClimb.key, feet)) action = surfaceClimb;
+      }
+      if (!action) action = this.exploreAction(bot, urgent ? 'food' : needsStarter ? 'wood' : needsSupplies ? 'food' : null);
     }
-    if (!action) return;
+    if (!action) {
+      const nudge = this.idleNudgeAction(bot, survival);
+      if (nudge) return this.run(bot, nudge, false);
+      return;
+    }
     return this.run(bot, action, urgent);
   }
 
@@ -716,7 +1004,7 @@ class SurvivalRoutine {
       const oldDig = movements?.canDig;
       const oldSprint = movements?.allowSprinting;
       if (movements) {
-        movements.canDig = false; // Searching for food must not tunnel through houses.
+        if (!action.allowDig) movements.canDig = false; // Searching for food must not tunnel through houses.
         movements.allowSprinting = false; // Conserve hunger while finding a supply.
       }
       const beforeReserve = this.foodReserve(bot);
@@ -781,8 +1069,13 @@ class SurvivalRoutine {
         else if (searching) this.searchSteps++;
         if (action.tool === 'craft_item') {
           const name = action.args.itemName;
-          if (craftedGain > 0) this.craftingFaults.delete(name);
-          else if (result.ok || /^CRAFT_(OUTPUT|RESULT|SYNC)|^INVENTORY_BUSY$/.test(result.errorCode || '')) {
+          if (craftedGain > 0) {
+            this.craftingFaults.delete(name);
+            this.craftFailureCodes?.delete(action.key);
+          } else if (result.errorCode) {
+            this.craftFailureCodes?.set(action.key, result.errorCode);
+          }
+          if (craftedGain <= 0 && (result.ok || /^CRAFT_(OUTPUT|RESULT|SYNC)|^INVENTORY_BUSY$/.test(result.errorCode || ''))) {
             const failures = (this.craftingFaults.get(name) || 0) + 1;
             this.craftingFaults.set(name, failures);
             if (failures >= 2) {
@@ -797,17 +1090,38 @@ class SurvivalRoutine {
           if (action.foodBreak) this.nextFoodBreak = this.now() + 3000;
           const count = (this.failureCounts.get(action.key) || 0) + 1;
           this.failureCounts.set(action.key, count);
-          const backoffMs = action.tool === 'eat_food' ? 3000 : Math.min(300000, 30000 * Math.pow(2, count - 1));
           const code = result.errorCode || 'NO_VERIFIED_OUTPUT';
+          const backoffMs = action.tool === 'eat_food' ? 3000
+            : action.tool === 'craft_item' && code === 'MISSING_INGREDIENTS' ? 5000
+            : Math.min(300000, 30000 * Math.pow(2, count - 1));
           if (action.routeTarget && (ROUTE_FAILURE.test(code) || deadlineExpired)) {
             if (this.routeFailures.size >= 128) this.routeFailures.delete(this.routeFailures.keys().next().value);
             this.routeFailures.set(action.key, { context: routeKey(bot, action.routeTarget), until: this.now() + backoffMs });
           } else this.failures.set(action.key, this.now() + backoffMs);
+          if (action.tool === 'hunt_food' && /bed wool/.test(action.label || '')) {
+            // Avoid repeatedly cancelling active starter work when sheep wool hunts fail.
+            this.failures.set('night:wool:interrupt', this.now() + 120000);
+          }
+          if (action.tool === 'hunt_food') {
+            this.huntStreakFailures = (this.huntStreakFailures || 0) + 1;
+            if (this.huntStreakFailures >= 2) {
+              const coolMs = Math.min(120000, 30000 * Math.pow(2, this.huntStreakFailures - 2));
+              this.failures.set('hunt:stall:cooldown', this.now() + coolMs);
+              this.nextFoodBreak = Math.max(this.nextFoodBreak || 0, this.now() + coolMs);
+            }
+          }
           if (action.label === 'Gather nearby tree wood') {
             this.harvestStreakFailures = (this.harvestStreakFailures || 0) + 1;
             if (this.harvestStreakFailures >= 3) {
               this.failures.set('harvest:wood:cooldown', this.now() + 15000);
               this.harvestStreakFailures = 0;
+            }
+          }
+          if (action.label === 'Gather exposed stone for starter equipment') {
+            this.stoneStreakFailures = (this.stoneStreakFailures || 0) + 1;
+            if (this.stoneStreakFailures >= 2) {
+              this.failures.set('harvest:stone:cooldown', this.now() + 20000);
+              this.stoneStreakFailures = 0;
             }
           }
           const message = `[Survival] ${action.label} failed (${code}); retry deferred for ${Math.round(backoffMs / 1000)} seconds. ${result.error || ''}`;
@@ -820,9 +1134,17 @@ class SurvivalRoutine {
           }
         } else {
           if (progressed) this.jobProgressAt = this.now();
+          if (action.tool === 'hunt_food') {
+            this.huntStreakFailures = 0;
+            this.failures.delete('hunt:stall:cooldown');
+          }
           if (action.label === 'Gather nearby tree wood') {
             this.harvestStreakFailures = 0;
             this.failures.delete('harvest:wood:cooldown');
+          }
+          if (action.label === 'Gather exposed stone for starter equipment') {
+            this.stoneStreakFailures = 0;
+            this.failures.delete('harvest:stone:cooldown');
           }
           this.failureCounts.delete(action.key);
           this.routeFailures.delete(action.key);
