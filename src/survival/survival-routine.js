@@ -430,8 +430,25 @@ class SurvivalRoutine {
     const radius = nearbyOnly ? (armed ? 16 : 6) : 64;
     const maxDistance = Math.min(radius, this.config.safety.survivalSearchRadius ?? 64);
     const diagnostics = {};
-    const animal = findFoodAnimal(bot, { maxDistance, memoryManager: this.memoryManager,
-      shouldTry: entity => this.ready({ key: `hunt:${entity.id}` }) && this.routeReady(bot, `hunt:${entity.id}`, entity.position), diagnostics });
+    const shouldTry = entity => this.ready({ key: `hunt:${entity.id}` }) && this.routeReady(bot, `hunt:${entity.id}`, entity.position);
+    let animal = null;
+    const brain = this.memoryManager?.experienceBrain;
+    if (brain?.rankTargets && bot.entities) {
+      const seenTypes = [...new Set(Object.values(bot.entities)
+        .filter(e => e?.position && Object.hasOwn(FOOD_DROPS, e.name) && bot.entity.position.distanceTo(e.position) <= maxDistance)
+        .map(e => e.name))];
+      if (seenTypes.length > 1) {
+        const ranked = brain.rankTargets('hunt_food', seenTypes, { bot });
+        for (const choice of ranked) {
+          if (choice.shouldCoolDown) continue;
+          animal = findFoodAnimal(bot, { mobType: choice.target, maxDistance, memoryManager: this.memoryManager, shouldTry, diagnostics });
+          if (animal) break;
+        }
+      }
+    }
+    if (!animal) {
+      animal = findFoodAnimal(bot, { maxDistance, memoryManager: this.memoryManager, shouldTry, diagnostics });
+    }
     if (!animal) {
       if (diagnostics.seen) this.noteHuntStatus(`Detected ${diagnostics.seen} nearby food animals but found no eligible hunt (${Object.keys(diagnostics.rejected || {}).join(', ')}).`);
       return null;
@@ -486,9 +503,14 @@ class SurvivalRoutine {
     const advancedAxe = has(/^(stone|iron|diamond|netherite)_axe$/);
     const hasPick = advancedPick || has(/^(wooden|golden)_pickaxe$/);
     const hasAxe = advancedAxe || has(/^(wooden|golden)_axe$/);
+    const hasRawMeat = Object.keys(COOKING).some(name => (counts[name] || 0) > 0);
+    const hasShield = (counts.shield || 0) > 0 || bot.inventory?.slots?.[45]?.name === 'shield';
     const station = name => (counts[name] || 0) > 0 || this.camp.hasStation(bot, name) ||
       Boolean(bot.findBlock?.({ matching: bot.registry?.blocksByName?.[name]?.id ?? -1, maxDistance: 8 }));
-    return !hasPick ? 'wooden_pickaxe' : !hasAxe ? 'wooden_axe' : !advancedPick ? 'stone_pickaxe' : !advancedAxe ? 'stone_axe' : !station('furnace') ? 'furnace' : null;
+    if (!hasPick) return 'wooden_pickaxe';
+    if (hasRawMeat && !station('furnace')) return 'furnace';
+    if (!hasShield && (counts.iron_ingot || 0) >= 1) return 'shield';
+    return !hasAxe ? 'wooden_axe' : !advancedPick ? 'stone_pickaxe' : !advancedAxe ? 'stone_axe' : !station('furnace') ? 'furnace' : null;
   }
 
   starterAction(bot, counts, target = this.starterTarget(bot, counts)) {
@@ -500,10 +522,11 @@ class SurvivalRoutine {
     const usesSticks = /_(?:pickaxe|axe|shovel)$/.test(target);
     const plank = names.find(n => n.endsWith('_planks') && counts[n] >= 2);
     const plankCount = names.filter(n => n.endsWith('_planks')).reduce((sum, n) => sum + counts[n], 0);
-    const hasMatchingWoodenPlanks = names.some(n => n.endsWith('_planks') && counts[n] >= 3);
+    const hasMatchingWoodenPlanks = names.some(n => n.endsWith('_planks') && counts[n] >= (target === 'shield' ? 6 : 3));
     const needsTable = !table && !returnToTable;
-    const woodNeeded = needsTable || (target.startsWith('wooden_') && !hasMatchingWoodenPlanks) || (usesSticks && (counts.stick || 0) < 2 && !plank);
-    if (woodNeeded && (needsTable ? plankCount < 4 : !hasMatchingWoodenPlanks)) {
+    const woodNeeded = needsTable || (target.startsWith('wooden_') && !hasMatchingWoodenPlanks) ||
+      (target === 'shield' && plankCount < 6) || (usesSticks && (counts.stick || 0) < 2 && !plank);
+    if (woodNeeded && (needsTable ? plankCount < 4 : target === 'shield' ? plankCount < 6 : !hasMatchingWoodenPlanks)) {
       const log = names.find(n => planksForWood(bot, n));
       if (log) return craft(planksForWood(bot, log), 4);
       return this.treeAction(bot);
@@ -512,7 +535,11 @@ class SurvivalRoutine {
     if (usesSticks && (counts.stick || 0) < 2) return craft('stick', 4);
     const stoneNeeded = target === 'furnace' ? 8 : target === 'stone_shovel' ? 1 : target.startsWith('stone_') ? 3 : 0;
     if ((counts.cobblestone || 0) < stoneNeeded) {
-      if (this.ready({ key: 'harvest:stone:cooldown' })) {
+      const brain = this.memoryManager?.experienceBrain;
+      const stoneFb = brain?.getActionFeedback?.('mine_block', 'stone', { bot });
+      const stairFb = brain?.getActionFeedback?.('excavate_pattern', 'stairs_down', { bot });
+      const preferStairs = Boolean(stoneFb?.shouldDeprioritize && (stairFb?.avgQ ?? 0) >= (stoneFb?.avgQ ?? 0));
+      if (!preferStairs && this.ready({ key: 'harvest:stone:cooldown' })) {
         const exposed = this.harvest(bot, b => b.name === 'stone', 'Gather exposed stone for starter equipment', b =>
           Math.abs(b.position.y - bot.entity.position.y) <= 3 &&
           [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, -1]].some(v => bot.blockAt(b.position.offset(...v))?.name === 'air'));

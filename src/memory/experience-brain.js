@@ -14,6 +14,7 @@ const { scopeFor, liveContext, sameContext } = require('../bot/runtime-context')
 const { getModeProfile, normalizeGameMode } = require('../utils/game-mode');
 const { assessAction, isObservationTool, retrySignature, RETRY_ERRORS } = require('./action-evidence');
 const { DailyJournal } = require('./daily-journal');
+const { biomeAt } = require('../survival/biome');
 
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
 const STOP_WORDS = new Set(['the', 'and', 'this', 'that', 'with', 'from', 'then', 'please', 'now', 'again', 'into', 'your']);
@@ -37,8 +38,18 @@ function captureLearningState(bot) {
   const hostiles = Object.values(bot.entities || {}).filter(e => e !== bot.entity && e.position &&
     (e.type === 'hostile' || HOSTILE_MOB_TYPES.has(e.name)) && p.distanceTo?.(e.position) < 20)
     .map(e => e.name).slice(0, 5);
+  let biome = 'unknown';
+  let exposure = 'open';
+  try {
+    const info = biomeAt(bot);
+    if (info?.name) biome = String(info.name).toLowerCase().replace(/^minecraft:/, '');
+    if (info?.underground) exposure = 'cave';
+  } catch (_err) {
+    // Lightweight mock bots may omit biome metadata
+  }
   return { health: Number.isFinite(bot.health) ? bot.health : 20, food: Number.isFinite(bot.food) ? bot.food : 20,
     gameMode: liveContext(bot).gameMode,
+    biome, exposure,
     dimension: bot.game?.dimension || 'overworld', position: { x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) },
     inventory, heldItem: bot.heldItem?.name || null, saturation: bot.foodSaturation || 0,
     worldSession: bot._learningWorldSession || null, worldRevision: bot._learningWorldRevision || 0,
@@ -50,7 +61,11 @@ function contextFor(state, critical = 5) {
   if (!state) return 'unspawned';
   const health = state.health <= critical ? 'critical' : state.health < 16 ? 'hurt' : 'healthy';
   const tier = ['netherite', 'diamond', 'iron', 'stone', 'wooden'].find(t => state.inventory[`${t}_pickaxe`]) || 'none';
-  return [state.dimension, Math.floor(state.position.x / 16), Math.floor(state.position.z / 16), health,
+  // Group by biome + exposure (open/cave) instead of exact chunk coords so
+  // learned Q-values transfer across the whole world instead of resetting every 16 blocks.
+  const biome = state.biome || 'unknown';
+  const exposure = state.exposure || 'open';
+  return [state.dimension, biome, exposure, health,
     state.food < 10 ? 'hungry' : 'fed', state.hostiles.length ? 'hostiles' : 'clear', tier,
     (state.armor || []).filter(Boolean).join(',') || 'unarmored', state.offHand || 'empty-offhand', `mode:${state.gameMode || 'unknown'}`].join('|');
 }
@@ -93,7 +108,28 @@ class ExperienceBrain extends EventEmitter {
     if (this.enabled) {
       if (config.learning?.writeSkills !== false) fs.mkdirSync(this.skillsDir, { recursive: true });
       this.db.prepare('INSERT OR IGNORE INTO brain_metrics(scope) VALUES (?)').run(this.scope);
+      this._safe(() => this.pruneLegacyPoisonedValues());
     }
+  }
+
+  /**
+   * Clean legacy chunk-locked or emergency-fault poisoned Q-values (e.g. flee: -2368)
+   * while preserving physical brain_hazards and normal positive/negative experience.
+   */
+  pruneLegacyPoisonedValues() {
+    if (!this.db?.open) return { deleted: 0, clamped: 0 };
+    const emergencyNames = [...NON_FAULT_EMERGENCY_TOOLS];
+    const placeholders = emergencyNames.map(() => '?').join(',');
+    const deleted = this.db.prepare(
+      `DELETE FROM brain_action_values WHERE scope=? AND tool_name IN (${placeholders}) AND q_value < -50`
+    ).run(this.scope, ...emergencyNames).changes || 0;
+    const clamped = this.db.prepare(
+      `UPDATE brain_action_values SET q_value = -10 WHERE scope=? AND q_value < -50`
+    ).run(this.scope).changes || 0;
+    if ((deleted || clamped) && this.logger) {
+      this.logger.info?.(`ExperienceBrain cleaned poisoned Q-values (deleted=${deleted} emergency rows, clamped=${clamped} extreme rows).`);
+    }
+    return { deleted, clamped };
   }
 
   _clean(value) { return redactSecrets(value, [this.config.openrouter?.apiKey, this.config.nous?.apiKey].filter(Boolean)); }
@@ -577,21 +613,26 @@ class ExperienceBrain extends EventEmitter {
     const dim = dimension || ctx.dimension || 'overworld';
     const mode = gameMode || ctx.gameMode || 'survival';
     try {
-      const rows = this.db.prepare(`SELECT visits, safe_successes, failures, q_value, last_seen_at FROM brain_action_values
+      const biome = bot ? (biomeAt(bot)?.name || '').toLowerCase().replace(/^minecraft:/, '') : '';
+      const rows = this.db.prepare(`SELECT visits, safe_successes, failures, q_value, context_key, last_seen_at FROM brain_action_values
         WHERE scope=? AND tool_name=? AND target=? AND dimension=? AND context_key LIKE ?
-        ORDER BY last_seen_at DESC LIMIT 12`)
+        ORDER BY last_seen_at DESC LIMIT 20`)
         .all(this.scope, toolName, String(target || ''), dim, `%|mode:${mode}`);
       if (!rows.length) return neutral;
-      const visits = rows.reduce((s, r) => s + r.visits, 0);
-      const safeSuccesses = rows.reduce((s, r) => s + r.safe_successes, 0);
-      const failures = rows.reduce((s, r) => s + r.failures, 0);
-      const avgQ = rows.reduce((s, r) => s + r.q_value * r.visits, 0) / Math.max(1, visits);
+      const biomeRows = biome ? rows.filter(r => r.context_key.includes(`|${biome}|`)) : [];
+      const active = biomeRows.length ? biomeRows : rows;
+      const visits = active.reduce((s, r) => s + r.visits, 0);
+      const safeSuccesses = active.reduce((s, r) => s + r.safe_successes, 0);
+      const failures = active.reduce((s, r) => s + r.failures, 0);
+      const avgQ = active.reduce((s, r) => s + r.q_value * r.visits, 0) / Math.max(1, visits);
+      const successRate = visits > 0 ? safeSuccesses / visits : 0.5;
       const recentCutoff = this.now() - 120000;
-      const recentlySeen = rows.some(r => Date.parse(r.last_seen_at) >= recentCutoff);
+      const recentlySeen = active.some(r => Date.parse(r.last_seen_at) >= recentCutoff);
       return {
         visits,
         safeSuccesses,
         failures,
+        successRate: Math.round(successRate * 100) / 100,
         avgQ: Math.round(avgQ * 100) / 100,
         shouldDeprioritize: avgQ < 0 && failures > safeSuccesses,
         shouldCoolDown: recentlySeen && failures >= 3 && avgQ < -0.5 && safeSuccesses === 0,
@@ -599,6 +640,20 @@ class ExperienceBrain extends EventEmitter {
     } catch (_) {
       return neutral;
     }
+  }
+
+  /**
+   * Score/rank candidate targets using learned biome-generalized Q-values plus
+   * an exploration bonus for under-tried choices (UCB-like bonus).
+   */
+  rankTargets(toolName, targets = [], { bot = null, dimension = null, gameMode = null } = {}) {
+    return targets.map(target => {
+      const fb = this.getActionFeedback(toolName, target, { bot, dimension, gameMode });
+      // Under-explored options get a gentle optimism bonus so the bot discovers what works.
+      const exploreBonus = fb.visits === 0 ? 0.6 : Math.min(0.6, 1.2 / Math.sqrt(fb.visits + 1));
+      const score = fb.avgQ + (fb.successRate ?? 0.5) * 1.5 + exploreBonus - (fb.shouldCoolDown ? 5 : 0);
+      return { target, score: Math.round(score * 100) / 100, ...fb };
+    }).sort((a, b) => b.score - a.score);
   }
 
   listSkills(limit = 15) {
