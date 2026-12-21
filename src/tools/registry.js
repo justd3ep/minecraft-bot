@@ -400,7 +400,7 @@ class ToolRegistry {
 
       const message = `Tool "${name}" failed (${errorCode}): ${err?.message || err}`;
       // tool-caller.js already logs a single blocked warning for task calls.
-      if (context.backgroundSurvival || context.task) this.logger?.debug?.(message);
+      if (context.backgroundSurvival || context.task || context.toolCallerReportsFailures) this.logger?.debug?.(message);
       else this.logger?.warn?.(message);
 
       return {

@@ -76,6 +76,8 @@ class ToolCaller {
     const efficiency = ensureEfficiencyState(progress);
     const requestLimit = this.config?.ai?.maxRequestsPerTask ?? 40;
     const observationLimit = this.config?.ai?.maxObservationCalls ?? 6;
+    const noProgressTimeoutMs = this.config?.ai?.noProgressTimeoutMs ?? 60000;
+    if (!Number.isFinite(efficiency.lastProgressAt)) efficiency.lastProgressAt = Date.now();
     const structureObjective = getTaskStructureObjective(toolContext?.task);
     const providerConfig = this.openrouter.getProviderConfig?.() || this.config?.openrouter || {};
     const maxOutputTokens = this.config?.ai?.maxDecisionTokens ?? 4096;
@@ -95,6 +97,7 @@ class ToolCaller {
       ? (this.observationCache.get(cacheOwner) || new Map()) : new Map();
     if (cacheOwner) this.observationCache.set(cacheOwner, observationCache);
     const executeCached = async (name, args, context) => {
+      context = { ...context, toolCallerReportsFailures: true };
       if (!isObservation(name, args) || (name === 'rollback_structure_edits' && args?.previewOnly === true)) {
         return this.registry.executeTool(name, args, context);
       }
@@ -106,6 +109,7 @@ class ToolCaller {
       return result;
     };
     const trackResult = (name, args, result) => {
+      if (result?.ok === false && /PATH|STUCK|REACH|SURFACE|ELEVATED_WOOD|ROUTE_FAILURE/.test(result.errorCode || '')) observationCache.clear();
       if (name === 'run_checklist' && Array.isArray(result?.stepResults)) return; // Executed checklists count their substeps individually.
       let verifiedProgress = false;
       if (['build_blueprint', 'build_schematic', 'continue_project', 'edit_structure', 'add_upper_floor', 'place_block'].includes(name)) {
@@ -204,6 +208,7 @@ class ToolCaller {
         efficiency.setupSeen = {};
         efficiency.failures = {};
         efficiency.repeatedObservations = 0;
+        efficiency.lastProgressAt = Date.now();
         observationCache.clear();
       }
       if (result?.ok === false && !(isBuildMutation && madeBuildChange)) {
@@ -252,6 +257,9 @@ class ToolCaller {
       }
       if (efficiency.requests >= requestLimit) {
         return blocked('TASK_REQUEST_LIMIT', `Stopped at the task limit of ${requestLimit} AI requests. Objective remains incomplete.`);
+      }
+      if (rounds >= 1 && actionObjective && Date.now() - efficiency.lastProgressAt >= noProgressTimeoutMs) {
+        return blocked('NO_PROGRESS_TIMEOUT', `Stopped after ${Math.round(noProgressTimeoutMs / 1000)}s with no verified progress. Handing control back instead of looping.`);
       }
       if (actionObjective && efficiency.observations >= 3) {
         workingMessages.push({

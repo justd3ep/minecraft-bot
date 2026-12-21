@@ -143,6 +143,7 @@ function buildConfig(overrides = {}) {
       maxDecisionTokens: parseNumber(env.AI_MAX_DECISION_TOKENS, 4096, { min: 128, max: 16384 }),
       maxOutputRecoveries: parseNumber(env.AI_MAX_OUTPUT_RECOVERIES, 2, { min: 0, max: 4 }),
       maxObservationCalls: parseNumber(env.AI_MAX_OBSERVATION_CALLS, 6, { min: 3, max: 30 }),
+      noProgressTimeoutMs: parseNumber(env.AI_NO_PROGRESS_TIMEOUT_MS, 60000, { min: 15000, max: 300000 }),
       decisionIntervalMs: parseNumber(env.AI_DECISION_INTERVAL_MS, 300, { min: 0, max: 60000 }),
       contextHistoryLimit: parseNumber(env.AI_CONTEXT_HISTORY_LIMIT, 24, { min: 4, max: 100 }),
       requestsPerMinuteLimit: parseNumber(env.AI_REQUESTS_PER_MINUTE_LIMIT, 20, { min: 1, max: 120 }),

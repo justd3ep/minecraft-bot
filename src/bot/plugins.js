@@ -79,7 +79,10 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
     }
   }
 
-  // Protect storage containers and player-built zones during pathfinding
+  // Protect storage containers, smelting blocks (may hold items), beds, and
+  // high-value blocks. Portable crafting_table blocks are only strongly
+  // discouraged (cost +25) outside protected zones so a lone table dropped in
+  // a pit can be picked back up instead of trapping the bot.
   const protectedBlockNames = [
     'chest',
     'trapped_chest',
@@ -88,7 +91,6 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
     'furnace',
     'blast_furnace',
     'smoker',
-    'crafting_table',
     'enchanting_table',
     'anvil',
     'bed',
@@ -97,6 +99,18 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
     if (blocksByName[name]) {
       movements.blocksCantBreak.add(blocksByName[name].id);
     }
+  }
+
+  if (blocksByName.crafting_table) {
+    const craftingTableId = blocksByName.crafting_table.id;
+    movements.exclusionAreasBreak.push((block) => {
+      if (!block || block.type !== craftingTableId) return 0;
+      if (memoryManager && !config?.safety?.allowPlayerStructureBreaking && block.position) {
+        const check = memoryManager.isProtectedPosition(block.position);
+        if (check.protected) return 1000;
+      }
+      return 25;
+    });
   }
 
   if (memoryManager && !config?.safety?.allowPlayerStructureBreaking) {

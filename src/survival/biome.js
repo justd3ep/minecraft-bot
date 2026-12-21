@@ -16,11 +16,21 @@ function biomeAt(bot, position = bot.entity?.position) {
   if (!name) return null;
   const id = name.replace(/^minecraft:/, '');
   const overworld = /^(?:minecraft:)?overworld$/.test(bot.game?.dimension || '');
+  const lowSky = typeof block.skyLight === 'number' && block.skyLight <= 2;
+  let caveRoof = false;
+  if (overworld && lowSky && position.y >= 50) {
+    let solidAbove = 0;
+    for (let dy = 2; dy <= 16; dy++) {
+      const above = bot.blockAt(feet.offset(0, dy, 0), false);
+      if (above?.boundingBox === 'block') solidAbove++;
+      if (solidAbove >= 2) { caveRoof = true; break; }
+    }
+  }
   return {
     name: id,
     forest: FOREST_BIOME.test(id),
     village: VILLAGE_BIOMES.has(id),
-    underground: overworld && (CAVE_BIOMES.has(id) || (position.y < 50 && typeof block.skyLight === 'number' && block.skyLight <= 2)),
+    underground: overworld && (CAVE_BIOMES.has(id) || (lowSky && (position.y < 50 || caveRoof))),
   };
 }
 
