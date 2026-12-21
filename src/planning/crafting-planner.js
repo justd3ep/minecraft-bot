@@ -2,6 +2,7 @@
 
 const minecraftData = require('minecraft-data');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { woodPlankRecipes } = require('./wood-recipes');
 
 const SMELTING_SOURCES = {
   iron_ingot: ['raw_iron', 'iron_ore', 'deepslate_iron_ore'],
@@ -171,7 +172,7 @@ class CraftingPlanner {
   _pickBestRecipe(targetName, virtualInv) {
     const itemId = this.getItemId(targetName);
     if (itemId === null) return null;
-    const recipes = this.mcData.recipes[itemId];
+    const recipes = [...(this.mcData.recipes[itemId] || []), ...woodPlankRecipes(this.mcData, targetName)];
     if (!Array.isArray(recipes) || recipes.length === 0) return null;
 
     const scored = recipes

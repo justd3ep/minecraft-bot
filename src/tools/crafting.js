@@ -8,6 +8,7 @@ const { CraftingPlanner, SMELTING_SOURCES, FUEL_ITEMS } = require('../planning/c
 const { summarizeInventory, countItem } = require('./inventory');
 const { isCreativeMode, ensureCreativeItem } = require('../utils/creative');
 const { craftConfirmed } = require('../bot/crafting');
+const { woodPlankRecipes } = require('../planning/wood-recipes');
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -231,6 +232,11 @@ function createCraftingTools({ memoryManager }) {
 
         // First try 2x2 inventory crafting
         let recipes = bot.recipesFor(item.id, null, 1, null);
+        if ((!recipes || !recipes.length) && target.endsWith('_planks')) {
+          const { Recipe } = require('prismarine-recipe')(bot.registry);
+          recipes = woodPlankRecipes(bot.registry, target).map(raw => new Recipe(raw))
+            .filter(recipe => getMaxCraftIterations(bot, recipe) >= 1);
+        }
         let craftingTable = null;
 
         if (!recipes || recipes.length === 0) {
