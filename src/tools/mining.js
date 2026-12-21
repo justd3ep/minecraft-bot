@@ -555,11 +555,16 @@ async function walkToHarvestStand(bot, target, stands, signal) {
   if (!logReachableFrom(bot, target)) throw Object.assign(new Error('The selected footing no longer gives clear reach to the block.'), { code: 'HARVEST_OUT_OF_REACH' });
 }
 
-async function walkWithoutDigging(bot, goal, signal, maxMs) {
+async function walkWithoutDigging(bot, goal, signal, maxMs, { maxDropDown = 2 } = {}) {
   const pathfinder = bot.pathfinder;
   const original = pathfinder.movements;
   const movements = original && Object.assign(Object.create(original), {
-    canDig: false, canOpenDoors: false, allow1by1towers: false, scafoldingBlocks: [], allowParkour: false, maxDropDown: 1,
+    canDig: false,
+    canOpenDoors: false,
+    allow1by1towers: false,
+    scafoldingBlocks: [],
+    allowParkour: true,
+    maxDropDown,
   });
   if (movements) pathfinder.setMovements(movements);
   try {
@@ -736,8 +741,8 @@ async function moveWithinDigReach(bot, pos, config, memoryManager, abortSignal) 
   }
 }
 
-async function pickupDropsNear(bot, originPos, maxDistance = 5, abortSignal = null, itemName = null) {
-  const drops = Object.values(bot.entities || {})
+function findMatchingDrops(bot, originPos, maxDistance, itemName = null) {
+  return Object.values(bot.entities || {})
     .filter((e) => {
       if (!e || !e.position) return false;
       if (e.name !== 'item' && e.type !== 'object') return false;
@@ -745,18 +750,36 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5, abortSignal = nu
       return originPos.distanceTo(e.position) <= maxDistance;
     })
     .sort((a, b) => bot.entity.position.distanceTo(a.position) - bot.entity.position.distanceTo(b.position));
+}
 
-  for (const drop of drops.slice(0, 3)) {
+async function pickupDropsNear(bot, originPos, maxDistance = 5, abortSignal = null, itemName = null) {
+  let drops = findMatchingDrops(bot, originPos, maxDistance, itemName);
+  // On servers with latency, dropped item entities can spawn 200-500ms after block break.
+  if (itemName && drops.length === 0 && !abortSignal?.aborted) {
+    for (let wait = 0; wait < 4 && drops.length === 0 && !abortSignal?.aborted; wait++) {
+      await sleep(120);
+      drops = findMatchingDrops(bot, originPos, Math.max(maxDistance, 7), itemName);
+    }
+  }
+
+  for (const drop of drops.slice(0, itemName ? 8 : 3)) {
     if (abortSignal?.aborted) return;
     if (!bot.entities[drop.id]) continue;
     const dist = bot.entity.position.distanceTo(drop.position);
-    if (dist <= (itemName ? 0.8 : 1.6)) {
-      await sleep(120);
+    if (dist <= (itemName ? 0.9 : 1.6)) {
+      await sleep(180);
       continue;
     }
     if (itemName) {
       try {
-        await walkWithoutDigging(bot, new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.8), abortSignal, 2000);
+        await walkWithoutDigging(
+          bot,
+          new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.8),
+          abortSignal,
+          3000,
+          { maxDropDown: 2 }
+        );
+        await sleep(180);
       } catch {
         // Leave a drop if its path requires an unsafe or blocked approach.
       }
@@ -788,6 +811,49 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5, abortSignal = nu
       if (timer) clearTimeout(timer);
       stopPathfinder(bot);
     }
+  }
+}
+
+async function reconcileCollectedDrops(bot, { dropName, beforeCount, targetCount, brokenPositions, abortSignal, config }) {
+  const deadline = Date.now() + 8000;
+  const attempted = new Set();
+  while (!abortSignal?.aborted && Date.now() < deadline) {
+    if (countItem(bot, dropName) - beforeCount >= targetCount) break;
+    if (evaluateSurvivalState(bot, config).shouldRetreat) break;
+
+    const botPos = bot.entity.position;
+    const drops = Object.values(bot.entities || {})
+      .filter((e) => {
+        if (!e || !e.position || attempted.has(e.id)) return false;
+        if (e.name !== 'item' && e.type !== 'object') return false;
+        if (e.getDroppedItem?.()?.name !== dropName) return false;
+        return botPos.distanceTo(e.position) <= 16 ||
+          brokenPositions.some((bp) => bp.distanceTo(e.position) <= 8);
+      })
+      .sort((a, b) => botPos.distanceTo(a.position) - botPos.distanceTo(b.position));
+
+    if (drops.length === 0) break;
+    const drop = drops[0];
+    attempted.add(drop.id);
+    if (bot.entity.position.distanceTo(drop.position) <= 1.2) {
+      await sleep(220);
+      continue;
+    }
+    try {
+      await walkWithoutDigging(
+        bot,
+        new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.8),
+        abortSignal,
+        Math.min(4000, Math.max(800, deadline - Date.now())),
+        { maxDropDown: 2 }
+      );
+      await sleep(220);
+    } catch {
+      // Skip unreachable drop and try remaining ones.
+    }
+  }
+  if (!abortSignal?.aborted && countItem(bot, dropName) - beforeCount < targetCount) {
+    await sleep(250);
   }
 }
 
@@ -1057,7 +1123,9 @@ function createMiningTools({ config, memoryManager, logger }) {
 
         const pos = block.position.clone();
         const minedName = block.name;
+        const dropName = getTargetDropItemName(minedName);
         const checkedHarvest = Boolean(!isCreative(bot) && (backgroundSurvival || /_(log|wood|stem|hyphae)$/.test(minedName)));
+        const beforeDropCount = checkedHarvest ? countItem(bot, dropName) : 0;
         if (checkedHarvest && navigationFailure(bot, 'harvest', pos)) {
           return { ok: false, errorCode: 'RECENT_ROUTE_FAILURE', error: 'This block recently failed from nearby. Choose another trunk or approach from a different location.' };
         }
@@ -1079,10 +1147,21 @@ function createMiningTools({ config, memoryManager, logger }) {
           };
         }
 
+        let collectedGain;
+        let missingDrops;
+        if (checkedHarvest) {
+          collectedGain = countItem(bot, dropName) - beforeDropCount;
+          if (collectedGain < 1 && !abortSignal?.aborted) {
+            await pickupDropsNear(bot, pos, 8, abortSignal, dropName);
+            collectedGain = countItem(bot, dropName) - beforeDropCount;
+          }
+          missingDrops = Math.max(0, 1 - collectedGain);
+        }
+
         return {
           ok: true,
           minedBlock: minedName,
-          ...(checkedHarvest ? { pickupAttempted: true } : {}),
+          ...(checkedHarvest ? { dropItem: dropName, collectedGain, missingDrops, pickupAttempted: collectedGain >= 1 } : {}),
           ...(isCreative(bot) ? { dropsExpected: false, source: 'creative_destruction' } : {}),
           position: { x: pos.x, y: pos.y, z: pos.z },
           digging: digResult.digging,
@@ -1169,6 +1248,7 @@ function createMiningTools({ config, memoryManager, logger }) {
         let stopReason = null;
         const skippedCoords = new Set();
         const failedClusterCenters = [];
+        const brokenPositions = [];
         const unreachableMap = getBotUnreachableMap(bot);
         const isLogBlock = targetBlock.endsWith('_log') || targetBlock.endsWith('_stem');
         const candidateSet = new Set(candidates);
@@ -1392,6 +1472,7 @@ function createMiningTools({ config, memoryManager, logger }) {
             if (digRes.broken) {
               if (digRes.reason !== 'Block disappeared before digging') {
                 minedCount += 1;
+                brokenPositions.push(block.position.clone());
               }
               consecutiveFailures = 0;
             } else {
@@ -1449,7 +1530,22 @@ function createMiningTools({ config, memoryManager, logger }) {
           }
         }
 
-        const gained = countItem(bot, dropName) - beforeCount;
+        let gained = countItem(bot, dropName) - beforeCount;
+        let dropsRecovered = 0;
+        if (minedCount > 0 && gained < minedCount && !abortSignal?.aborted && !evaluateSurvivalState(bot, config).shouldRetreat) {
+          const beforeSweep = gained;
+          await reconcileCollectedDrops(bot, {
+            dropName,
+            beforeCount,
+            targetCount: minedCount,
+            brokenPositions,
+            abortSignal,
+            config,
+          });
+          gained = countItem(bot, dropName) - beforeCount;
+          dropsRecovered = Math.max(0, gained - beforeSweep);
+        }
+        const missingDrops = Math.max(0, minedCount - gained);
         if (minedCount === 0) {
           return {
             ok: false,
@@ -1471,9 +1567,11 @@ function createMiningTools({ config, memoryManager, logger }) {
           minedCount,
           dropItem: dropName,
           collectedGain: gained,
+          missingDrops,
+          ...(dropsRecovered > 0 ? { dropsRecovered } : {}),
           totalInInventory: countItem(bot, dropName),
-          partial: minedCount < count || (isLogBlock && gained < count),
-          stopReason: stopReason || (isLogBlock && gained < count ? 'DROPS_NOT_COLLECTED' : null),
+          partial: minedCount < count || (isLogBlock && gained < minedCount),
+          stopReason: stopReason || (isLogBlock && gained < minedCount ? 'DROPS_NOT_COLLECTED' : null),
           ...(completeOreVein ? { veinComplete: !veinDiscoveryLimited && [...activeVein.values()].every(p => !candidateSet.has(bot.blockAt(p)?.name)), veinDiscoveryLimited, remainingVein: [...activeVein.values()].filter(p => candidateSet.has(bot.blockAt(p)?.name)).map(p => ({ x: p.x, y: p.y, z: p.z })) } : {}),
           accessFailures,
           digging: lastDigging,
