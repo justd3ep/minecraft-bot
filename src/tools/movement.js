@@ -9,6 +9,9 @@ const { isCreative, flyTo, flyNear } = require('../bot/creative');
 const { runWithMovementLock } = require('../planning/movement-arbiter');
 const { escapeEnclosure } = require('../planning/enclosure-escape');
 const { resolvePlayerTarget, describePlayerTracking, waitForPlayerTarget } = require('../bot/player-tracker');
+const { navigationFailure, rememberNavigationFailure } = require('../bot/navigation-failures');
+const { rankWalkRoutes } = require('../survival/route-probe');
+const { logReachableFrom, logApproaches } = require('./mining');
 
 const botExploreMemory = new WeakMap();
 const botFollowCleanup = new WeakMap();
@@ -821,14 +824,30 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
             .map((n) => bot.registry.blocksByName[n]?.id)
             .filter((id) => id !== undefined);
           if (ids.length === 0) return { targetBlock: clean, matches: [] };
-          const found = bot.findBlocks({ matching: ids, maxDistance: searchRadius, count: 10 }) || [];
+          const woodSearch = !isCreative(bot) && /_(log|wood|stem|hyphae)$/.test(clean);
+          let found = bot.findBlocks({ matching: ids, maxDistance: searchRadius, count: woodSearch ? 32 : 10 }) || [];
           const curPos = bot.entity.position;
+          const approaches = new Map();
+          if (woodSearch) {
+            found.sort((a, b) => curPos.distanceTo(a) + Math.max(0, a.y - curPos.y - 3) * 8 -
+              curPos.distanceTo(b) - Math.max(0, b.y - curPos.y - 3) * 8);
+            found = found.filter((p) => {
+              if (navigationFailure(bot, 'harvest', p) || p.y - curPos.y > 7) return false;
+              const direct = logReachableFrom(bot, p);
+              const hasBlockGeometry = bot.blockAt(p.offset(0, -1, 0))?.boundingBox !== undefined;
+              const stand = direct ? curPos.floored() : (hasBlockGeometry ? logApproaches(bot, p)[0] : p);
+              if (!stand) return false;
+              approaches.set(p.toString(), { x: stand.x, y: stand.y, z: stand.z });
+              return true;
+            }).slice(0, 10);
+          }
           const matches = found.map((p) => ({
             name: bot.blockAt(p)?.name || clean,
             x: p.x,
             y: p.y,
             z: p.z,
             distance: Number(curPos.distanceTo(p).toFixed(2)),
+            ...(woodSearch ? { approachPosition: approaches.get(p.toString()), suggestedTool: 'mine_block' } : {}),
           }));
           return { targetBlock: clean, matches };
         };
@@ -1079,10 +1098,11 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
         type: 'object',
         properties: {
           searchRadius: { type: 'integer', minimum: 0, maximum: 12, default: 4 },
+          walkOnly: { type: 'boolean', default: false, description: 'Use an existing route without digging or scaffolding.' },
         },
         additionalProperties: false,
       },
-      async execute({ searchRadius = 4 }, { bot, abortSignal }) {
+      async execute({ searchRadius = 4, walkOnly = false }, { bot, abortSignal }) {
         if (!bot?.entity?.position || typeof bot.blockAt !== 'function') {
           return { ok: false, errorCode: 'NOT_SPAWNED', error: 'Bot is not spawned.' };
         }
@@ -1091,32 +1111,45 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
         const isUnsafeSurface = (name) =>
           name === 'lava' || name === 'flowing_lava' || name === 'fire' || name === 'soul_fire' || name === 'magma_block' || name === 'cactus';
 
-        let bestSurface = null;
         const maxY = 318;
-        const minY = Math.max(-63, origin.y - 2);
+        const minY = Math.max(-63, origin.y - (walkOnly ? 0 : 2));
+        const maxDistSq = searchRadius * searchRadius;
+        const surfaceCandidates = [];
 
-        outer: for (let r = 0; r <= searchRadius; r += 2) {
-          for (let dx = -r; dx <= r; dx += Math.max(1, r)) {
-            for (let dz = -r; dz <= r; dz += Math.max(1, r)) {
-              const cx = origin.x + dx;
-              const cz = origin.z + dz;
-              for (let y = maxY; y >= minY; y--) {
-                const ground = bot.blockAt(new Vec3(cx, y, cz));
-                if (!ground || isAir(ground.name) || ground.name === 'water' || ground.name === 'flowing_water') continue;
-                if (isUnsafeSurface(ground.name)) break;
-                const above1 = bot.blockAt(new Vec3(cx, y + 1, cz));
-                const above2 = bot.blockAt(new Vec3(cx, y + 2, cz));
-                if (isAir(above1?.name) && isAir(above2?.name)) {
-                  bestSurface = new Vec3(cx, y + 1, cz);
-                  break outer;
+        for (let dx = -searchRadius; dx <= searchRadius; dx++) {
+          for (let dz = -searchRadius; dz <= searchRadius; dz++) {
+            if (dx * dx + dz * dz > maxDistSq) continue;
+            const cx = origin.x + dx;
+            const cz = origin.z + dz;
+            for (let y = maxY; y >= minY; y--) {
+              const ground = bot.blockAt(new Vec3(cx, y, cz));
+              if (!ground || isAir(ground.name) || ground.name === 'water' || ground.name === 'flowing_water') continue;
+              if (isUnsafeSurface(ground.name)) break;
+              if (walkOnly && ground.boundingBox !== 'block') continue;
+              const above1 = bot.blockAt(new Vec3(cx, y + 1, cz));
+              const above2 = bot.blockAt(new Vec3(cx, y + 2, cz));
+              if (isAir(above1?.name) && isAir(above2?.name) &&
+                  (!walkOnly || (above1 && above2 && (above1.skyLight ?? 15) >= 12))) {
+                const candidatePos = new Vec3(cx, y + 1, cz);
+                if (!navigationFailure(bot, 'surface', candidatePos)) {
+                  const climb = Math.max(0, candidatePos.y - origin.y);
+                  const horiz = Math.hypot(dx, dz);
+                  const light = above1?.skyLight ?? 15;
+                  surfaceCandidates.push({
+                    position: candidatePos,
+                    kind: 'surface',
+                    goal: new goals.GoalNear(candidatePos.x, candidatePos.y, candidatePos.z, 1.5),
+                    score: horiz + climb * 1.5 - light * 0.25,
+                  });
                 }
                 break;
               }
+              break;
             }
           }
         }
 
-        if (!bestSurface) {
+        if (surfaceCandidates.length === 0) {
           return {
             ok: false,
             errorCode: 'SURFACE_NOT_FOUND',
@@ -1124,43 +1157,83 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
           };
         }
 
-        const safety = checkNavigationSafety(bot, bestSurface, config);
-        if (!safety.allowed) {
-          return { ok: false, errorCode: 'NAVIGATION_BLOCKED', error: safety.reason };
-        }
+        surfaceCandidates.sort((a, b) => a.score - b.score);
+        const topExits = surfaceCandidates.slice(0, 8);
+        const rankedExits = bot.pathfinder?.getPathFromTo
+          ? rankWalkRoutes(bot, topExits, 6)
+          : topExits;
 
-        if (isCreative(bot)) {
-          await moveCreativeSafely(bot, bestSurface, {
-            range: 1.5,
-            timeoutMs: config.safety.toolExecutionTimeoutMs,
-            abortSignal,
-            maxDistance: config.safety.maxNavigationDistance,
-            config,
-            memoryManager,
-            logger,
-          });
-        } else {
-          const surfaceGoal = new goals.GoalNear(bestSurface.x, bestSurface.y, bestSurface.z, 1.5);
+        let chosenSurface = null;
+        let lastErr = null;
+        const maxExitAttempts = isCreative(bot) ? 1 : Math.min(2, rankedExits.length);
+        for (let i = 0; i < maxExitAttempts; i++) {
+          const exit = rankedExits[i].position;
+          const safety = checkNavigationSafety(bot, exit, config);
+          if (!safety.allowed) {
+            lastErr = { code: 'NAVIGATION_BLOCKED', message: safety.reason };
+            continue;
+          }
+          if (isCreative(bot)) {
+            await moveCreativeSafely(bot, exit, {
+              range: 1.5,
+              timeoutMs: config.safety.toolExecutionTimeoutMs,
+              abortSignal,
+              maxDistance: config.safety.maxNavigationDistance,
+              config,
+              memoryManager,
+              logger,
+            });
+            chosenSurface = exit;
+            break;
+          }
+          const surfaceGoal = new goals.GoalNear(exit.x, exit.y, exit.z, 1.5);
           try {
             await navigateWithRecovery(bot, surfaceGoal, {
-              timeoutMs: config.safety.toolExecutionTimeoutMs,
+              timeoutMs: walkOnly ? 13000 : config.safety.toolExecutionTimeoutMs,
               abortSignal,
+              walkOnly,
             });
+            chosenSurface = exit;
+            break;
           } catch (err) {
-            if (!['NO_PATH', 'BOT_STUCK', 'PATH_SEARCH_TIMEOUT'].includes(err.code) || abortSignal?.aborted) throw err;
-            const esc = await escapeEnclosure(bot, bestSurface, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
-            if (!esc?.escaped) throw err;
-            await navigateWithRecovery(bot, surfaceGoal, {
-              timeoutMs: config.safety.toolExecutionTimeoutMs,
-              abortSignal,
-            });
+            if (abortSignal?.aborted || err.code === 'CANCELLED') throw err;
+            rememberNavigationFailure(bot, 'surface', exit, err.code || 'SURFACE_ROUTE_FAILED');
+            lastErr = err;
+            if (walkOnly || !['NO_PATH', 'BOT_STUCK', 'PATH_SEARCH_TIMEOUT'].includes(err.code)) {
+              continue;
+            }
+            const esc = await escapeEnclosure(bot, exit, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
+            if (esc?.escaped) {
+              try {
+                await navigateWithRecovery(bot, surfaceGoal, {
+                  timeoutMs: config.safety.toolExecutionTimeoutMs,
+                  abortSignal,
+                });
+                chosenSurface = exit;
+                break;
+              } catch (retryErr) {
+                if (abortSignal?.aborted || retryErr.code === 'CANCELLED') throw retryErr;
+                rememberNavigationFailure(bot, 'surface', exit, retryErr.code || 'SURFACE_ROUTE_FAILED');
+                lastErr = retryErr;
+              }
+            }
           }
+        }
+
+        if (!chosenSurface) {
+          if (lastErr instanceof Error) throw lastErr;
+          return {
+            ok: false,
+            errorCode: lastErr?.code || 'NAVIGATION_BLOCKED',
+            error: lastErr?.message || `Could not reach any safe open surface within ${searchRadius} blocks of (${origin.x}, ${origin.z}).`,
+          };
         }
 
         const pos = bot.entity.position;
         return {
           ok: true,
-          surfaceTarget: { x: bestSurface.x, y: bestSurface.y, z: bestSurface.z },
+          surfaceTarget: { x: chosenSurface.x, y: chosenSurface.y, z: chosenSurface.z },
+          exitsConsidered: surfaceCandidates.length,
           arrivedAt: {
             x: Math.round(pos.x * 100) / 100,
             y: Math.round(pos.y * 100) / 100,

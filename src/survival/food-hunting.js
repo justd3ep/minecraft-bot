@@ -5,6 +5,7 @@ const { isNaturalTerrainBlock } = require('../utils/safety');
 const { goals } = require('mineflayer-pathfinder');
 const { Vec3 } = require('vec3');
 const { visibleThreat } = require('./threats');
+const { rankWalkRoutes } = require('./route-probe');
 
 const FOOD_DROPS = Object.freeze({ cow: 'beef', mooshroom: 'beef', pig: 'porkchop', sheep: 'mutton', chicken: 'chicken', rabbit: 'rabbit' });
 const LAND_FOOD_ANIMALS = new Set(Object.keys(FOOD_DROPS));
@@ -94,14 +95,21 @@ function findFoodAnimal(bot, { maxDistance, mobType, entityId, memoryManager, sh
   candidates.sort((a, b) => origin.distanceTo(a.position) - origin.distanceTo(b.position));
   if (diagnostics) diagnostics.seen = candidates.length;
   const blocks = new Map();
-  return candidates.find(entity => {
+  const eligible = [];
+  const limit = bot.pathfinder?.getPathFromTo ? 3 : 1;
+  for (const entity of candidates) {
     const reason = !shouldTry(entity) ? 'unavailable for this hunt' : foodAnimalBlocker(bot, entity, memoryManager, blocks);
     if (reason && diagnostics) {
       diagnostics.rejected ||= {};
       diagnostics.rejected[reason] = (diagnostics.rejected[reason] || 0) + 1;
     }
-    return !reason;
-  });
+    if (!reason) eligible.push(entity);
+    if (eligible.length >= limit) break;
+  }
+  if (eligible.length < 2) return eligible[0];
+  return rankWalkRoutes(bot, eligible.map(entity => ({
+    entity, position: entity.position, kind: 'animal', goal: new FoodApproachGoal(bot, entity),
+  })))[0]?.entity;
 }
 
 // A normal follow goal can finish on the opposite side of a wall. Aim for
@@ -110,7 +118,7 @@ class FoodApproachGoal extends goals.GoalFollow {
   constructor(bot, animal) {
     super(animal, 0);
     this.bot = bot;
-    this.reach = Math.min(bot.pvp.attackRange ?? 3.2, 3);
+    this.reach = Math.min(bot.pvp?.attackRange ?? 3.2, 3);
   }
 
   isEnd(node) {

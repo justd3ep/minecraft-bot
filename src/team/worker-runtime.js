@@ -9,7 +9,10 @@ class TeamWorkerRuntime {
     Object.assign(this, { client, gateway, config, logger, createBotImpl, executorOptions });
     this.bot = null;
     this.connected = false;
+    this.connecting = false;
     this.blocked = false;
+    this.lastError = '';
+    this.notifiedNonCreative = false;
   }
 
   async connect() {
@@ -19,9 +22,17 @@ class TeamWorkerRuntime {
       this.gateway = new (require('./action-gateway').ActionGateway)({ identity: this.client.identity(), world: registration.world, authorityKey: registration.authorityKey });
       this.client.attachGateway(this.gateway);
     }
+    this.connecting = true;
+    this.lastError = '';
+    this.logger.info(`Connecting team worker ${registration.username} to ${registration.world.host}:${registration.world.port} (auth=offline, version=${registration.world.version || 'auto'})...`);
     const createBot = this.createBotImpl || require('mineflayer').createBot;
-    const bot = createBot({ host: registration.world.host, port: registration.world.port, version: registration.world.version,
-      username: registration.username, auth: 'offline', hideErrors: true });
+    const botOptions = { host: registration.world.host, port: registration.world.port, version: registration.world.version,
+      username: registration.username, auth: 'offline', hideErrors: true };
+    const { isAternosHost, createAternosConnect } = require('../bot/aternos-route');
+    if (isAternosHost(registration.world.host)) {
+      botOptions.connect = createAternosConnect(registration.world, this.logger);
+    }
+    const bot = createBot(botOptions);
     this.bot = bot;
     bot.teamConnectionId = crypto.randomUUID();
     this.transportEnded = false;
@@ -38,8 +49,21 @@ class TeamWorkerRuntime {
     });
     this.gateway.enableBuildAdapters();
     this.gateway.attach(bot);
-    bot.on('error', (error) => this.logger.warn(`Team Minecraft connection: ${error.message}`));
-    bot.on('end', () => { if (this.bot === bot) this.connected = false; });
+    bot.on('error', (error) => {
+      const msg = error?.message || String(error);
+      this.lastError = msg;
+      this.logger.warn(`Team Minecraft connection: ${msg}`);
+    });
+    bot.on('kicked', (reason) => {
+      const msg = typeof reason === 'string' ? reason : JSON.stringify(reason);
+      this.lastError = `Kicked: ${msg}`;
+      this.logger.warn(`Team worker ${registration.username} kicked: ${msg}`);
+    });
+    bot.on('end', () => {
+      const wasConnected = this.bot === bot && this.connected;
+      if (this.bot === bot) this.connected = false;
+      if (wasConnected) this.logger.info(`Team worker ${registration.username} disconnected from Minecraft.`);
+    });
     try {
       await new Promise((resolve, reject) => {
         const timeout = setTimeout(() => done(fault(409, 'TEAM_CONNECT_TIMEOUT', 'Team Minecraft login timed out.')), this.config.minecraft.connectTimeoutMs);
@@ -56,6 +80,8 @@ class TeamWorkerRuntime {
       await this.client.connectionOpened(bot.teamConnectionId);
       if (this.transportEnded) throw fault(409, 'TEAM_CONNECTION_ENDED', 'Connection ended during enrollment.');
       this.connected = true;
+      this.lastError = '';
+      this.notifiedNonCreative = false;
       bot.on('chat', (speaker, message) => {
         if (speaker.toLowerCase() === registration.username.toLowerCase()) return;
         const prefixes = ['@team', this.config.chat?.prefix].filter(Boolean);
@@ -66,8 +92,10 @@ class TeamWorkerRuntime {
           if (response.primary) this.gateway.sendNotice(`Objective ${response.objectiveId} received by the boss. See team status for its result.`);
         }).catch((error) => { if (!['UNAUTHORIZED_PLAYER', 'TEAMMATE_CHAT'].includes(error.code)) this.logger.warn(`Team chat request: ${error.message}`); });
       });
-      this.logger.info(`Team worker ${registration.username} joined Minecraft; no standalone tasks or survival routines loaded.`);
-    } catch (error) { this.disconnect(); this.bot = null; throw error; }
+      const mode = bot.game?.gameMode === 1 ? 'creative' : (bot.game?.gameMode ?? 'unknown');
+      this.logger.info(`Team worker ${registration.username} joined ${registration.world.host}:${registration.world.port} (version=${bot.version || registration.world.version || 'auto'}, mode=${mode}); no standalone tasks or survival routines loaded.`);
+    } catch (error) { this.lastError = error?.message || String(error); this.disconnect(); this.bot = null; throw error; }
+    finally { this.connecting = false; }
   }
 
   live() {
@@ -97,13 +125,23 @@ class TeamWorkerRuntime {
       try { await this.connect(); this.connectAttempts = 0; }
       catch (error) {
         this.connectAttempts = (this.connectAttempts || 0) + 1;
+        this.lastError = error?.message || String(error);
         this.blocked = this.connectAttempts >= this.config.minecraft.reconnectMaxAttempts;
-        this.logger.warn(`Team Minecraft login unavailable: ${error.message}. No assignment was started.`);
+        if (this.blocked) this.logger.warn(`Team Minecraft login blocked after ${this.connectAttempts} attempts: ${this.lastError}.`);
+        else this.logger.warn(`Team Minecraft login unavailable: ${this.lastError}. No assignment was started.`);
         return;
       }
     }
     if (!this.connected) return;
-    if (this.live().gameMode !== 'creative') return; // stay online so an operator can change mode
+    const mode = this.live().gameMode;
+    if (mode !== 'creative') { // stay online so an operator can change mode
+      if (!this.notifiedNonCreative) {
+        this.notifiedNonCreative = true;
+        this.logger.warn(`Team worker ${this.client.registration.username} is in ${mode ?? 'unknown'} mode; switch it to Creative mode to accept build tasks.`);
+      }
+      return;
+    }
+    this.notifiedNonCreative = false;
     await this.client.reportLive(this.live());
     const envelope = await this.client.nextAssignment(crypto.randomUUID());
     if (!envelope) return;

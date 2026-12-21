@@ -5,6 +5,8 @@ const mineflayer = require('mineflayer');
 const { loadBotPlugins, configureBotMovements } = require('./plugins');
 const { attachBotEvents } = require('./events');
 const { bindConnection, scopeFor } = require('./runtime-context');
+const { isAternosHost, createAternosConnect } = require('./aternos-route');
+const endpointKey = endpoint => endpoint && `${endpoint.host}:${endpoint.port}`;
 
 /**
  * Manages the Mineflayer client lifecycle, offline Aternos authentication,
@@ -28,6 +30,7 @@ class BotConnectionManager extends EventEmitter {
     this.connectedAt = null;
     this.nextReconnectAt = null;
     this.hasSpawnedOnce = false;
+    this.failedDirectRoute = null;
   }
 
   getBot() {
@@ -38,11 +41,17 @@ class BotConnectionManager extends EventEmitter {
     return Boolean(this.bot && this.bot.entity && this.status === 'connected');
   }
 
+  _connectionEndpoint() {
+    const mc = this.config.minecraft;
+    return mc.directEndpoint && endpointKey(mc.directEndpoint) !== this.failedDirectRoute ? mc.directEndpoint : mc;
+  }
+
   getStatus() {
     return {
       status: this.status,
       host: this.config.minecraft.host,
       port: this.config.minecraft.port,
+      ...(this._connectionEndpoint() === this.config.minecraft.directEndpoint ? { directEndpoint: { ...this.config.minecraft.directEndpoint } } : {}),
       username: this.config.minecraft.username,
       version: this.bot?.version || this.config.minecraft.version || 'auto',
       auth: 'offline',
@@ -80,19 +89,29 @@ class BotConnectionManager extends EventEmitter {
     this._setStatus(this.reconnectAttempt > 0 ? 'reconnecting' : 'connecting');
 
     const mc = this.config.minecraft;
+    const endpoint = this._connectionEndpoint();
+    const usingDirect = endpoint === mc.directEndpoint;
+    const fallBackFromDirect = reason => {
+      if (!usingDirect || this.failedDirectRoute === endpointKey(endpoint)) return;
+      this.failedDirectRoute = endpointKey(endpoint);
+      this.logger.warn(`Direct route ${endpoint.host}:${endpoint.port} failed (${reason}). The next reconnect will use ${mc.host}:${mc.port}. Direct addresses may change when the server restarts.`);
+    };
     this.memoryManager?.setWorldScope?.(scopeFor(this.config));
+    const direct = usingDirect ? ` via ${endpoint.host}:${endpoint.port}` : '';
     this.logger.info(
-      `Connecting to Minecraft server ${mc.host}:${mc.port} as "${mc.username}" (auth=offline, version=${mc.version || 'auto'})...`
+      `Connecting to Minecraft server ${mc.host}:${mc.port}${direct} as "${mc.username}" (auth=offline, version=${mc.version || 'auto'})...`
     );
 
     return new Promise((resolve, reject) => {
       let settled = false;
+      let kickReason = null;
       const connectTimeout = setTimeout(() => {
         if (!settled) {
           settled = true;
           const err = new Error(`Connection timed out after ${mc.connectTimeoutMs}ms`);
           this.lastError = err.message;
           this.logger.error(err.message);
+          fallBackFromDirect('connect_timeout');
           this._cleanupCurrentBot();
           this._scheduleReconnect('connect_timeout');
           reject(err);
@@ -100,8 +119,8 @@ class BotConnectionManager extends EventEmitter {
       }, mc.connectTimeoutMs);
 
       const botOptions = {
-        host: mc.host,
-        port: mc.port,
+        host: endpoint.host,
+        port: endpoint.port,
         username: mc.username,
         auth: 'offline', // Enforced offline/cracked mode for Aternos
         hideErrors: false,
@@ -109,6 +128,9 @@ class BotConnectionManager extends EventEmitter {
       };
       if (mc.version) {
         botOptions.version = mc.version;
+      }
+      if (!usingDirect && isAternosHost(mc.host)) {
+        botOptions.connect = createAternosConnect(mc, this.logger);
       }
 
       let bot;
@@ -200,7 +222,8 @@ class BotConnectionManager extends EventEmitter {
 
       bot.on('kicked', (reason) => {
         const text = typeof reason === 'string' ? reason : JSON.stringify(reason);
-        this.lastDisconnectReason = `Kicked: ${text}`;
+        kickReason = `Kicked: ${text}`;
+        this.lastDisconnectReason = kickReason;
         this.logger.warn(`Bot was kicked from server: ${text}`);
         this.emit('kicked', text);
       });
@@ -217,6 +240,7 @@ class BotConnectionManager extends EventEmitter {
         if (!settled) {
           clearTimeout(connectTimeout);
           settled = true;
+          if (!kickReason && this._isServerOfflineError(msg)) fallBackFromDirect(msg);
           this._cleanupCurrentBot();
           this._scheduleReconnect(msg);
           reject(err);
@@ -225,7 +249,7 @@ class BotConnectionManager extends EventEmitter {
 
       bot.on('end', (reason) => {
         clearTimeout(connectTimeout);
-        const endReason = reason || this.lastDisconnectReason || 'connection_closed';
+        const endReason = kickReason || reason || 'connection_closed';
         this.lastDisconnectReason = String(endReason);
         this.connectedAt = null;
         this.logger.warn(`Disconnected from server: ${endReason}`);
@@ -233,6 +257,7 @@ class BotConnectionManager extends EventEmitter {
 
         if (!settled) {
           settled = true;
+          if (!kickReason && !this.manualStop && /socketclosed|connection_closed|econn|timeout|timedout/i.test(endReason)) fallBackFromDirect(endReason);
           this._cleanupCurrentBot();
           if (!this.manualStop) {
             this._scheduleReconnect(endReason);

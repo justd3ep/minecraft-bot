@@ -1,11 +1,13 @@
 'use strict';
 
-const { compileSchema, parseToolArguments, validateWithSchema } = require('../utils/validation');
+const { compileSchema, normalizeMinecraftName, parseToolArguments, validateWithSchema } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
 const { isNonSurvivalMode } = require('../utils/creative');
 const { assertTaskContext, liveContext, sameContext, scopeFor } = require('../bot/runtime-context');
 const { pendingComponents, intentScore } = require('../memory/project-state');
 const { resumeRequest } = require('../memory/build-projects');
+const { readyFoodPoints } = require('../survival/meal-reserve');
+const { Vec3 } = require('vec3');
 
 /**
  * Structured tool registry with JSON Schema validation, timeouts,
@@ -38,6 +40,7 @@ class ToolRegistry {
       parameters: toolDef.parameters,
       timeoutMs: toolDef.timeoutMs || null,
       requiresBot: toolDef.requiresBot !== false,
+      localOnly: toolDef.localOnly === true,
       execute: toolDef.execute,
     });
     this._openAIToolsCache.clear();
@@ -77,7 +80,7 @@ class ToolRegistry {
       return this._openAIToolsCache.get(cacheKey);
     }
 
-    const defs = Array.from(this.tools.values());
+    const defs = Array.from(this.tools.values()).filter(tool => !tool.localOnly);
     const filtered = Array.isArray(categories) && categories.length > 0
       ? defs.filter((t) => categories.includes(t.category))
       : defs;
@@ -140,6 +143,9 @@ class ToolRegistry {
         error: `Tool "${name}" is not registered.`,
         elapsedMs: Date.now() - startTime,
       };
+    }
+    if (tool.localOnly && context.task) {
+      return { ok: false, tool: name, errorCode: 'LOCAL_ONLY_TOOL', error: 'This tool is only available to the local survival controller.' };
     }
 
     if (context.abortSignal?.aborted) {
@@ -232,6 +238,16 @@ class ToolRegistry {
     }
 
     const savedProject = this.projectStore?.get(context.task?.progress?.projectId);
+    if (context.task?.requestedBy === 'survival-starter' && context.bot && !isNonSurvivalMode(context.bot) &&
+        ['mine_block', 'collect_blocks'].includes(name)) {
+      const { x, y, z, blockType } = parsed.value;
+      const block = [x, y, z].every(Number.isFinite) ? context.bot.blockAt?.(new Vec3(x, y, z))?.name : blockType;
+      const reserve = this.config?.safety?.survivalFoodReserve ?? 24;
+      if (/^(?:deepslate_)?(?:iron|diamond)_ore$/.test(normalizeMinecraftName(block || '')) && readyFoodPoints(context.bot) < reserve) {
+        return { ok: false, tool: name, errorCode: 'MINING_FOOD_RESERVE',
+          error: `Stock ready-to-eat food worth at least ${reserve} hunger points before automatic iron or diamond mining.` };
+      }
+    }
     if (context.task?.progress && savedProject) {
       // Only inherit the resume lock when the saved project actually matches the
       // task's requested structure. A project created by an unrelated inspection
@@ -329,7 +345,11 @@ class ToolRegistry {
     let timer = null;
     let execution = null;
     try {
-      execution = Promise.resolve(tool.execute(validation.value, toolContext));
+      // Attach the cancellation race even when a tool throws synchronously.
+      execution = Promise.resolve().then(() => {
+        if (toolAbortController.signal.aborted) return { ok: false, errorCode: 'CANCELLED' };
+        return tool.execute(validation.value, toolContext);
+      });
       const result = await Promise.race([
         execution,
         cancelled,
@@ -378,9 +398,10 @@ class ToolRegistry {
       const elapsedMs = Date.now() - startTime;
       const errorCode = err?.code || 'TOOL_EXECUTION_ERROR';
 
-      if (this.logger) {
-        this.logger.warn(`Tool "${name}" failed (${errorCode}): ${err?.message || err}`);
-      }
+      const message = `Tool "${name}" failed (${errorCode}): ${err?.message || err}`;
+      // tool-caller.js already logs a single blocked warning for task calls.
+      if (context.backgroundSurvival || context.task) this.logger?.debug?.(message);
+      else this.logger?.warn?.(message);
 
       return {
         ok: false,

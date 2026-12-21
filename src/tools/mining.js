@@ -1,6 +1,7 @@
 'use strict';
 
 const { Vec3 } = require('vec3');
+const { rankWalkRoutes } = require('../survival/route-probe');
 const { goals } = require('mineflayer-pathfinder');
 const { checkBlockBreakPermission, evaluateSurvivalState } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
@@ -14,6 +15,7 @@ const {
 const { countItem, summarizeInventory } = require('./inventory');
 const { isCreative, prepareCreativeBreak, reachBuildTarget, flyTo, listExposedNeighbors } = require('../bot/creative');
 const { navigateMiningGoal, miningTravelBudget } = require('./mining-navigation');
+const { navigationFailure, rememberNavigationFailure } = require('../bot/navigation-failures');
 
 const NATURAL_ACCESS_BLOCKS = new Set([
   'dirt', 'grass_block', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium',
@@ -126,6 +128,9 @@ function getTargetDropItemName(blockName) {
     lapis_ore: 'lapis_lazuli',
     deepslate_lapis_ore: 'lapis_lazuli',
     grass_block: 'dirt',
+    carrots: 'carrot',
+    potatoes: 'potato',
+    beetroots: 'beetroot',
   };
   return map[blockName] || blockName;
 }
@@ -527,23 +532,38 @@ function logApproaches(bot, target) {
   return stands;
 }
 
-async function walkToLog(bot, target, stands, signal) {
+function preferWalkableBlocks(bot, blocks, kind = 'resource') {
+  const routes = blocks.slice(0, 3).map(block => {
+    if (logReachableFrom(bot, block.position)) return { block, stands: [], reachable: true };
+    const stands = logApproaches(bot, block.position);
+    return { block, stands, position: block.position, kind, goal: new goals.GoalCompositeAny(
+      stands.map(p => new goals.GoalBlock(p.x, p.y, p.z))
+    ) };
+  });
+  const direct = routes.filter(route => route.reachable).map(route => route.block);
+  const walking = rankWalkRoutes(bot, routes.filter(route => route.stands.length)).map(route => route.block);
+  return [...direct, ...walking, ...blocks.slice(3), ...routes.filter(route => !route.stands.length && !route.reachable).map(route => route.block)];
+}
+
+async function walkToHarvestStand(bot, target, stands, signal) {
   if (logReachableFrom(bot, target)) return;
-  if (stands.length === 0) throw Object.assign(new Error('The visible log moved out of reach.'), { code: 'LOG_OUT_OF_REACH' });
+  if (stands.length === 0) throw Object.assign(new Error('No supported footing gives a clear view of the block.'), { code: 'HARVEST_OUT_OF_REACH' });
   const locations = stands.map(stand => new goals.GoalBlock(stand.x, stand.y, stand.z));
   const goal = new goals.GoalCompositeAny(locations);
   const distance = bot.entity.position.distanceTo(stands[0]);
   await walkWithoutDigging(bot, goal, signal, Math.min(12000, miningTravelBudget(distance)));
-  if (!logReachableFrom(bot, target)) throw Object.assign(new Error('The selected footing no longer gives clear reach to the log.'), { code: 'LOG_OUT_OF_REACH' });
+  if (!logReachableFrom(bot, target)) throw Object.assign(new Error('The selected footing no longer gives clear reach to the block.'), { code: 'HARVEST_OUT_OF_REACH' });
 }
 
 async function walkWithoutDigging(bot, goal, signal, maxMs) {
   const pathfinder = bot.pathfinder;
   const original = pathfinder.movements;
-  const movements = original && Object.assign(Object.create(original), { canDig: false, allow1by1towers: false, scafoldingBlocks: [] });
+  const movements = original && Object.assign(Object.create(original), {
+    canDig: false, canOpenDoors: false, allow1by1towers: false, scafoldingBlocks: [], allowParkour: false, maxDropDown: 1,
+  });
   if (movements) pathfinder.setMovements(movements);
   try {
-    await navigateMiningGoal(bot, goal, signal, { maxMs, stallMs: 3800 });
+    await navigateMiningGoal(bot, goal, signal, { maxMs, stallMs: 6500 });
   } finally {
     if (movements && pathfinder.movements === movements) pathfinder.setMovements(original);
   }
@@ -716,12 +736,12 @@ async function moveWithinDigReach(bot, pos, config, memoryManager, abortSignal) 
   }
 }
 
-async function pickupDropsNear(bot, originPos, maxDistance = 5, abortSignal = null, logItem = null) {
+async function pickupDropsNear(bot, originPos, maxDistance = 5, abortSignal = null, itemName = null) {
   const drops = Object.values(bot.entities || {})
     .filter((e) => {
       if (!e || !e.position) return false;
       if (e.name !== 'item' && e.type !== 'object') return false;
-      if (logItem && e.getDroppedItem?.()?.name !== logItem) return false;
+      if (itemName && e.getDroppedItem?.()?.name !== itemName) return false;
       return originPos.distanceTo(e.position) <= maxDistance;
     })
     .sort((a, b) => bot.entity.position.distanceTo(a.position) - bot.entity.position.distanceTo(b.position));
@@ -730,11 +750,11 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5, abortSignal = nu
     if (abortSignal?.aborted) return;
     if (!bot.entities[drop.id]) continue;
     const dist = bot.entity.position.distanceTo(drop.position);
-    if (dist <= 1.6) {
+    if (dist <= (itemName ? 0.8 : 1.6)) {
       await sleep(120);
       continue;
     }
-    if (logItem) {
+    if (itemName) {
       try {
         await walkWithoutDigging(bot, new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 0.8), abortSignal, 2000);
       } catch {
@@ -833,7 +853,7 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal, 
   let clearedBlockers = 0;
   let extraTargetBreaks = 0;
 
-  if (logStands) await walkToLog(bot, pos, logStands, abortSignal);
+  if (logStands) await walkToHarvestStand(bot, pos, logStands, abortSignal);
   else await moveWithinDigReach(bot, pos, config, memoryManager, abortSignal);
 
   // Never dig blindly through walls: clear permitted obstructing blocks in front,
@@ -957,7 +977,7 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal, 
     };
   }
 
-  await pickupDropsNear(bot, pos, 5, abortSignal, logStands ? block.name : null);
+  await pickupDropsNear(bot, pos, 5, abortSignal, logStands ? getTargetDropItemName(block.name) : null);
   return { broken: true, clearedBlockers, extraTargetBreaks, digging };
 }
 
@@ -982,7 +1002,7 @@ function createMiningTools({ config, memoryManager, logger }) {
         },
         additionalProperties: false,
       },
-      async execute({ blockType, x, y, z, authorizedStructureBreak = false }, { bot, abortSignal }) {
+      async execute({ blockType, x, y, z, authorizedStructureBreak = false }, { bot, abortSignal, backgroundSurvival }) {
         let block = null;
         if (x !== undefined && y !== undefined && z !== undefined) {
           block = bot.blockAt(new Vec3(x, y, z));
@@ -1037,8 +1057,21 @@ function createMiningTools({ config, memoryManager, logger }) {
 
         const pos = block.position.clone();
         const minedName = block.name;
-        const digResult = await digBlockReliably(bot, block, config, memoryManager, abortSignal);
+        const checkedHarvest = Boolean(!isCreative(bot) && (backgroundSurvival || /_(log|wood|stem|hyphae)$/.test(minedName)));
+        if (checkedHarvest && navigationFailure(bot, 'harvest', pos)) {
+          return { ok: false, errorCode: 'RECENT_ROUTE_FAILURE', error: 'This block recently failed from nearby. Choose another trunk or approach from a different location.' };
+        }
+        const stands = checkedHarvest ? (logReachableFrom(bot, pos) ? [] : logApproaches(bot, pos)) : null;
+        let digResult;
+        try {
+          digResult = await digBlockReliably(bot, block, config, memoryManager, abortSignal, { logStands: stands });
+        } catch (error) {
+          if (checkedHarvest && !abortSignal?.aborted) rememberNavigationFailure(bot, 'harvest', pos, error.code || 'HARVEST_FAILED');
+          if (!checkedHarvest || !/block not in view/i.test(error.message)) throw error;
+          return { ok: false, errorCode: 'HARVEST_OUT_OF_VIEW', error: 'The target lost its clear sightline before digging.' };
+        }
         if (!digResult.broken) {
+          if (checkedHarvest && !abortSignal?.aborted) rememberNavigationFailure(bot, 'harvest', pos, 'DIG_FAILED');
           return {
             ok: false,
             errorCode: 'DIG_FAILED',
@@ -1049,6 +1082,7 @@ function createMiningTools({ config, memoryManager, logger }) {
         return {
           ok: true,
           minedBlock: minedName,
+          ...(checkedHarvest ? { pickupAttempted: true } : {}),
           ...(isCreative(bot) ? { dropsExpected: false, source: 'creative_destruction' } : {}),
           position: { x: pos.x, y: pos.y, z: pos.z },
           digging: digResult.digging,
@@ -1225,6 +1259,10 @@ function createMiningTools({ config, memoryManager, logger }) {
             for (const p of positions) {
               const key = `${p.x},${p.y},${p.z}`;
               if (skippedCoords.has(key) || unreachableMap.has(key)) continue;
+              if (isLogBlock && navigationFailure(bot, 'harvest', p)) {
+                skippedCoords.add(key);
+                continue;
+              }
               if (
                 failedClusterCenters.some((c) => p.distanceTo(c) <= 3.5) &&
                 botPos.distanceTo(p.offset(0.5, 0.5, 0.5)) > 4.2
@@ -1250,6 +1288,10 @@ function createMiningTools({ config, memoryManager, logger }) {
             }
 
             ranked.sort((a, b) => a.score - b.score);
+            if (ranked.length > 1 && bot.pathfinder?.getPathFromTo) {
+              const blocks = preferWalkableBlocks(bot, ranked.slice(0, 3).map(row => row.candidate), isLogBlock ? 'wood' : 'ore');
+              ranked.splice(0, blocks.length, ...blocks.map(candidate => ({ candidate })));
+            }
             let seedBlock = ranked[0]?.candidate;
             if (isLogBlock) {
               // Take visible trunk blocks from the current spot first. Search
@@ -1383,6 +1425,7 @@ function createMiningTools({ config, memoryManager, logger }) {
             if (isLogBlock) {
               skippedCoords.add(`${block.position.x},${block.position.y},${block.position.z}`);
               markCoordUnreachable(bot, block.position, cooldownMs);
+              rememberNavigationFailure(bot, 'harvest', block.position, err.code || 'HARVEST_FAILED');
             } else {
               quarantineUnreachableCluster(block.position, cooldownMs);
             }
@@ -1450,11 +1493,13 @@ function createMiningTools({ config, memoryManager, logger }) {
         additionalProperties: false,
       },
       async execute({ maxDistance = 16, itemName }, { bot, abortSignal }) {
+        const wanted = itemName ? normalizeMinecraftName(itemName) : null;
         const botPos = bot.entity.position;
         const drops = Object.values(bot.entities || {})
           .filter((e) => {
             if (!e || !e.position) return false;
             if (e.name !== 'item' && e.type !== 'object') return false;
+            if (wanted && e.getDroppedItem?.()?.name !== wanted) return false;
             return botPos.distanceTo(e.position) <= maxDistance;
           })
           .sort((a, b) => botPos.distanceTo(a.position) - botPos.distanceTo(b.position));
@@ -1745,5 +1790,8 @@ module.exports = {
   createMiningTools,
   getTargetDropItemName,
   pickupDropsNear,
+  preferWalkableBlocks,
+  logReachableFrom,
+  logApproaches,
   equipBestToolForBlock,
 };

@@ -1053,7 +1053,7 @@ class MemoryManager {
       .prepare('SELECT * FROM facts WHERE substr(fact_key,1,?)=? ORDER BY importance DESC, updated_at DESC LIMIT 80')
       .all(this._prefix().length, this._prefix())
       .map((row) => this._row(row))
-      .filter((row) => !['active_build_project', 'provider_cooldowns'].includes(row.fact_key));
+      .filter((row) => row.topic !== 'survival runtime' && !['active_build_project', 'provider_cooldowns'].includes(row.fact_key));
     const facts = allFacts
       .map((f) => ({
         topic: f.topic,

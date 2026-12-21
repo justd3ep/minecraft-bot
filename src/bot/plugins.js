@@ -10,6 +10,21 @@ const { attachLearnedRiskCost } = require('./learned-navigation-risk');
 
 const modeMovementListeners = new WeakMap();
 
+// mineflayer-pvp 1.3.2 still registers the deprecated spelling. Adapt only
+// its synchronous plugin initialization, preserving the listener and cadence.
+function pvpWithPhysicsTick(bot) {
+  const on = bot.on;
+  const own = Object.getOwnPropertyDescriptor(bot, 'on');
+  bot.on = function (event, listener) {
+    return on.call(this, event === 'physicTick' ? 'physicsTick' : event, listener);
+  };
+  try { pvp(bot); }
+  finally {
+    if (own) Object.defineProperty(bot, 'on', own);
+    else delete bot.on;
+  }
+}
+
 /**
  * Load required Mineflayer plugins onto the bot instance.
  */
@@ -17,7 +32,7 @@ function loadBotPlugins(bot) {
   bot.loadPlugin(pathfinder);
   bot.loadPlugin(toolPlugin);
   bot.loadPlugin(collectBlock);
-  bot.loadPlugin(pvp);
+  bot.loadPlugin(pvpWithPhysicsTick);
 }
 
 /**

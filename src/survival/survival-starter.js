@@ -102,6 +102,7 @@ class SurvivalStarter {
     this.taskManager.on('task_completed', this.onSettled);
     this.taskManager.on('task_cancelled', this.onSettled);
     this.taskManager.on('task_failed', this.onSettled);
+    this.taskManager.on('survival_model_handoff', this.onLocalHandoff = () => this.schedule());
     this.schedule();
   }
 
@@ -112,6 +113,7 @@ class SurvivalStarter {
     this.bot?.removeListener('game', this.onGame);
     if (this.onTask) this.taskManager.removeListener('task_queued', this.onTask);
     if (this.onHumanCommand) this.taskManager.removeListener('human_command', this.onHumanCommand);
+    if (this.onLocalHandoff) this.taskManager.removeListener('survival_model_handoff', this.onLocalHandoff);
     if (this.onSettled) {
       for (const name of ['task_completed', 'task_cancelled', 'task_failed']) this.taskManager.removeListener(name, this.onSettled);
     }
@@ -150,6 +152,8 @@ class SurvivalStarter {
     if (this.taskManager.pendingModeHandoff) { this.attempted = true; return; }
     if (this.taskManager.activeTask?.requestedBy === SOURCE) return; // Wait for the old life's cancellation to settle.
     if (this.taskManager.activeTask && this.taskManager.activeAbortController?.signal.aborted) return; // Mode change may still be draining a human task.
+    const local = this.taskManager.survivalRoutine;
+    if (local?.localProgressionEnabled && (!local.modelHandoffReady || local.holdsTasks)) return;
     this.attempted = true;
     if (this.humanCommand || this.taskManager.activeTask || this.taskManager.queue.length || this.taskManager.survivalRoutine?.suspended) return;
     const skill = this.skillLoader?.getSkill(SKILL_ID);
@@ -157,10 +161,13 @@ class SurvivalStarter {
       this.logger?.warn?.('Automatic survival starter skipped: enable skills and provide skills/early-survival/SKILL.md.');
       return;
     }
-    this.logger?.info?.('[Survival] Server mode is Survival; starting early-survival/SKILL.md.');
+    this.logger?.info?.(local?.localProgressionEnabled
+      ? `[Survival] Handing ${local.job || 'the remaining milestone'} to early-survival/SKILL.md.`
+      : '[Survival] Server mode is Survival; starting early-survival/SKILL.md.');
     bot._survivalStarterActive = true;
+    const recovery = local?.recoveryContext;
     return this.taskManager.enqueueTask({
-      instruction: INSTRUCTION,
+      instruction: recovery ? `${INSTRUCTION}\nLocal recovery report: ${JSON.stringify(recovery)}\nResolve the reported missing prerequisite first. Check live inventory and nearby resources, choose a specific resource or access route, execute it, and verify the gain. Use recent failures to change the approach. Further travel must have a resource target or a bounded search with a stopping condition.` : INSTRUCTION,
       requestedBy: SOURCE,
       priority: 1,
       replaceCurrent: false,

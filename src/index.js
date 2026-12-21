@@ -176,7 +176,8 @@ async function createStandaloneApplication(config) {
     logger: logger.childModule('tasks'),
   });
   survivalManager.taskManager = taskManager;
-  const survivalRoutine = new SurvivalRoutine({ config, registry, survivalManager, taskManager, memoryManager, logger: logger.childModule('survival') });
+  const survivalRoutine = new SurvivalRoutine({ config, registry, survivalManager, taskManager, memoryManager,
+    requests: () => openrouter.sessionUsage.requests, logger: logger.childModule('survival') });
   survivalManager.routine = survivalRoutine;
   taskManager.survivalRoutine = survivalRoutine;
   const survivalStarter = new SurvivalStarter({ config, taskManager, skillLoader, logger: logger.childModule('survival') });

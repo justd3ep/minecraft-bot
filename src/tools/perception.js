@@ -7,6 +7,9 @@ const { detectStructureBounds, scanStructureRegion, computeSavedBlueprintRepairD
 const { getEquippedSlots } = require('./inventory');
 const { capabilities } = require('../bot/creative');
 const { scanCoversProject } = require('../planning/construction-verifier');
+const { isCreative } = require('../bot/creative');
+const { logReachableFrom, logApproaches } = require('./mining');
+const { navigationFailure } = require('../bot/navigation-failures');
 
 function createPerceptionTools({ config, memoryManager }) {
   return [
@@ -343,10 +346,11 @@ function createPerceptionTools({ config, memoryManager }) {
           };
         }
 
-        const positions = bot.findBlocks({
+        const woodSearch = !isCreative(bot) && /_(log|wood|stem|hyphae)$/.test(targetName);
+        let positions = bot.findBlocks({
           matching: ids,
           maxDistance,
-          count,
+          count: woodSearch ? Math.max(32, count) : count,
         });
 
         if (!positions || positions.length === 0) {
@@ -359,6 +363,21 @@ function createPerceptionTools({ config, memoryManager }) {
         }
 
         const botPos = bot.entity.position;
+        const approaches = new Map();
+        if (woodSearch) {
+          positions.sort((a, b) => botPos.distanceTo(a) + Math.max(0, a.y - botPos.y - 3) * 8 -
+            botPos.distanceTo(b) - Math.max(0, b.y - botPos.y - 3) * 8);
+          positions = positions.filter(p => {
+            if (navigationFailure(bot, 'harvest', p) || p.y - botPos.y > 7) return false;
+            const direct = logReachableFrom(bot, p);
+            const stand = direct ? botPos.floored() : logApproaches(bot, p)[0];
+            if (!stand) return false;
+            approaches.set(p.toString(), { x: stand.x, y: stand.y, z: stand.z });
+            return true;
+          }).slice(0, count);
+          if (!positions.length) return { ok: false, errorCode: 'NO_REACHABLE_BLOCKS', searchedTypes: candidateNames,
+            error: 'Logs were detected, but none has usable mining footing near your elevation or their approaches recently failed. Find a different trunk or a different cave exit; do not move directly to canopy coordinates.' };
+        }
         const matches = positions.map((p) => {
           const blk = bot.blockAt(p);
           return {
@@ -367,6 +386,7 @@ function createPerceptionTools({ config, memoryManager }) {
             y: p.y,
             z: p.z,
             distance: Number(botPos.distanceTo(p).toFixed(2)),
+            ...(woodSearch ? { approachPosition: approaches.get(p.toString()), suggestedTool: 'mine_block' } : {}),
           };
         });
 

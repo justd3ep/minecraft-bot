@@ -57,12 +57,20 @@ function buildConfig(overrides = {}) {
   const explicitPort = env.MC_PORT !== undefined && String(env.MC_PORT).trim() !== ''
     ? env.MC_PORT
     : extractedPort;
+  const port = parseNumber(explicitPort, 25565, { min: 1, max: 65535 });
+  // Bind a temporary direct endpoint to a single world identity. Other profiles
+  // still use their own address when they share this environment file.
+  const [directFor, directAddress] = String(env.MC_DIRECT_ROUTE || '').split('=').map(part => part.trim());
+  const direct = directFor.toLowerCase() === `${rawHost.toLowerCase()}:${port}`
+    ? /^([a-z0-9.-]+):(\d{1,5})$/i.exec(directAddress || '') : null;
+  const directPort = Number(direct?.[2]);
 
   const config = {
     team: buildTeamConfig(env),
     minecraft: {
       host: rawHost,
-      port: parseNumber(explicitPort, 25565, { min: 1, max: 65535 }),
+      port,
+      ...(direct && directPort >= 1 && directPort <= 65535 ? { directEndpoint: { host: direct[1], port: directPort } } : {}),
       username: botUsername,
       version: env.MC_VERSION && String(env.MC_VERSION).trim() !== ''
         ? String(env.MC_VERSION).trim()
@@ -198,6 +206,9 @@ function buildConfig(overrides = {}) {
       allowFoodHunting: parseBool(env.ALLOW_FOOD_HUNTING, true),
       survivalBootstrapEnabled: parseBool(env.SURVIVAL_BOOTSTRAP_ENABLED, true),
       survivalAutoStartEnabled: parseBool(env.SURVIVAL_AUTO_START_ENABLED, true),
+      survivalLocalProgressionEnabled: parseBool(env.SURVIVAL_LOCAL_PROGRESSION_ENABLED, true),
+      survivalVillageStartEnabled: parseBool(env.SURVIVAL_VILLAGE_START_ENABLED, true),
+      survivalVillageSearchRadius: parseNumber(env.SURVIVAL_VILLAGE_SEARCH_RADIUS, 384, { min: 32, max: 640 }),
       survivalFoodReserve: parseNumber(env.SURVIVAL_FOOD_RESERVE, 24, { min: 8, max: 128 }),
       survivalCookedFoodReserve: parseNumber(env.SURVIVAL_COOKED_FOOD_RESERVE, 20, { min: 2, max: 64 }),
       survivalSearchRadius: parseNumber(env.SURVIVAL_SEARCH_RADIUS, 64, { min: 8, max: 128 }),

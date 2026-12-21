@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const EventEmitter = require('events');
+const { Vec3 } = require('vec3');
 const { HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { redactSecrets } = require('../utils/logger');
 const { getStructureCompletionIssue, getTaskStructureObjective, isGameplayObjective } = require('../ai/objective');
@@ -17,6 +18,9 @@ const { DailyJournal } = require('./daily-journal');
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
 const STOP_WORDS = new Set(['the', 'and', 'this', 'that', 'with', 'from', 'then', 'please', 'now', 'again', 'into', 'your']);
 const RESOURCE_GATHERING_TOOLS = new Set(['collect_blocks', 'mine_block', 'excavate_pattern', 'hunt_food', 'farm']);
+// Emergency responses must not absorb health-loss/death penalties; otherwise Q-learning
+// concludes that fleeing or eating caused the death (seen in live memory.db).
+const NON_FAULT_EMERGENCY_TOOLS = new Set(['flee', 'eat_food', 'go_to_surface']);
 function tokens(text) {
   const lower = String(text || '').toLowerCase();
   return [...new Set(`${lower} ${lower.replace(/_/g, ' ')}`.split(/[^a-z_]+/).flatMap(word => {
@@ -182,7 +186,8 @@ class ExperienceBrain extends EventEmitter {
     const diamondChange = (after.inventory.diamond || 0) - (before.inventory.diamond || 0);
     if (!healthLoss && !diamondChange) return;
     const attributed = this._attribution();
-    if (attributed && healthLoss) attributed.healthLoss += healthLoss;
+    const isEmergencyFault = Boolean(attributed && NON_FAULT_EMERGENCY_TOOLS.has(attributed.name));
+    if (attributed && healthLoss && !isEmergencyFault) attributed.healthLoss += healthLoss;
     const critical = this.config.safety?.criticalHealthThreshold ?? 5;
     const profile = getModeProfile(before.gameMode);
     const reward = healthLoss
@@ -192,9 +197,10 @@ class ExperienceBrain extends EventEmitter {
     this._record({ kind: healthLoss ? 'health_loss' : 'inventory_change', toolName: attributed?.name || 'idle',
       actionKey: attributed?.actionKey || 'idle', contextKey: attributed?.contextKey || contextFor(before, critical),
       task: attributed?.task || this.getTask(), args: attributed?.args || {}, before, after, reward, healthLoss,
-      target: attributed?.target || '',
+      target: attributed?.target || '', updatePolicy: !isEmergencyFault,
       outcome: { observedHealthLoss: healthLoss, diamondInventoryChange: diamondChange,
-        attribution: attributed ? 'observed during/shortly after action; causation is not proven' : 'idle/world event' },
+        attribution: isEmergencyFault ? 'emergency response during harm; hazard recorded without penalizing escape action'
+          : attributed ? 'observed during/shortly after action; causation is not proven' : 'idle/world event' },
     });
   }
 
@@ -204,26 +210,27 @@ class ExperienceBrain extends EventEmitter {
     let state = captureLearningState(bot) || this.lastState;
     const attributed = this._attribution();
     const profile = getModeProfile(state?.gameMode || this.lastState?.gameMode);
+    const isEmergencyFault = Boolean(attributed && NON_FAULT_EMERGENCY_TOOLS.has(attributed.name));
     // A death notification can arrive before the final zero-health packet.
     if (state?.health > 0) {
       const terminal = { ...state, health: 0 };
-      if (attributed) attributed.healthLoss += state.health;
+      if (attributed && !isEmergencyFault) attributed.healthLoss += state.health;
       this._record({ kind: 'health_loss', toolName: attributed?.name || 'idle', actionKey: attributed?.actionKey || 'idle',
         contextKey: attributed?.contextKey || contextFor(state), task: attributed?.task || this.getTask(),
         target: attributed?.target || '', args: attributed?.args || {}, before: state, after: terminal,
         reward: -profile.reward.healthLossPerPoint * state.health -
           (state.health > (this.config.safety?.criticalHealthThreshold ?? 5) ? profile.reward.criticalHealthPenalty : 0),
-        healthLoss: state.health, outcome: { terminalHealthConfirmedByDeath: true } });
+        healthLoss: state.health, updatePolicy: !isEmergencyFault, outcome: { terminalHealthConfirmedByDeath: true } });
       state = terminal;
       this.lastState = terminal;
     }
     this.dead = true;
-    if (attributed) attributed.deaths++;
+    if (attributed && !isEmergencyFault) attributed.deaths++;
     this._record({ kind: 'death', toolName: attributed?.name || 'idle', actionKey: attributed?.actionKey || 'idle',
       contextKey: attributed?.contextKey || contextFor(state), task: attributed?.task || this.getTask(),
       args: attributed?.args || {}, before: state, after: state, reward: profile.reward.deathPenalty, deaths: 1,
-      target: attributed?.target || '',
-      outcome: { deadly: true, attribution: 'observed association, not proof of cause' } });
+      target: attributed?.target || '', updatePolicy: !isEmergencyFault,
+      outcome: { deadly: true, attribution: isEmergencyFault ? 'died during emergency escape; hazard recorded without penalizing escape action' : 'observed association, not proof of cause' } });
   }
 
   beginAction(name, args, context = {}) {
@@ -231,7 +238,11 @@ class ExperienceBrain extends EventEmitter {
     this.observeState(context.bot);
     const before = captureLearningState(context.bot);
     const safeArgs = this._clean(args || {});
-    const rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.filename || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
+    let rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.filename || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
+    if (!rawTarget && name === 'mine_block' && [safeArgs.x, safeArgs.y, safeArgs.z].every(Number.isFinite) && typeof context.bot?.blockAt === 'function') {
+      const blk = context.bot.blockAt(new Vec3(safeArgs.x, safeArgs.y, safeArgs.z));
+      if (blk?.name && blk.name !== 'air') rawTarget = blk.name;
+    }
     const target = typeof rawTarget === 'string' || typeof rawTarget === 'number' ? String(rawTarget).slice(0, 120) : '';
     const token = { id: crypto.randomUUID(), name, args: safeArgs, target, before, task: context.task || this.getTask(),
       observation: isObservationTool(name, context.toolCategory),
@@ -301,19 +312,23 @@ class ExperienceBrain extends EventEmitter {
     const transfer = ['retrieve_items', 'store_items', 'drop_items', 'collect_items'].includes(token.name);
     const ignoreCreativeGathering = !profile.resourceGatheringUseful && RESOURCE_GATHERING_TOOLS.has(token.name);
     const countsAsProgress = !token.observation && Boolean(verifiedProgress) && !transfer && !ignoreCreativeGathering;
+    const elapsedMs = Math.max(0, token.finishedAt - token.startedAt);
+    const speedFactor = RESOURCE_GATHERING_TOOLS.has(token.name) && !diamondOre
+      ? (elapsedMs > 30000 ? 0.25 : elapsedMs > 15000 ? 0.5 : 1)
+      : 1;
+    const progressBonus = countsAsProgress ? profile.reward.progressReward * speedFactor : 0;
     const controlError = ['CANCELLED', 'BOT_NOT_SPAWNED'].includes(result?.errorCode);
     const reward = wrapper || token.observation || controlError ? 0 : !harmless ? 0 : result?.ok === false ? profile.reward.failedActionPenalty
-      : Math.min(profile.reward.diamondCap, diamonds * profile.reward.diamondUnit) +
-        (countsAsProgress ? profile.reward.progressReward : 0);
+      : Math.min(profile.reward.diamondCap, diamonds * profile.reward.diamondUnit) + progressBonus;
     const id = this._record({ eventKey: `action:${this.sessionId}:${token.id}`, kind: wrapper ? 'wrapper' : token.observation ? 'observation' : 'action',
       toolName: token.name, actionKey: token.actionKey, contextKey: token.contextKey, target: token.target,
       task: token.task, args: token.args, before: token.before, after, reward, diamonds,
       isAction: !wrapper && !token.observation, safeSuccess: !wrapper && harmless && countsAsProgress,
-      outcome: { ...this._clean(result || {}), observedHealthLoss: token.healthLoss, observedDeaths: token.deaths },
+      outcome: { ...this._clean(result || {}), elapsedMs, speedFactor, observedHealthLoss: token.healthLoss, observedDeaths: token.deaths },
       updatePolicy: !wrapper && !token.observation && !controlError,
     });
     token.finalized = true;
-    token.receipt = { experienceId: id, reward, diamondsEarned: diamonds, healthLost: token.healthLoss, deaths: token.deaths,
+    token.receipt = { experienceId: id, reward, elapsedMs, diamondsEarned: diamonds, healthLost: token.healthLoss, deaths: token.deaths,
       verified: countsAsProgress && harmless,
       ...(assessment.corrected ? { rejectedSuccess: { errorCode: result.errorCode, error: result.error } } : {}),
       health: after?.health ?? null, food: after?.food ?? null, position: after?.position || null, dead: this.dead,
@@ -550,6 +565,42 @@ class ExperienceBrain extends EventEmitter {
     this.closed = true;
   }
 
+  /**
+   * Read-only feedback summary used by local routines to actually act on
+   * recorded Q-values and failure rates (deprioritizing or cooling down
+   * repeatedly failing actions while never blocking emergency responses).
+   */
+  getActionFeedback(toolName, target = '', { bot = null, dimension = null, gameMode = null } = {}) {
+    const neutral = { visits: 0, safeSuccesses: 0, failures: 0, avgQ: 0, shouldDeprioritize: false, shouldCoolDown: false };
+    if (!this.enabled || this.closed || !this.db?.open || NON_FAULT_EMERGENCY_TOOLS.has(toolName)) return neutral;
+    const ctx = liveContext(bot, this.config);
+    const dim = dimension || ctx.dimension || 'overworld';
+    const mode = gameMode || ctx.gameMode || 'survival';
+    try {
+      const rows = this.db.prepare(`SELECT visits, safe_successes, failures, q_value, last_seen_at FROM brain_action_values
+        WHERE scope=? AND tool_name=? AND target=? AND dimension=? AND context_key LIKE ?
+        ORDER BY last_seen_at DESC LIMIT 12`)
+        .all(this.scope, toolName, String(target || ''), dim, `%|mode:${mode}`);
+      if (!rows.length) return neutral;
+      const visits = rows.reduce((s, r) => s + r.visits, 0);
+      const safeSuccesses = rows.reduce((s, r) => s + r.safe_successes, 0);
+      const failures = rows.reduce((s, r) => s + r.failures, 0);
+      const avgQ = rows.reduce((s, r) => s + r.q_value * r.visits, 0) / Math.max(1, visits);
+      const recentCutoff = this.now() - 120000;
+      const recentlySeen = rows.some(r => Date.parse(r.last_seen_at) >= recentCutoff);
+      return {
+        visits,
+        safeSuccesses,
+        failures,
+        avgQ: Math.round(avgQ * 100) / 100,
+        shouldDeprioritize: avgQ < 0 && failures > safeSuccesses,
+        shouldCoolDown: recentlySeen && failures >= 3 && avgQ < -0.5 && safeSuccesses === 0,
+      };
+    } catch (_) {
+      return neutral;
+    }
+  }
+
   listSkills(limit = 15) {
     return this.db.prepare(`SELECT tool_name,target,visits,safe_successes,q_value,health_lost,deaths,skill_path
       FROM brain_action_values WHERE scope=? AND skill_path IS NOT NULL
@@ -613,13 +664,15 @@ class ExperienceBrain extends EventEmitter {
         ? 'caution: harm observed; use safer alternatives'
         : row.safe_successes >= 3 && row.q_value > 0
           ? 'repeated safe success'
-          : row.failures > 0 && row.last_error && row.q_value < 0
-            ? `caution: ${row.last_error}`
-            : row.safe_successes > 0
-              ? 'tentative evidence'
-              : row.last_error
-                ? `caution: ${row.last_error}`
-                : 'caution: failed prerequisite or unverified';
+          : row.failures >= 2 && row.q_value < 0
+            ? `avoid repeating: failed ${row.failures}x (q=${Math.round(row.q_value * 100) / 100})${row.last_error ? ` — ${row.last_error}` : ''}`
+            : row.failures > 0 && row.last_error && row.q_value < 0
+              ? `caution: ${row.last_error}`
+              : row.safe_successes > 0
+                ? 'tentative evidence'
+                : row.last_error
+                  ? `caution: ${row.last_error}`
+                  : 'caution: failed prerequisite or unverified';
       return {
         tool: row.tool_name, target: row.target, q: Math.round(row.q_value * 100) / 100, observations: row.visits,
         safeSuccesses: row.safe_successes, failures: row.failures, healthLost: row.health_lost, deaths: row.deaths,

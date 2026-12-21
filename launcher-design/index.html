@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>MineAgent Launcher</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="terrain.js" defer></script>
+  <script src="renderer.js" defer></script>
+</head>
+<body>
+  <div class="titlebar">
+    <div id="connection-badge" class="connection-badge" data-status="idle" role="status">
+      <span aria-hidden="true"></span><b id="status">Checking bot installation</b>
+    </div>
+  </div>
+  <aside class="sidebar">
+    <div class="rail">
+      <div class="rail-heading">
+        <h2 id="server-heading">Servers</h2>
+        <button id="new-server" class="square" type="button" aria-label="Add server" title="Add server">+</button>
+      </div>
+      <div id="servers" class="profiles" role="group" aria-labelledby="server-heading"></div>
+    </div>
+    <div class="installation">
+      <h2>Bot installation</h2>
+      <p id="folder-path">No folder selected</p>
+      <div class="installation-actions">
+        <button id="choose-folder" class="neutral" type="button">Choose folder</button>
+        <button id="check-link" class="quiet" type="button">Check</button>
+      </div>
+    </div>
+  </aside>
+
+  <main>
+    <p id="link-error" class="notice" role="status" hidden></p>
+
+    <section class="hero" aria-labelledby="page-title">
+      <canvas id="terrain" width="320" height="108" aria-hidden="true"></canvas>
+      <div class="hero-copy">
+        <h1 id="page-title">Servers</h1>
+        <p id="server-summary">Add a server to get started.</p>
+      </div>
+      <button id="edit-server" class="neutral hero-button" type="button" hidden>Server settings</button>
+    </section>
+
+    <section class="panel roster" aria-labelledby="agents-heading">
+      <header class="panel-header">
+        <div><h2 id="agents-heading">Agent profiles</h2><p id="roster-summary" hidden></p></div>
+        <button id="new-agent" class="primary" type="button" disabled>+ Add agent</button>
+      </header>
+      <p id="action-error" class="notice" role="status" hidden></p>
+      <div id="agents" class="agent-list"></div>
+    </section>
+
+    <div class="workspace">
+      <section class="panel" aria-labelledby="memory-heading">
+        <header class="panel-header">
+          <div><h2 id="memory-heading">Shared memory</h2><p id="team-caption">The Boss owns the shared team database.</p></div>
+        </header>
+        <div class="memory-panel">
+          <div class="memory-stats">
+            <div><span>Agent RAM total</span><strong id="total-ram">—</strong></div>
+            <div><span>Shared database on disk</span><strong id="team-disk">—</strong></div>
+          </div>
+          <p id="team-summary" class="muted">Start a Boss to see enrollment and design state.</p>
+          <div id="team-details"></div>
+        </div>
+      </section>
+
+      <section class="panel activity" aria-labelledby="activity-title">
+        <header class="panel-header">
+          <div><h2 id="activity-title">Activity</h2><p id="session-target">No server selected</p></div>
+          <button id="clear-log" class="quiet" type="button">Clear</button>
+        </header>
+        <div id="logs" class="logs" role="log" aria-label="Agent logs" tabindex="0"></div>
+        <form id="goal-form" class="goal">
+          <label for="goal-target">Goal recipient</label>
+          <select id="goal-target" disabled aria-label="Goal recipient"></select>
+          <div>
+            <input id="goal" maxlength="1200" placeholder="Build a small shelter" autocomplete="off" aria-label="Goal" required disabled>
+            <button id="send-goal" class="neutral" type="submit" disabled>Send</button>
+          </div>
+          <p id="goal-note" class="muted" hidden></p>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="server-dialog">
+    <form id="server-form">
+      <header class="panel-header"><h2 id="server-dialog-title">Add server</h2></header>
+      <div class="dialog-fields fields">
+        <label class="wide">Server name<input name="name" maxlength="48" required autocomplete="off" placeholder="Survival world"></label>
+        <label>Server address<input name="host" maxlength="260" required autocomplete="off" spellcheck="false"></label>
+        <label>Port<input name="port" maxlength="5" inputmode="numeric"></label>
+        <label class="wide">Game version<input name="version" maxlength="32" placeholder="Auto detect" spellcheck="false"></label>
+        <label class="check-label wide"><input name="execution" type="checkbox"> Enable creative team building</label>
+        <p class="muted wide">With building off, employees can enroll and report status. Building requires a game version and employees in Creative mode.</p>
+      </div>
+      <p id="server-form-error" class="notice" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button id="remove-server" class="quiet" type="button" hidden>Remove server</button>
+        <button class="neutral cancel" type="button">Cancel</button>
+        <button class="primary" type="submit">Save server</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="agent-dialog">
+    <form id="agent-form">
+      <header class="panel-header"><h2 id="agent-dialog-title">Add agent</h2></header>
+      <div class="dialog-fields fields">
+        <label class="wide">Agent name<input name="name" maxlength="48" required autocomplete="off" placeholder="Builder"></label>
+        <label class="wide">Role
+          <select name="role">
+            <option value="boss">Boss</option>
+            <option value="worker">Employee</option>
+            <option value="standalone">Solo</option>
+          </select>
+        </label>
+        <label id="username-field" class="wide">Minecraft username<input name="username" maxlength="16" autocomplete="off" spellcheck="false"></label>
+        <p id="role-help" class="muted wide"></p>
+      </div>
+      <p id="agent-form-error" class="notice" role="status" hidden></p>
+      <div class="dialog-actions">
+        <button id="remove-agent" class="quiet" type="button" hidden>Remove agent</button>
+        <button class="neutral cancel" type="button">Cancel</button>
+        <button class="primary" type="submit">Save agent</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>
+

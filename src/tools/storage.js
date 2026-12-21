@@ -9,7 +9,21 @@ const {
   getEquippedGearEntries,
   resolveGroupDestinations,
   summarizeInventory,
+  countItem,
 } = require('./inventory');
+const { navigateWithRecovery } = require('./movement');
+const { isOverworld } = require('../survival/night-survival');
+const { villageSigns, villageSupplyChest, villageBlockGoal } = require('../survival/village-evidence');
+const { readyFoodPoints, readyFoodValue } = require('../survival/meal-reserve');
+const { gameModeFrom } = require('../utils/game-mode');
+const { evaluateSurvivalState } = require('../utils/safety');
+const { urgentThreats } = require('../survival/threats');
+
+function villageSupplyLimit(name) {
+  if (/_(?:axe|pickaxe|shovel|sword|helmet|chestplate|leggings|boots)$/.test(name) || /^(?:shield|crafting_table|furnace|water_bucket)$/.test(name)) return 1;
+  if (/^(?:iron_ingot|raw_iron|coal|charcoal|stick|torch|wheat|potato|cobblestone)$/.test(name) || /_(?:log|planks|wool)$/.test(name)) return 16;
+  return 0;
+}
 
 async function navigateNearChest(bot, pos, timeoutMs = 8000) {
   if (bot.entity.position.distanceTo(pos) <= 4.0) return;
@@ -73,6 +87,63 @@ async function resolveChestBlock(bot, { x, y, z }) {
 
 function createStorageTools({ config, memoryManager }) {
   return [
+    {
+      name: 'take_village_supplies',
+      category: 'storage',
+      localOnly: true,
+      description: 'Collect a bounded amount of useful starter food and supplies from a checked village chest. Skips protected, registered, trapped, and double chests.',
+      timeoutMs: 20000,
+      parameters: {
+        type: 'object', required: ['x', 'y', 'z'], additionalProperties: false,
+        properties: { x: { type: 'integer' }, y: { type: 'integer' }, z: { type: 'integer' } },
+      },
+      async execute({ x, y, z }, { bot, abortSignal }) {
+        const pos = new Vec3(x, y, z);
+        const eligible = () => villageSupplyChest(bot, pos, memoryManager, villageSigns(bot, pos, 36));
+        const danger = () => urgentThreats(bot, evaluateSurvivalState(bot, config)).length > 0;
+        if (gameModeFrom(bot) !== 'survival' || !isOverworld(bot) || bot.entity.position.distanceTo(pos) > 24 || !eligible()) {
+          return { ok: false, errorCode: 'VILLAGE_CHEST_UNVERIFIED', error: 'That chest could not be verified as eligible village storage.' };
+        }
+        const goal = villageBlockGoal(bot, pos);
+        if (!goal.isEnd(bot.entity.position.floored())) await navigateWithRecovery(bot, goal, {
+          timeoutMs: 9000, abortSignal, walkOnly: true,
+        });
+        if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED' };
+        if (danger()) return { ok: false, errorCode: 'SURVIVAL_EMERGENCY' };
+        if (!eligible() || !goal.isEnd(bot.entity.position.floored())) return { ok: false, errorCode: 'VILLAGE_CHEST_UNVERIFIED' };
+        const chest = await bot.openContainer(bot.blockAt(pos));
+        const withdrawn = {};
+        let complete = true;
+        try {
+          const stacks = chest.containerItems().sort((a, b) => readyFoodValue(bot, b.name) - readyFoodValue(bot, a.name));
+          const foodTarget = Math.max(24, (config.safety.survivalFoodReserve ?? 24) * 2);
+          for (const stack of stacks) {
+            if (abortSignal?.aborted || danger() || Object.keys(withdrawn).length >= 6) { complete = false; break; }
+            const food = readyFoodValue(bot, stack.name);
+            const before = countItem(bot, stack.name);
+            const wanted = food ? Math.ceil((foodTarget - readyFoodPoints(bot)) / food) : villageSupplyLimit(stack.name) - before;
+            const take = Math.min(wanted, stack.count, stack.stackSize || 64);
+            if (take <= 0 || (summarizeInventory(bot).isFull && before === 0)) continue;
+            try {
+              await chest.withdraw(stack.type, stack.metadata ?? null, take);
+            } catch {
+              complete = false;
+              break;
+            }
+            const gain = countItem(bot, stack.name) - before;
+            if (gain > 0) withdrawn[stack.name] = (withdrawn[stack.name] || 0) + gain;
+            else { complete = false; break; }
+          }
+          const withdrawnCount = Object.values(withdrawn).reduce((sum, n) => sum + n, 0);
+          const receipt = { checked: complete, withdrawnCount, ...(withdrawnCount > 0 ? { withdrawn } : {}) };
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', ...receipt };
+          if (!complete && withdrawnCount === 0) return { ok: false, errorCode: 'VILLAGE_TRANSFER_UNVERIFIED', ...receipt };
+          return { ok: true, ...receipt, ...(!complete ? { partial: true } : {}) };
+        } finally {
+          chest.close();
+        }
+      },
+    },
     {
       name: 'open_chest',
       category: 'storage',

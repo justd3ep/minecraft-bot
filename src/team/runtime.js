@@ -40,6 +40,7 @@ async function createTeamApplication(config, options = {}) {
     getStatus() {
       if (store && !closed) return store.status();
       return { stage: TEAM_STAGE, role: config.team.role, state, executionEnabled: Boolean(client?.registration?.executionEnabled), minecraftConnected: Boolean(workerRuntime?.connected),
+        connecting: Boolean(workerRuntime?.connecting), lastError: workerRuntime?.lastError || '',
         workerId: profile?.workerId, username: client?.registration?.username };
     },
     get address() { return server?.address(); },
@@ -86,7 +87,12 @@ async function createTeamApplication(config, options = {}) {
             if (workerRuntime) {
               state = 'working';
               await workerRuntime.step();
-              state = client.controlMode !== 'active' ? client.controlMode : workerRuntime.waitingForRetirement ? 'waiting_for_retirement' : workerRuntime.blocked ? 'blocked' : workerRuntime.connected ? workerRuntime.live().gameMode === 'creative' ? 'idle' : 'waiting_for_creative' : 'registered';
+              state = client.controlMode !== 'active' ? client.controlMode
+                : workerRuntime.waitingForRetirement ? 'waiting_for_retirement'
+                : workerRuntime.blocked ? 'blocked'
+                : workerRuntime.connected ? workerRuntime.live().gameMode === 'creative' ? 'idle' : 'waiting_for_creative'
+                : workerRuntime.lastError ? 'offline'
+                : 'registered';
             }
           } catch (error) {
             client.gateway?.revoke('boss contact lost');

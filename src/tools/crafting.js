@@ -417,11 +417,13 @@ function createCraftingTools({ memoryManager }) {
             default: 1,
           },
           resumeExisting: { type: 'boolean', default: false, description: 'Include matching food/items already cooking or waiting in the furnace after an interrupted batch.' },
+          furnacePosition: { type: 'object', additionalProperties: false, required: ['x', 'y', 'z'],
+            properties: Object.fromEntries(['x', 'y', 'z'].map(axis => [axis, { type: 'integer' }])) },
         },
         required: ['outputItem'],
         additionalProperties: false,
       },
-      async execute({ outputItem, inputItem, count = 1, resumeExisting = false }, { bot, abortSignal }) {
+      async execute({ outputItem, inputItem, count = 1, resumeExisting = false, furnacePosition }, { bot, abortSignal }) {
         const targetOutput = normalizeMinecraftName(outputItem);
         const candidateInputs = inputItem
           ? [normalizeMinecraftName(inputItem)]
@@ -469,8 +471,11 @@ function createCraftingTools({ memoryManager }) {
           };
         }
 
-        const furnaceBlock = await findOrPlaceUtilityBlock(bot, 'furnace', memoryManager, abortSignal);
-        if (!furnaceBlock) {
+        const selected = furnacePosition && new Vec3(furnacePosition.x, furnacePosition.y, furnacePosition.z);
+        const furnaceBlock = selected ?
+          (selected.distanceTo(bot.entity.position) <= 4 ? bot.blockAt(selected) : null) :
+          await findOrPlaceUtilityBlock(bot, 'furnace', memoryManager, abortSignal);
+        if (!furnaceBlock || (selected && furnaceBlock.name !== 'furnace')) {
           return {
             ok: false,
             errorCode: 'FURNACE_REQUIRED',
@@ -481,6 +486,7 @@ function createCraftingTools({ memoryManager }) {
         const inputType = bot.registry.itemsByName[chosenInputName]?.id;
         if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Smelting cancelled.' };
         const furnace = await bot.openFurnace(furnaceBlock);
+        const beforeOutput = countItem(bot, targetOutput);
         let collected = 0;
         try {
           const matches = (item, name) => !item || (item.name ? normalizeMinecraftName(item.name) === name : item.type === bot.registry.itemsByName[name]?.id);
@@ -540,6 +546,9 @@ function createCraftingTools({ memoryManager }) {
             totalInInventory: countItem(bot, targetOutput),
           };
         } finally {
+          if (collected > 0 && /^(?:cooked_|baked_potato$)/.test(targetOutput) && countItem(bot, targetOutput) > beforeOutput) {
+            bot._survivalScoreboard?.recordMeal();
+          }
           try {
             furnace.close();
           } catch (_err) {

@@ -7,6 +7,7 @@ const { checkNavigationSafety } = require('../utils/safety');
 const { isCreativeMode, ensureCreativeItem } = require('../utils/creative');
 const { navigateWithRecovery, moveCreativeSafely } = require('./movement');
 const { isOverworld } = require('../survival/night-survival');
+const { villageBlockGoal } = require('../survival/village-evidence');
 
 const BED_SPACE = new Set(['air', 'cave_air', 'short_grass', 'fern']);
 const LIQUID_BUCKETS = new Set(['water_bucket', 'lava_bucket', 'powder_snow_bucket']);
@@ -103,13 +104,20 @@ async function moveNearTarget(bot, pos, range, config, abortSignal) {
   });
 }
 
-function findAdjacentSolidGroundForBed(bot) {
+function findAdjacentSolidGroundForBed(bot, bounds) {
   const origin = bot.entity.position.floored();
   const safe = position => {
     const support = bot.blockAt(position.offset(0, -1, 0));
     return support?.boundingBox === 'block' && !/magma|cactus|campfire|fire/.test(support.name) &&
       BED_SPACE.has(bot.blockAt(position)?.name) && BED_SPACE.has(bot.blockAt(position.offset(0, 1, 0))?.name);
   };
+  if (bounds) {
+    const foot = new Vec3(bounds.foot.x, bounds.foot.y, bounds.foot.z);
+    const head = new Vec3(bounds.head.x, bounds.head.y, bounds.head.z);
+    if (foot.y !== head.y || foot.distanceTo(head) !== 1 || origin.distanceTo(foot) > 4 ||
+        [foot, head].some(p => p.equals(origin) || !safe(p))) return null;
+    return { foot, head, supportBlock: bot.blockAt(foot.offset(0, -1, 0)) };
+  }
   for (const distance of [1, 2]) {
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       const foot = origin.offset(dx * distance, 0, dz * distance);
@@ -207,13 +215,29 @@ function createInteractionTools({ config, memoryManager }) {
           maxDistance: { type: 'integer', minimum: 4, maximum: 64, default: 32 },
           placeBedIfNeeded: { type: 'boolean', default: true },
           wakeOnTimeout: { type: 'boolean', default: false, description: 'Leave the bed if the server has not advanced the night after waiting.' },
+          campBed: { type: 'object', additionalProperties: false, required: ['foot', 'head'],
+            properties: Object.fromEntries(['foot', 'head'].map(name => [name, {
+              type: 'object', additionalProperties: false, required: ['x', 'y', 'z'],
+              properties: Object.fromEntries(['x', 'y', 'z'].map(axis => [axis, { type: 'integer' }])),
+            }])) },
         },
         additionalProperties: false,
       },
-      async execute({ maxDistance = 32, placeBedIfNeeded = true, wakeOnTimeout = false }, { bot, abortSignal }) {
+      async execute({ maxDistance = 32, placeBedIfNeeded = true, wakeOnTimeout = false, campBed }, { bot, abortSignal }) {
         if (!isOverworld(bot)) return { ok: false, errorCode: 'UNSAFE_SLEEP_DIMENSION', error: 'Beds are only safe to use in the Overworld.' };
         let bedPos = null;
-        if (typeof bot.findBlocks === 'function') {
+        if (campBed) {
+          const foot = new Vec3(campBed.foot.x, campBed.foot.y, campBed.foot.z);
+          const head = new Vec3(campBed.head.x, campBed.head.y, campBed.head.z);
+          if (!checkNavigationSafety(bot, foot, config).allowed || foot.distanceTo(bot.entity.position) > maxDistance ||
+              foot.y !== head.y || foot.distanceTo(head) !== 1) {
+            return { ok: false, errorCode: 'CAMP_BED_UNREACHABLE', error: 'The camp bed coordinates are out of reach or invalid.' };
+          }
+          const block = bot.blockAt(foot);
+          if (block?.name.endsWith('_bed') && bot.blockAt(head)?.name === block.name &&
+              [foot, head].every(p => !memoryManager?.isProtectedPosition?.(p, bot.game.dimension)?.protected) &&
+              ![true, 'true'].includes(block.getProperties?.().occupied)) bedPos = foot;
+        } else if (typeof bot.findBlocks === 'function') {
           const beds = bot.findBlocks({
             matching: blk => Boolean(blk?.name?.endsWith('_bed') && ![true, 'true'].includes(blk.getProperties?.().occupied)),
             maxDistance,
@@ -231,12 +255,16 @@ function createInteractionTools({ config, memoryManager }) {
             bedItem = await ensureCreativeItem(bot, 'red_bed', 1);
           }
           if (bedItem && typeof bot.placeBlock === 'function' && typeof bot.equip === 'function') {
-            const spot = findAdjacentSolidGroundForBed(bot);
-            if (spot && !abortSignal?.aborted) {
+            const spot = findAdjacentSolidGroundForBed(bot, campBed);
+            if (spot && !abortSignal?.aborted && (!campBed || [spot.foot, spot.head].every(p =>
+              !memoryManager?.isProtectedPosition?.(p, bot.game.dimension)?.protected))) {
               await bot.equip(bedItem, 'hand');
-              await bot.lookAt?.(spot.head.offset(0.5, 0.5, 0.5), true);
+              const aim = campBed ? bot.entity.position.plus(spot.head.minus(spot.foot)).offset(0, 1.62, 0) : spot.head.offset(0.5, 0.5, 0.5);
+              await bot.lookAt?.(aim, true);
               if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Sleep cancelled.' };
-              await bot.placeBlock(spot.supportBlock, new Vec3(0, 1, 0));
+              if (campBed && bot._placeBlockWithOptions) {
+                await bot._placeBlockWithOptions(spot.supportBlock, new Vec3(0, 1, 0), { forceLook: 'ignore', swingArm: 'right' });
+              } else await bot.placeBlock(spot.supportBlock, new Vec3(0, 1, 0));
               bedPos = spot.foot;
               placedNewBed = true;
             }
@@ -251,10 +279,17 @@ function createInteractionTools({ config, memoryManager }) {
           };
         }
 
-        await moveNearTarget(bot, bedPos, 2.5, config, abortSignal);
+        if (campBed) {
+          const goal = villageBlockGoal(bot, bedPos);
+          if (!goal.isEnd(bot.entity.position.floored())) await navigateWithRecovery(bot, goal, {
+            abortSignal, timeoutMs: 8000, walkOnly: true,
+          });
+          if (!goal.isEnd(bot.entity.position.floored())) return { ok: false, errorCode: 'CAMP_BED_UNREACHABLE', error: 'Could not get into reach of the selected bed.' };
+        } else await moveNearTarget(bot, bedPos, 2.5, config, abortSignal);
         if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Sleep cancelled.' };
         const bedBlock = bot.blockAt(bedPos);
-        if (!bedBlock || !normalizeMinecraftName(bedBlock.name).endsWith('_bed')) {
+        if (!bedBlock || !normalizeMinecraftName(bedBlock.name).endsWith('_bed') ||
+            (campBed && bot.blockAt(new Vec3(campBed.head.x, campBed.head.y, campBed.head.z))?.name !== bedBlock.name)) {
           return { ok: false, errorCode: 'BED_NOT_FOUND', error: 'Bed block disappeared before sleeping.' };
         }
 

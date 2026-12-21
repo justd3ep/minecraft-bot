@@ -4,10 +4,44 @@ const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { evaluateSurvivalState } = require('../utils/safety');
 const { stopPathfinder } = require('../bot/plugins');
-const { escapeCandidates, clearEscapeCorridor, safeFeet, urgentThreats, nearbyEscapeStep } = require('./threats');
+const { escapeCandidates, clearEscapeCorridor, safeFeet, urgentThreats, nearbyEscapeStep, RANGED_MOBS } = require('./threats');
 
 const cancelled = () => Object.assign(new Error('Escape cancelled.'), { code: 'CANCELLED' });
 const failedGoals = new WeakMap();
+const RECOVERY_KEY = 'survival_recovery_v1';
+
+function recoverySituation(bot, threats, memory, config) {
+  const origin = bot.entity.position.floored();
+  if (!threats.length || !memory?.getFact || config?.learning?.enabled === false) return null;
+  const covered = (bot.blockAt?.(origin.offset(0, 2, 0))?.skyLight ?? 15) < 8;
+  const type = threats.some(h => h.name === 'creeper') ? 'creeper' : threats.some(h => RANGED_MOBS.has(h.name)) ? 'ranged' : 'melee';
+  const context = `${bot.game?.dimension}:${covered ? 'covered' : 'open'}:${type}`;
+  try {
+    const history = JSON.parse(memory.getFact(RECOVERY_KEY) || '{}') || {};
+    const row = history[context] || {};
+    const tactics = ['direct', 'foothold', 'detour'];
+    const score = key => {
+      const item = row[key];
+      return item && Date.now() - item.last <= 7 * 86400000 && item.safe >= 2 ? item.safe - 2 * item.failed : 0;
+    };
+    const preferred = tactics.sort((a, b) => score(b) - score(a))[0];
+    return { history, row, context, preferred: score(preferred) > 0 ? preferred : null };
+  } catch { return null; }
+}
+
+function recordRecovery(memory, situation, method, safe) {
+  if (!situation || !method) return;
+  const { history, context, row } = situation;
+  const previous = row[method];
+  const item = previous && Date.now() - previous.last <= 7 * 86400000 ? previous : { safe: 0, failed: 0 };
+  item[safe ? 'safe' : 'failed']++;
+  item.last = Date.now();
+  row[method] = item;
+  history[context] = row;
+  try {
+    memory.rememberFact?.({ key: RECOVERY_KEY, content: JSON.stringify(history), topic: 'survival runtime', importance: 1 });
+  } catch { /* Verified movement still counts if memory is unavailable. */ }
+}
 
 async function quickEscapeStep(bot, point, signal, { maxMs = 300 } = {}) {
   if (!clearEscapeCorridor(bot, point) || typeof bot.lookAt !== 'function' || typeof bot.setControlState !== 'function') return 0;
@@ -68,6 +102,8 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
   for (const [key, until] of failures) if (until <= Date.now()) failures.delete(key);
   let error;
   let blockedLegs = 0;
+  let situation, tactic, mixedTactics = false;
+  const startingHealth = bot.health ?? 20;
   try {
     for (let leg = 0; leg < 5; leg++) {
       if (signal?.aborted || (bot.health ?? 20) <= 0) throw cancelled();
@@ -77,7 +113,7 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
       const threats = nearby.length ? nearby : state.nearbyHostiles.filter(h => h.name !== 'enderman');
       const candidates = escapeCandidates(bot, threats, Math.min(distance, 12));
       const base = preferBase && memoryManager?.getBaseLocation?.();
-      if (base) {
+      if (base && (!base.dimension || base.dimension === dimension)) {
         const p = new Vec3(base.x, base.y, base.z);
         if (p.distanceTo(bot.entity.position) <= Math.min(distance, 12) && safeFeet(bot, p) && clearEscapeCorridor(bot, p) &&
             threats.every(h => {
@@ -90,8 +126,21 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
       const origin = bot.entity.position.clone();
       visited.add(origin.floored().toString());
       const available = c => !failures.has(keyFor(c.point)) && !visited.has(c.point.floored().toString());
-      const candidate = candidates.find(c => c.direct && available(c)) || nearbyEscapeStep(bot, threats,
-        key => visited.has(key) || failures.has(`${dimension}:${key}`)) || candidates.find(available);
+      if (!leg) situation = recoverySituation(bot, threats, memoryManager, config);
+      const methods = {
+        direct: () => candidates.find(c => c.direct && available(c)),
+        foothold: () => nearbyEscapeStep(bot, threats, key => visited.has(key) || failures.has(`${dimension}:${key}`)),
+        detour: () => candidates.find(c => !c.direct && available(c)),
+      };
+      const order = new Set([leg === 0 ? situation?.preferred : null, 'direct', 'foothold', 'detour']);
+      let candidate;
+      for (const method of order) {
+        candidate = methods[method]?.();
+        if (!candidate) continue;
+        if (tactic && tactic !== method) mixedTactics = true;
+        tactic ||= method;
+        break;
+      }
       if (!candidate) { error = 'No loaded safe escape route or reachable foothold provides cover or separation.'; break; }
       // Keep running on checked ground. Only ask A* to find a route when
       // direct movement cannot get us away from the current threat.
@@ -133,9 +182,11 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
   const moved = start.distanceTo(bot.entity.position);
   const state = evaluateSurvivalState(bot, config);
   const safe = moved >= 0.75 && (bot.health ?? 20) > 0 && !urgentThreats(bot, state, { attackerId }).length;
+  if (!mixedTactics && !signal?.aborted) recordRecovery(memoryManager, situation, tactic, safe && (bot.health ?? 20) >= startingHealth);
   return {
     ok: safe, ...(safe ? {} : { errorCode: 'ESCAPE_UNVERIFIED', error: error || 'Still threatened or no verified escape movement.' }),
     distanceMoved: Number(moved.toFixed(1)), fledTo: { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z }, health: bot.health,
+    ...(tactic ? { escapeTactic: mixedTactics ? 'mixed' : tactic } : {}),
   };
 }
 

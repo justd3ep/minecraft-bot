@@ -10,7 +10,7 @@ const { cellKey } = require('./reservations');
 // Keep this allowlist narrow. Unknown packets, plugin payloads, slash commands,
 // inventory drops, item use, entity interaction, and combat remain disabled.
 const PASSIVE_PACKETS = new Set(['keep_alive', 'pong', 'teleport_confirm', 'position', 'position_look', 'look', 'flying',
-  'client_tick_end', 'player_loaded', 'settings', 'arm_animation', 'abilities', 'held_item_slot', 'entity_action', 'player_input', 'chat_session_update', 'message_acknowledgement', 'chat_acknowledgement']);
+  'tick_end', 'client_tick_end', 'chunk_batch_received', 'player_loaded', 'settings', 'arm_animation', 'abilities', 'held_item_slot', 'entity_action', 'player_input', 'chat_session_update', 'message_acknowledgement', 'chat_acknowledgement']);
 const FACE = [{ x: 0, y: -1, z: 0 }, { x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: -1 }, { x: 0, y: 0, z: 1 }, { x: -1, y: 0, z: 0 }, { x: 1, y: 0, z: 0 }];
 const BLOCKED_METHODS = ['activateItem', 'deactivateItem', 'useOn', 'activateEntity', 'activateEntityAt', 'attack', 'toss', 'tossStack', 'consume',
   'fish', 'sleep', 'openContainer', 'openChest', 'openFurnace', 'placeEntity', 'writeBook', 'updateSign'];

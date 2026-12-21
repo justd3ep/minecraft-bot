@@ -239,6 +239,7 @@ class TerminalPrompt {
           '  /skills [name]      List loaded Markdown skills (or /skills reload, /skills <name>)',
           '  /learnings          Show saved survival & shortcut lessons from learnings.md',
           '  /brain [curve|skills|voyager|survival|creative] Show experience stats, learning curve, Q-skills, or Voyager skills',
+          '  /survival           Show the current job, camp, and recent Survival runs',
           '  /curriculum         Show Voyager progression milestones and next suggested task',
           '  /journal [date]     Show daily work journal (optional YYYY-MM-DD date)',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
@@ -350,6 +351,22 @@ class TerminalPrompt {
         this.stop();
       }
       return { handled: true, command: 'quit' };
+    }
+
+    if (lower === '/survival') {
+      const routine = this.taskManager?.survivalRoutine;
+      const camp = routine?.camp?.camp;
+      const village = routine?.village?.state?.center;
+      const biome = routine?.biome?.name;
+      const location = p => `(${Math.floor(p.x)}, ${Math.floor(p.y)}, ${Math.floor(p.z)})`;
+      this.printLine(`Survival job — ${routine?.job || 'waiting'}${biome ? ` | Biome ${biome}` : ''}${camp ? ` | Camp ${location(camp.inside)}` : ''}${village ? ` | Village ${location(village)}` : ''}`);
+      const rows = routine?.scoreboard?.rows() || [];
+      if (!rows.length) this.printLine('No Survival runs recorded yet.');
+      for (const row of rows) {
+        const meal = row.firstMealMs === null ? 'pending' : `${Math.round(row.firstMealMs / 1000)}s`;
+        this.printLine(`${new Date(row.startedAt).toISOString()} | ${row.status} | first night ${row.firstNight} | first cooked meal ${meal} | deaths ${row.deaths} | AI requests ${row.modelRequests}`);
+      }
+      return { handled: true, command: 'survival' };
     }
 
     if (lower === '/status' || lower === 'status') {
