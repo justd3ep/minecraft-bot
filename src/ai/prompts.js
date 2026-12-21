@@ -111,8 +111,10 @@ function buildContextPrompt({ instruction, requestedBy, stateSnapshot, spatialVi
     sections.push(`MATCHED SKILLS (from skills/):\n${formattedSkills}`);
   }
 
+  const hasBrainLessons = Array.isArray(memoryContext?.experienceBrain?.lessons) && memoryContext.experienceBrain.lessons.length > 0;
   if (Array.isArray(learnedLessons) && learnedLessons.length > 0) {
-    sections.push(`LEARNED PLAYBOOK (apply these fast shortcuts & survival lessons):\n- ${learnedLessons.join('\n- ')}`);
+    const trimmed = hasBrainLessons ? learnedLessons.slice(0, 2) : learnedLessons;
+    sections.push(`LEARNED PLAYBOOK (apply these fast shortcuts & survival lessons):\n- ${trimmed.join('\n- ')}`);
   }
 
   if (taskPlan && Array.isArray(taskPlan) && taskPlan.length > 0) {

@@ -550,7 +550,7 @@ class Planner {
 
     const fastMode = this.config?.ai?.fastMode !== false;
     const learnedLessons = this.autoLearner
-      ? this.autoLearner.getRelevantLearnings(task.instruction, fastMode ? 4 : 5, { stateSnapshot })
+      ? this.autoLearner.getRelevantLearnings(task.instruction, fastMode ? 2 : 4, { stateSnapshot })
       : [];
 
     const currentStepTitle = Array.isArray(task.plan) ? task.plan[task.currentStep]?.title : null;
