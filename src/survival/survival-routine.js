@@ -424,6 +424,7 @@ class SurvivalRoutine {
     if (nearbyOnly) return this.huntAction(bot, counts, { urgent, nearbyOnly });
     const placedTable = !counts.crafting_table && this.ready({ key: 'station:table:unreachable' }) &&
       bot.findBlock?.({ matching: bot.registry?.blocksByName?.crafting_table?.id ?? -1, maxDistance: 4 });
+    if (counts.crafting_table && !this.ready({ key: 'station:table:unreachable' })) return null;
     const table = counts.crafting_table || placedTable;
     if (!this.automaticCraftingPaused && (counts.wheat || 0) >= 3 && table && this.ready({ key: 'craft:bread' })) return { key: 'craft:bread', label: 'Craft bread from wheat', tool: 'craft_item', args: { itemName: 'bread', count: 1 } };
     const drop = Object.values(bot.entities || {}).find(e => {
@@ -556,6 +557,7 @@ class SurvivalRoutine {
     const craft = (itemName, count = 1) => ({ key: `craft:${itemName}`, label: `Craft ${itemName}`, tool: 'craft_item', args: { itemName, count } });
     const placedTable = !counts.crafting_table && this.ready({ key: 'station:table:unreachable' }) &&
       bot.findBlock?.({ matching: bot.registry?.blocksByName?.crafting_table?.id ?? -1, maxDistance: 4 });
+    if (counts.crafting_table && !this.ready({ key: 'station:table:unreachable' })) return null;
     const table = counts.crafting_table || placedTable;
     const returnToTable = !table && this.camp.returnForStation(bot, this, 'crafting_table');
     const usesSticks = /_(?:pickaxe|axe|shovel)$/.test(target);
@@ -1303,11 +1305,12 @@ class SurvivalRoutine {
           const count = (this.failureCounts.get(action.key) || 0) + 1;
           this.failureCounts.set(action.key, count);
           const code = surfaceUnmoved ? 'SURFACE_NO_PROGRESS' : (result.errorCode || 'NO_VERIFIED_OUTPUT');
+          const needsCraftTable = action.tool === 'craft_item' && code === 'CRAFTING_TABLE_REQUIRED' && !(beforeInventory.crafting_table > 0);
           const backoffMs = action.tool === 'eat_food' ? 3000
-            : action.tool === 'craft_item' && ['MISSING_INGREDIENTS', 'CRAFTING_TABLE_REQUIRED'].includes(code) ? 5000
+            : action.tool === 'craft_item' && (code === 'MISSING_INGREDIENTS' || needsCraftTable) ? 5000
             : Math.min(300000, 30000 * Math.pow(2, count - 1));
           if (action.tool === 'craft_item' && code === 'CRAFTING_TABLE_REQUIRED') {
-            this.failures.set('station:table:unreachable', this.now() + 60000);
+            this.failures.set('station:table:unreachable', this.now() + (beforeInventory.crafting_table > 0 ? 30000 : 60000));
           }
           if (action.routeTarget && (ROUTE_FAILURE.test(code) || deadlineExpired)) {
             if (this.routeFailures.size >= 128) this.routeFailures.delete(this.routeFailures.keys().next().value);
@@ -1368,6 +1371,10 @@ class SurvivalRoutine {
           if (action.tool === 'move_to') {
             this._noPathMoveStreak = 0;
             this._noPathMovePos = null;
+          }
+          if (['move_to', 'go_to_surface'].includes(action.tool) && beforePos && bot.entity?.position &&
+              bot.entity.position.distanceTo(beforePos) >= 2) {
+            this.failures.delete('station:table:unreachable');
           }
           if (action.label === 'Gather nearby tree wood') {
             this.harvestStreakFailures = 0;
