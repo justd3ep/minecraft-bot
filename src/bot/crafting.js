@@ -40,7 +40,20 @@ async function syncCraftWindow(bot, window, abortSignal) {
 
 async function clearInventoryCraftingGrid(bot, abortSignal) {
   const window = bot.inventory;
+  if (bot.currentWindow && typeof bot.closeWindow === 'function') {
+    try { await bot.closeWindow(bot.currentWindow); } catch (_err) { /* Checked below. */ }
+  }
   await syncCraftWindow(bot, window, abortSignal);
+  if (window.selectedItem && typeof bot.putSelectedItemRange === 'function') {
+    const start = Number.isInteger(window.inventoryStart) ? window.inventoryStart : 9;
+    const end = Number.isInteger(window.inventoryEnd) ? window.inventoryEnd : (window.slots?.length || 45);
+    try {
+      await bot.putSelectedItemRange(start, end, window, null);
+      await syncCraftWindow(bot, window, abortSignal);
+    } catch (_err) {
+      // Fall through to typed CRAFT_GRID_BUSY if inventory cannot accept the cursor item.
+    }
+  }
   if (bot.currentWindow || window.selectedItem) {
     throw failure('CRAFT_GRID_BUSY', 'A different window is open or the cursor has an item. Close the window or put the item away before crafting.');
   }

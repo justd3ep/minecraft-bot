@@ -256,7 +256,14 @@ function createInteractionTools({ config, memoryManager }) {
           }
           if (bedItem && typeof bot.placeBlock === 'function' && typeof bot.equip === 'function') {
             const spot = findAdjacentSolidGroundForBed(bot, campBed);
-            if (spot && !abortSignal?.aborted && (!campBed || [spot.foot, spot.head].every(p =>
+            if (!spot) {
+              return {
+                ok: false,
+                errorCode: 'NO_BED_SPACE',
+                error: `Carrying ${bedItem.name}, but no flat 2-tile dry floor space nearby to place it.`,
+              };
+            }
+            if (!abortSignal?.aborted && (!campBed || [spot.foot, spot.head].every(p =>
               !memoryManager?.isProtectedPosition?.(p, bot.game.dimension)?.protected))) {
               await bot.equip(bedItem, 'hand');
               const aim = campBed ? bot.entity.position.plus(spot.head.minus(spot.foot)).offset(0, 1.62, 0) : spot.head.offset(0.5, 0.5, 0.5);
