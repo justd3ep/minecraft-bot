@@ -106,7 +106,7 @@ function findFoodAnimal(bot, { maxDistance, mobType, entityId, memoryManager, sh
   for (const entity of candidates) {
     let reason = !shouldTry(entity) ? 'unavailable for this hunt' : null;
     if (!reason && entityId === undefined) {
-      if (Math.abs(entity.position.y - origin.y) > 10) reason = 'too far above or below';
+      if (Math.abs(entity.position.y - origin.y) > 20) reason = 'too far above or below';
       else if (navigationFailure(bot, 'animal', entity.position)) reason = 'recent route failure';
       else if (botOnSurface && isInCave(bot, entity.position)) reason = 'in cave';
     }
