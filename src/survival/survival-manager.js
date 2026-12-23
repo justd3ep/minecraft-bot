@@ -169,10 +169,24 @@ class SurvivalManager {
         const sameSpotStuck = this._stuckFlee?.bot === bot && this._stuckFlee.entity === bot.entity &&
           this._stuckFlee.posKey === posKey && this._stuckFlee.until > Date.now() &&
           hpNow >= this._stuckFlee.health && !immediateContact;
+        const creeperClose = remaining.some(h => h.name === 'creeper' && h.distance <= 5);
+        const failStreakActive = this._fleeFailures?.bot === bot && this._fleeFailures.entity === bot.entity &&
+          this._fleeFailures.count >= 2 && this._fleeFailures.until > Date.now() && !creeperClose;
         if (blocked?.bot === bot && blocked.entity === bot.entity && blocked.key === key && blocked.until > Date.now()) {
           responseResult = blocked.result;
         } else if (sameSpotStuck) {
           responseResult = this._stuckFlee.result;
+        } else if (failStreakActive) {
+          // Stop dropping the shield and turning our back into a failing flee loop.
+          const singleMelee = remaining.length === 1 && remaining[0].name !== 'creeper' &&
+            remaining[0].distance <= 6 && armed &&
+            this.config.safety.autoDefendEnabled && this.config.safety.allowHostileCombat;
+          if (singleMelee) {
+            responseResult = await this.registry.executeTool('attack_entity', { entityId: remaining[0].id },
+              { bot, memoryManager: this.memoryManager, abortSignal: controller.signal });
+          } else {
+            responseResult = this._fleeFailures.result;
+          }
         } else {
           responseResult = await this.registry.executeTool(
             'flee',
@@ -180,6 +194,7 @@ class SurvivalManager {
             { bot, memoryManager: this.memoryManager, abortSignal: controller.signal }
           );
           const noMove = responseResult.errorCode === 'ESCAPE_UNVERIFIED' && responseResult.distanceMoved < 0.75;
+          const ineffectiveFlee = responseResult.errorCode === 'ESCAPE_UNVERIFIED' && !responseResult.madeProgress;
           this._blockedEscape = noMove
             ? { bot, entity: bot.entity, key, until: Date.now() + 2500, result: responseResult } : null;
           if (noMove) {
@@ -188,6 +203,15 @@ class SurvivalManager {
             this._stuckFlee = { bot, entity: bot.entity, posKey, count, health: hpNow, until: Date.now() + cooldownMs, result: responseResult };
           } else {
             this._stuckFlee = null;
+          }
+          if (ineffectiveFlee) {
+            const nowMs = Date.now();
+            const sameStreak = this._fleeFailures?.bot === bot && this._fleeFailures.entity === bot.entity &&
+              nowMs - this._fleeFailures.lastAt <= 12000;
+            const count = sameStreak ? this._fleeFailures.count + 1 : 1;
+            this._fleeFailures = { bot, entity: bot.entity, count, lastAt: nowMs, until: count >= 2 ? nowMs + 4000 : 0, result: responseResult };
+          } else if (responseResult.ok || responseResult.madeProgress) {
+            this._fleeFailures = null;
           }
         }
         const afterFlee = urgentThreats(bot, evaluateSurvivalState(bot, this.config), { attackerId });

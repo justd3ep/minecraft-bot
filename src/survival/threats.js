@@ -79,6 +79,49 @@ function clearEscapeCorridor(bot, target) {
   return steps > 0;
 }
 
+// Check a hilly escape line allowing +/-1 block steps with headroom so
+// sprint-jump escapes work in uneven terrain (e.g. taiga) without slow 1-block A*.
+function clearSteppedEscapeCorridor(bot, target) {
+  const start = bot.entity.position;
+  const steps = Math.ceil(start.distanceTo(target) * 2);
+  if (steps <= 0) return { ok: false, stepped: false };
+  let currY = Math.floor(start.y);
+  let stepped = false;
+  for (let n = 1; n <= steps; n++) {
+    const base = start.plus(target.minus(start).scaled(n / steps));
+    const prefer = target.y - currY;
+    const dys = prefer > 0.25 ? [1, 0, -1] : prefer < -0.25 ? [-1, 0, 1] : [0, 1, -1];
+    let found = null;
+    for (const dy of dys) {
+      const candidate = new Vec3(base.x, currY + dy, base.z);
+      if (dy !== 0) {
+        const prevTop = new Vec3(base.x, dy > 0 ? currY + 2 : currY + 1, base.z).floored();
+        if (!openSpace(bot, prevTop)) continue;
+      }
+      if (!safeFeet(bot, candidate)) continue;
+      const corners = [candidate.offset(0.3, 0, 0.3), candidate.offset(-0.3, 0, -0.3), candidate.offset(0.3, 0, -0.3), candidate.offset(-0.3, 0, 0.3)];
+      const solidSafe = p => {
+        const b = bot.blockAt(p.floored());
+        return b?.boundingBox === 'block' && !HAZARDS.test(b.name);
+      };
+      const cornerOk = c => safeFeet(bot, c) || (
+        openSpace(bot, c.offset(0, 1, 0)) && (
+          (solidSafe(c) && openSpace(bot, c.offset(0, 2, 0))) ||
+          (openSpace(bot, c) && solidSafe(c.offset(0, -2, 0)))
+        )
+      );
+      if (corners.every(cornerOk)) {
+        found = dy;
+        break;
+      }
+    }
+    if (found === null) return { ok: false, stepped: false };
+    if (found !== 0) { currY += found; stepped = true; }
+  }
+  if (Math.abs(currY - Math.floor(target.y)) > 1) return { ok: false, stepped: false };
+  return { ok: true, stepped };
+}
+
 function escapeCandidates(bot, threats, distance) {
   const start = bot.entity.position;
   const points = [];
@@ -100,14 +143,18 @@ function escapeCandidates(bot, threats, distance) {
           const t = Math.max(0, Math.min(1, q.dot(delta) / delta.dot(delta)));
           return t > 0.1 && start.plus(delta.scaled(t)).distanceTo(new Vec3(h.position.x, h.position.y, h.position.z)) < Math.min(4, h.distance);
         });
-        if (!crossesThreat) points.push({ point: p, gain, direct: dy === 0 && clearEscapeCorridor(bot, p) });
+        if (!crossesThreat) {
+          const direct = dy === 0 && clearEscapeCorridor(bot, p);
+          const stepped = !direct && Math.abs(dy) <= 2 && clearSteppedEscapeCorridor(bot, p).ok;
+          points.push({ point: p, gain, direct, stepped });
+        }
         break;
       }
     }
   }
-  // Short direct escapes start moving without waiting for a large A* search.
-  return points.sort((a, b) => Number(b.direct) - Number(a.direct) ||
-    (a.direct ? Math.round(a.point.distanceTo(start) * 10) - Math.round(b.point.distanceTo(start) * 10) || b.gain - a.gain : b.gain - a.gain));
+  // Short direct escapes first, then stepped sprint-jump escapes, before A* detours.
+  return points.sort((a, b) => Number(b.direct) - Number(a.direct) || Number(Boolean(b.stepped)) - Number(Boolean(a.stepped)) ||
+    ((a.direct || a.stepped) ? Math.round(a.point.distanceTo(start) * 10) - Math.round(b.point.distanceTo(start) * 10) || b.gain - a.gain : b.gain - a.gain));
 }
 
 function nearbyEscapeStep(bot, threats, unavailable) {
@@ -150,7 +197,10 @@ function nearbyEscapeStep(bot, threats, unavailable) {
   }
   if (!best) return null;
   const point = best.offset(0.5, 0, 0.5);
-  return { point, exact: true, direct: best.y === start.y && clearEscapeCorridor(bot, point) };
+  const direct = best.y === start.y && clearEscapeCorridor(bot, point);
+  const stepUp = best.y > start.y && openSpace(bot, start.offset(0, 2, 0)) && safeFeet(bot, point);
+  const stepDown = best.y < start.y && openSpace(bot, best.offset(0, 2, 0)) && safeFeet(bot, point);
+  return { point, exact: true, direct, stepped: !direct && (stepUp || stepDown), stepUp };
 }
 
-module.exports = { RANGED_MOBS, urgentThreats, visibleThreat, safeFeet, clearEscapeCorridor, escapeCandidates, nearbyEscapeStep };
+module.exports = { RANGED_MOBS, urgentThreats, visibleThreat, safeFeet, clearEscapeCorridor, clearSteppedEscapeCorridor, escapeCandidates, nearbyEscapeStep };

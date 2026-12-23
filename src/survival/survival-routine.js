@@ -640,7 +640,7 @@ class SurvivalRoutine {
   emergencyHideoutAction(bot, counts, { urgent = false } = {}) {
     if (!isOverworld(bot) || !Number.isFinite(bot.time?.timeOfDay) || typeof bot.blockAt !== 'function') return null;
     const time = bot.time.timeOfDay;
-    const isNight = time >= 12541 && time <= 23458;
+    const shouldShelter = time >= 11500 && time <= 23458; // start sealing at dusk before night spawns
     const feet = bot.entity.position.floored();
     const dim = bot.game?.dimension || 'overworld';
     const DISPOSABLE_RE = /^(?:dirt|cobblestone|cobbled_deepslate|netherrack|[a-z_]+_planks)$/;
@@ -651,7 +651,7 @@ class SurvivalRoutine {
       const h = this.emergencyHideout;
       if (feet.distanceTo(h.center) > 2) {
         this.emergencyHideout = null;
-      } else if (!isNight || urgent) {
+      } else if (!shouldShelter || urgent) {
         const exit = h.exitBlock;
         const blk = exit && bot.blockAt(exit);
         if (blk && blk.boundingBox === 'block' && DISPOSABLE_RE.test(blk.name || '') &&
@@ -670,7 +670,7 @@ class SurvivalRoutine {
       }
     }
 
-    if (!isNight || urgent || this.campHolding || bot.isSleeping) return null;
+    if (!shouldShelter || urgent || this.campHolding || bot.isSleeping) return null;
     if (Object.keys(counts).some(n => n.endsWith('_bed'))) return null;
     const nearbyBeds = bot.findBlocks?.({ matching: b => b?.name?.endsWith?.('_bed'), maxDistance: 12, count: 1 }) || [];
     if (nearbyBeds.length) return null;
@@ -1087,7 +1087,7 @@ class SurvivalRoutine {
           return this.run(bot, hideout, false);
         }
         const time = bot.time?.timeOfDay;
-        if (this.emergencyHideout && !urgent && Number.isFinite(time) && time >= 12541 && time <= 23458) {
+        if (this.emergencyHideout && !urgent && Number.isFinite(time) && time >= 11500 && time <= 23458) {
           this.campHolding = true;
           this.job = 'emergency-shelter';
           this.jobProgressAt = this.now();

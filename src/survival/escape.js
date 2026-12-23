@@ -6,7 +6,7 @@ const { evaluateSurvivalState } = require('../utils/safety');
 const { stopPathfinder } = require('../bot/plugins');
 const { gotoWithGuard } = require('../bot/navigation-guard');
 const { navigationFailure, rememberNavigationFailure } = require('../bot/navigation-failures');
-const { escapeCandidates, clearEscapeCorridor, safeFeet, urgentThreats, nearbyEscapeStep, RANGED_MOBS } = require('./threats');
+const { escapeCandidates, clearEscapeCorridor, clearSteppedEscapeCorridor, safeFeet, urgentThreats, nearbyEscapeStep, RANGED_MOBS } = require('./threats');
 
 const cancelled = () => Object.assign(new Error('Escape cancelled.'), { code: 'CANCELLED' });
 const RECOVERY_KEY = 'survival_recovery_v1';
@@ -44,13 +44,28 @@ function recordRecovery(memory, situation, method, safe) {
   } catch { /* Verified movement still counts if memory is unavailable. */ }
 }
 
-async function quickEscapeStep(bot, point, signal, { maxMs = 300 } = {}) {
-  if (!clearEscapeCorridor(bot, point) || typeof bot.lookAt !== 'function' || typeof bot.setControlState !== 'function') return 0;
+function needsStepJump(bot, point) {
+  if (typeof bot.blockAt !== 'function') return false;
+  const pos = bot.entity.position;
+  const dx = point.x - pos.x;
+  const dz = point.z - pos.z;
+  const len = Math.hypot(dx, dz);
+  if (len < 0.05) return false;
+  const ahead = pos.offset((dx / len) * 0.9, 0, (dz / len) * 0.9).floored();
+  return bot.blockAt(ahead)?.boundingBox === 'block' &&
+    bot.blockAt(ahead.offset(0, 1, 0))?.boundingBox === 'empty' &&
+    bot.blockAt(ahead.offset(0, 2, 0))?.boundingBox === 'empty';
+}
+
+async function quickEscapeStep(bot, point, signal, { maxMs = 300, allowJump = false } = {}) {
+  const canMove = () => allowJump ? clearSteppedEscapeCorridor(bot, point).ok : clearEscapeCorridor(bot, point);
+  if (!canMove() || typeof bot.lookAt !== 'function' || typeof bot.setControlState !== 'function') return 0;
   const start = bot.entity.position.clone();
   await bot.lookAt(point.offset(0, 1.62, 0), true);
   if (signal?.aborted) throw cancelled();
   bot.setControlState('sprint', (bot.food ?? 20) > 6);
   bot.setControlState('forward', true);
+  if (allowJump) bot.setControlState('jump', point.y > start.y + 0.2 || needsStepJump(bot, point));
   let timer, guard, onAbort;
   let lastPosition = start;
   let lastMovement = Date.now();
@@ -62,10 +77,11 @@ async function quickEscapeStep(bot, point, signal, { maxMs = 300 } = {}) {
           lastPosition = bot.entity.position.clone();
           lastMovement = Date.now();
         }
-        if (Date.now() - lastMovement >= 450 || bot.entity.position.distanceTo(point) <= 0.75 || !clearEscapeCorridor(bot, point)) resolve();
+        if (Date.now() - lastMovement >= 450 || bot.entity.position.distanceTo(point) <= 0.75 || !canMove()) resolve();
         else {
           bot.setControlState('sprint', (bot.food ?? 20) > 6);
           bot.setControlState('forward', true);
+          if (allowJump) bot.setControlState('jump', point.y > bot.entity.position.y + 0.2 || needsStepJump(bot, point));
         }
       }, 50);
       onAbort = () => reject(cancelled());
@@ -77,6 +93,7 @@ async function quickEscapeStep(bot, point, signal, { maxMs = 300 } = {}) {
     signal?.removeEventListener('abort', onAbort);
     bot.setControlState('forward', false);
     bot.setControlState('sprint', false);
+    if (allowJump) bot.setControlState('jump', false);
   }
   return start.distanceTo(bot.entity.position);
 }
@@ -101,8 +118,11 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
   let blockedLegs = 0;
   let situation, tactic, mixedTactics = false;
   const startingHealth = bot.health ?? 20;
+  const initialState = evaluateSurvivalState(bot, config);
+  const initialThreats = urgentThreats(bot, initialState, { attackerId });
+  const initialClearance = initialThreats.length ? Math.min(...initialThreats.map(h => h.distance)) : 0;
   try {
-    for (let leg = 0; leg < 5; leg++) {
+    for (let leg = 0; leg < 8; leg++) {
       if (signal?.aborted || (bot.health ?? 20) <= 0) throw cancelled();
       const state = evaluateSurvivalState(bot, config);
       const nearby = urgentThreats(bot, state, { attackerId });
@@ -125,9 +145,9 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
       const available = c => !navigationFailure(bot, 'escape', c.point) && !visited.has(c.point.floored().toString());
       if (!leg) situation = recoverySituation(bot, threats, memoryManager, config);
       const methods = {
-        direct: () => candidates.find(c => c.direct && available(c)),
+        direct: () => candidates.find(c => (c.direct || c.stepped) && available(c)),
         foothold: () => nearbyEscapeStep(bot, threats, key => visited.has(key) || navigationFailure(bot, 'escape', new Vec3(...key.slice(1, -1).split(',').map(Number)))),
-        detour: () => candidates.find(c => !c.direct && available(c)),
+        detour: () => candidates.find(c => !c.direct && !c.stepped && available(c)),
       };
       const order = new Set([leg === 0 ? situation?.preferred : null, 'direct', 'foothold', 'detour']);
       let candidate;
@@ -139,9 +159,9 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
         break;
       }
       if (!candidate) { error = 'No loaded safe escape route or reachable foothold provides cover or separation.'; break; }
-      // Keep running on checked ground. Only ask A* to find a route when
-      // direct movement cannot get us away from the current threat.
-      if (candidate.direct && await quickEscapeStep(bot, candidate.point, signal, { maxMs: 1150 }) >= 0.75) {
+      // Keep running on checked flat or +/-1-block stepped ground. Only ask A*
+      // to find a route when direct sprint-jump movement cannot gain ground.
+      if ((candidate.direct || candidate.stepped) && await quickEscapeStep(bot, candidate.point, signal, { maxMs: 1150, allowJump: Boolean(candidate.stepped || candidate.stepUp) }) >= 0.75) {
         blockedLegs = 0;
         continue;
       }
@@ -166,14 +186,19 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
     stopPathfinder(bot);
     bot.setControlState?.('sprint', false);
     bot.setControlState?.('forward', false);
+    bot.setControlState?.('jump', false);
     if (movements && bot.pathfinder.movements === movements) bot.pathfinder.setMovements?.(original);
   }
   const moved = start.distanceTo(bot.entity.position);
   const state = evaluateSurvivalState(bot, config);
-  const safe = moved >= 0.75 && (bot.health ?? 20) > 0 && !urgentThreats(bot, state, { attackerId }).length;
+  const remaining = urgentThreats(bot, state, { attackerId });
+  const finalClearance = remaining.length ? Math.min(...remaining.map(h => h.distance)) : Infinity;
+  const safe = moved >= 0.75 && (bot.health ?? 20) > 0 && !remaining.length;
+  const madeProgress = !safe && moved >= 8 && (bot.health ?? 20) >= startingHealth && finalClearance > initialClearance + 2;
   if (!mixedTactics && !signal?.aborted) recordRecovery(memoryManager, situation, tactic, safe && (bot.health ?? 20) >= startingHealth);
   return {
     ok: safe, ...(safe ? {} : { errorCode: 'ESCAPE_UNVERIFIED', error: error || 'Still threatened or no verified escape movement.' }),
+    ...(madeProgress ? { madeProgress: true } : {}),
     distanceMoved: Number(moved.toFixed(1)), fledTo: { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z }, health: bot.health,
     ...(tactic ? { escapeTactic: mixedTactics ? 'mixed' : tactic } : {}),
   };
