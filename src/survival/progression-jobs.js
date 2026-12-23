@@ -104,7 +104,10 @@ function progressionJob(routine, bot, counts) {
       'Mine exposed copper for interim armour', block => exposed(bot, block, 10));
     if (copperAction) return { id: 'mine-copper', action: copperAction };
   }
-  const stairs = (bot.entity?.position?.y ?? 64) > 40 &&
+  const nightOrDusk = bot.game?.dimension !== 'the_nether' && bot.game?.dimension !== 'the_end' &&
+    Number.isFinite(bot.time?.timeOfDay) && bot.time.timeOfDay >= 11500 && bot.time.timeOfDay <= 23458;
+  const stairs = !nightOrDusk && readyPoints >= miningReserve &&
+    (bot.entity?.position?.y ?? 64) > 40 &&
     routine.ready({ key: 'iron:staircase' }) &&
     routine.stoneStaircaseAction?.(bot, {
       key: 'iron:staircase',

@@ -308,7 +308,16 @@ function createInteractionTools({ config, memoryManager }) {
             abortSignal, timeoutMs: 8000, walkOnly: true,
           });
           if (!goal.isEnd(bot.entity.position.floored())) return { ok: false, errorCode: 'CAMP_BED_UNREACHABLE', error: 'Could not get into reach of the selected bed.' };
-        } else await moveNearTarget(bot, bedPos, 2.5, config, abortSignal);
+        } else {
+          await moveNearTarget(bot, bedPos, 1.5, config, abortSignal);
+          if (bot.entity?.position && bot.entity.position.distanceTo(bedPos.offset(0.5, 0.5, 0.5)) > 3.2) {
+            return {
+              ok: false,
+              errorCode: 'BED_TOO_FAR',
+              error: `Still ${bot.entity.position.distanceTo(bedPos.offset(0.5, 0.5, 0.5)).toFixed(1)} blocks from the bed after moving closer.`,
+            };
+          }
+        }
         if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Sleep cancelled.' };
         const bedBlock = bot.blockAt(bedPos);
         if (!bedBlock || !normalizeMinecraftName(bedBlock.name).endsWith('_bed') ||

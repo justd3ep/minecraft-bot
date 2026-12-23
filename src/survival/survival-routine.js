@@ -950,7 +950,9 @@ class SurvivalRoutine {
     }
     this.biome = biomeAt(bot);
     if (typeof bot.blockAt === 'function' && this.worldMap) {
-      const hasVillage = Boolean(this.village?.state?.center && bot.entity.position.distanceTo(this.village.state.center) <= 48);
+      const hasVillager = Object.values(bot.entities || {}).some(e =>
+        e?.name === 'villager' && e.position && bot.entity.position.distanceTo(e.position) <= 24);
+      const hasVillage = Boolean((this.village?.state?.center && bot.entity.position.distanceTo(this.village.state.center) <= 48) || hasVillager);
       this.worldMap.recordPosition(bot, { biome: this.biome?.name || 'unknown', hasVillage });
       this.worldMap.maybeWriteMapFile(bot);
     }
