@@ -6,6 +6,7 @@ const { readyFoodPoints } = require('./meal-reserve');
 
 const ARMOUR = { head: ['helmet', 5], torso: ['chestplate', 8], legs: ['leggings', 7], feet: ['boots', 4] };
 const ironGear = type => new RegExp(`^(?:iron|diamond|netherite)_${type}$`);
+const copperOrBetterGear = type => new RegExp(`^(?:copper|iron|diamond|netherite)_${type}$`);
 const craft = itemName => ({ key: `craft:${itemName}`, label: `Craft ${itemName}`, tool: 'craft_item', args: { itemName, count: 1 } });
 
 // A checkpoint describes the unmet milestone. Its prerequisites are read from
@@ -22,13 +23,20 @@ function progressionJob(routine, bot, counts) {
 
   const has = type => Object.keys(counts).some(n => ironGear(type).test(n) && counts[n] > 0);
   const equipped = getEquippedSlots(bot);
-  const needsShovel = !Object.keys(counts).some(n => counts[n] > 0 && /^(?:stone|iron|diamond|netherite)_shovel$/.test(n));
+  const needsShovel = !Object.keys(counts).some(n => counts[n] > 0 && /^(?:stone|copper|iron|diamond|netherite)_shovel$/.test(n));
   if (needsShovel) return { id: 'starter-kit', action: routine.starterAction(bot, counts, 'stone_shovel') };
   const armour = Object.entries(ARMOUR).find(([slot, [type]]) => !ironGear(type).test(equipped[slot]?.name));
   const carried = armour && Object.keys(counts).find(n => ironGear(armour[1][0]).test(n) && counts[n] > 0);
   if (carried) return { id: 'equip-iron', action: { key: `equip:${carried}`, label: `Equip ${carried}`,
     tool: 'equip_item', args: { itemName: carried, destination: armour[0] },
     verify: () => getEquippedSlots(bot)[armour[0]]?.name === carried } };
+  const copperSlot = Object.entries(ARMOUR).find(([slot, [type]]) => !copperOrBetterGear(type).test(equipped[slot]?.name) && (counts[`copper_${type}`] || 0) > 0);
+  if (copperSlot) {
+    const copperPiece = `copper_${copperSlot[1][0]}`;
+    return { id: 'equip-copper', action: { key: `equip:${copperPiece}`, label: `Equip ${copperPiece}`,
+      tool: 'equip_item', args: { itemName: copperPiece, destination: copperSlot[0] },
+      verify: () => getEquippedSlots(bot)[copperSlot[0]]?.name === copperPiece } };
+  }
 
   const missing = !has('pickaxe') ? ['pickaxe', 3] : !has('axe') ? ['axe', 3] : armour?.[1];
   const reserve = Math.max(20, routine.config.safety.survivalCookedFoodReserve ?? 20);
@@ -62,6 +70,22 @@ function progressionJob(routine, bot, counts) {
         'Mine exposed coal for the furnace', block => exposed(bot, block)) || routine.treeAction(bot);
     }
     return { id: 'smelt-iron', action };
+  }
+  const supportsCopper = Boolean(bot.registry?.itemsByName?.copper_pickaxe);
+  if (supportsCopper && !copperOrBetterGear(piece).test(piece === 'pickaxe' || piece === 'axe'
+    ? Object.keys(counts).find(n => copperOrBetterGear(piece).test(n) && counts[n] > 0) || ''
+    : equipped[armour?.[0]]?.name || '')) {
+    const copperItem = `copper_${piece}`;
+    if ((counts.copper_ingot || 0) >= needed && bot.registry?.itemsByName?.[copperItem]) {
+      return { id: 'equip-copper', action: routine.starterAction(bot, counts, copperItem) };
+    }
+    if ((counts.raw_copper || 0) >= 1 && (counts.copper_ingot || 0) < needed && !routine.pendingIron) {
+      const returning = !routine.campFurnace(bot) && routine.camp.returnForStation(bot, routine, 'furnace');
+      if (returning) return { id: 'smelt-copper', action: returning };
+      return { id: 'smelt-copper', action: { key: 'smelt:copper', label: 'Smelt copper ingots for interim gear', tool: 'smelt_item',
+        args: { inputItem: 'raw_copper', outputItem: 'copper_ingot', count: Math.min(2, needed - (counts.copper_ingot || 0)), resumeExisting: true },
+        timeoutMs: 35000 } };
+    }
   }
   if (readyPoints < miningReserve) {
     const food = routine.foodAction(bot, counts);

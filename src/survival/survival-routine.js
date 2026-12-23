@@ -309,8 +309,8 @@ class SurvivalRoutine {
         useExtraInfo: b => Boolean(b?.position && Math.abs(b.position.y - bot.entity.position.y) <= 12),
         maxDistance: 32,
       });
-      const hasStoneKit = Object.keys(counts).some(n => /^(?:stone|iron|diamond|netherite)_pickaxe$/.test(n) && counts[n] > 0) &&
-        Object.keys(counts).some(n => /^(?:stone|iron|diamond|netherite)_axe$/.test(n) && counts[n] > 0);
+      const hasStoneKit = Object.keys(counts).some(n => /^(?:stone|copper|iron|diamond|netherite)_pickaxe$/.test(n) && counts[n] > 0) &&
+        Object.keys(counts).some(n => /^(?:stone|copper|iron|diamond|netherite)_axe$/.test(n) && counts[n] > 0);
       const logEquivalent = Object.entries(counts).reduce((sum, [name, count]) => sum +
         (planksForWood(bot, name) ? count : name.endsWith('_planks') ? count / 4 : 0), 0);
       if (!(hasIronNearby && hasStoneKit && logEquivalent >= 2) && logEquivalent < 6) {
@@ -539,8 +539,8 @@ class SurvivalRoutine {
   starterTarget(bot, counts) {
     const names = Object.keys(counts);
     const has = pattern => names.some(n => pattern.test(n));
-    const advancedPick = has(/^(stone|iron|diamond|netherite)_pickaxe$/);
-    const advancedAxe = has(/^(stone|iron|diamond|netherite)_axe$/);
+    const advancedPick = has(/^(stone|copper|iron|diamond|netherite)_pickaxe$/);
+    const advancedAxe = has(/^(stone|copper|iron|diamond|netherite)_axe$/);
     const hasPick = advancedPick || has(/^(wooden|golden)_pickaxe$/);
     const hasAxe = advancedAxe || has(/^(wooden|golden)_axe$/);
     const hasRawMeat = Object.keys(COOKING).some(name => (counts[name] || 0) > 0);

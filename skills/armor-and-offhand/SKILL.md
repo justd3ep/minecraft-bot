@@ -13,7 +13,7 @@ priority: 2
 2. **Equipping:**
    - Match the item to its slot. `iron_helmet` uses `head`, `iron_chestplate` uses `torso`, `iron_leggings` uses `legs`, and `iron_boots` uses `feet`.
    - Off-hand: `equip_item(itemName="shield"|"totem_of_undying"|"torch", destination="off-hand")`.
-   - Prefer higher tiers: `netherite > diamond > iron > chainmail > gold > leather` (`totem_of_undying` over `shield` at critical HP).
+   - Prefer higher tiers: `netherite > diamond > iron > copper > chainmail > gold > leather` (`totem_of_undying` over `shield` at critical HP).
 3. **Unequipping & chest storage:**
    - Move gear to main inventory: `unequip_item(destination="armor"|"off-hand"|"all")` or `unequip_item(itemName="...")`.
    - Store directly into chest: `store_items(itemName="armor")` or `store_items(itemName="iron_chestplate")` (automatically unequips before opening chest).

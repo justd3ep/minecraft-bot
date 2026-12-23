@@ -58,7 +58,7 @@ function captureLearningState(bot) {
 function contextFor(state, critical = 5) {
   if (!state) return 'unspawned';
   const health = state.health <= critical ? 'critical' : state.health < 16 ? 'hurt' : 'healthy';
-  const tier = ['netherite', 'diamond', 'iron', 'stone', 'wooden'].find(t => state.inventory[`${t}_pickaxe`]) || 'none';
+  const tier = ['netherite', 'diamond', 'iron', 'copper', 'stone', 'wooden'].find(t => state.inventory[`${t}_pickaxe`]) || 'none';
   // Group by biome + exposure (open/cave) instead of exact chunk coords so
   // learned Q-values transfer across the whole world instead of resetting every 16 blocks.
   const biome = state.biome || 'unknown';
