@@ -7,6 +7,7 @@ const { getStructureObjective, getTaskStructureObjective, getStructureCompletion
 const { normalizeGameMode } = require('../utils/game-mode');
 const crypto = require('crypto');
 const { isPromotedProcedure } = require('./reusable-procedure');
+const { READ_ONLY_TOOLS } = require('./tool-sets');
 
 const SECTION_HEADERS = {
   summaries: '## Task Summaries & Checks',
@@ -663,28 +664,7 @@ class AutoLearner extends EventEmitter {
   _buildTaskReview(task) {
     const history = Array.isArray(task._toolHistory) ? task._toolHistory : [];
     const lowerInstr = String(task.instruction || '').toLowerCase();
-    const skippedReadOnly = new Set([
-      'get_player_status',
-      'get_inventory',
-      'look_around',
-      'look_snapshot',
-      'inspect_block',
-      'scan_structure',
-      'find_nearest_block',
-      'find_nearest_entity',
-      'get_nearby_players',
-      'recall_memory',
-      'stop_current_task',
-      'get_task_status',
-      'run_checklist',
-      'inspect_build_area',
-      'list_build_generators',
-      'plan_crafting_dependencies',
-      'list_schematics',
-      'inspect_schematic',
-      'find_flat_build_site',
-      'inspect_blocks',
-    ]);
+    const skippedReadOnly = READ_ONLY_TOOLS;
 
     const actionTools = history.filter((t) => {
       if (!t.ok || skippedReadOnly.has(t.name)) return false;

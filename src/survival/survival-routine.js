@@ -21,6 +21,7 @@ const { progressionJob } = require('./progression-jobs');
 const { VillageStart } = require('./village-start');
 const { biomeAt, nearbyBiomes } = require('./biome');
 const { readyFoodPoints } = require('./meal-reserve');
+const { buildSpatialSnapshot } = require('../tools/perception');
 
 const COOKING = { beef: 'cooked_beef', porkchop: 'cooked_porkchop', mutton: 'cooked_mutton', chicken: 'cooked_chicken', rabbit: 'cooked_rabbit', cod: 'cooked_cod', salmon: 'cooked_salmon', potato: 'baked_potato' };
 const ROUTE_FAILURE = /PATH|NAVIGATION|REACH|ACCESS|FOOTHOLD|VISIBLE|OUT_OF_VIEW|SURFACE_NOT_FOUND/;
@@ -78,6 +79,9 @@ class SurvivalRoutine {
     this._idlePos = bot.entity.position.clone();
     this._idleAt = this.now();
     this._lastIdleNudgeAt = -Infinity;
+    this._noPathMoveStreak = 0;
+    this._noPathMovePos = null;
+    this._recentIdleSpots = [];
     this._lastLiveViewAt = -Infinity;
     this.modelHandoffReady = false;
     this.jobProgressAt = this.now();
@@ -130,6 +134,7 @@ class SurvivalRoutine {
       this._idlePos = bot.entity.position.clone();
       this._idleAt = this.now();
       this._lastIdleNudgeAt = -Infinity;
+      this._recentIdleSpots = [];
     };
     let context = `${gameModeFrom(bot)}/${bot.game?.dimension}`;
     this.onGame = () => {
@@ -256,7 +261,7 @@ class SurvivalRoutine {
 
   noteHuntStatus(message) {
     const now = this.now();
-    const cooldownOnly = /\(unavailable for this hunt\)\.$/.test(message);
+    const cooldownOnly = /\(unavailable for this hunt(?:: \d+)?\)\.$/.test(message);
     if (cooldownOnly) {
       this.logger?.debug?.(`[Survival] ${message}`);
       return;
@@ -293,9 +298,18 @@ class SurvivalRoutine {
     const reserve = readyFoodPoints(bot);
     const target = this.config.safety.survivalFoodReserve ?? 24;
     if (this.biome.forest && reserve >= target) {
+      const hasIronNearby = bot.findBlock?.({
+        matching: b => Boolean(b && /^(?:deepslate_)?iron_ore$/.test(b.name)),
+        useExtraInfo: b => Boolean(b?.position && Math.abs(b.position.y - bot.entity.position.y) <= 12),
+        maxDistance: 32,
+      });
+      const hasStoneKit = Object.keys(counts).some(n => /^(?:stone|iron|diamond|netherite)_pickaxe$/.test(n) && counts[n] > 0) &&
+        Object.keys(counts).some(n => /^(?:stone|iron|diamond|netherite)_axe$/.test(n) && counts[n] > 0);
       const logEquivalent = Object.entries(counts).reduce((sum, [name, count]) => sum +
         (planksForWood(bot, name) ? count : name.endsWith('_planks') ? count / 4 : 0), 0);
-      if (logEquivalent < 6) return { job: 'stock-wood', action: this.treeAction(bot, Math.min(28, this.config.safety.survivalSearchRadius ?? 64)) };
+      if (!(hasIronNearby && hasStoneKit && logEquivalent >= 2) && logEquivalent < 6) {
+        return { job: 'stock-wood', action: this.treeAction(bot, Math.min(28, this.config.safety.survivalSearchRadius ?? 64)) };
+      }
     }
     if (this.biome.village && reserve < target) {
       return { job: 'stock-food', action: this.foodAction(bot, counts) };
@@ -429,7 +443,7 @@ class SurvivalRoutine {
     if (!urgent && !armed && !nearbyOnly && this.config.safety.survivalBootstrapEnabled !== false) return null;
     const radius = nearbyOnly ? (armed ? 16 : 6) : 64;
     const maxDistance = Math.min(radius, this.config.safety.survivalSearchRadius ?? 64);
-    const diagnostics = {};
+    let diagnostics = {};
     const shouldTry = entity => this.ready({ key: `hunt:${entity.id}` }) && this.routeReady(bot, `hunt:${entity.id}`, entity.position);
     let animal = null;
     const brain = this.memoryManager?.experienceBrain;
@@ -441,16 +455,20 @@ class SurvivalRoutine {
         const ranked = brain.rankTargets('hunt_food', seenTypes, { bot });
         for (const choice of ranked) {
           if (choice.shouldCoolDown) continue;
-          animal = findFoodAnimal(bot, { mobType: choice.target, maxDistance, memoryManager: this.memoryManager, shouldTry, diagnostics });
+          animal = findFoodAnimal(bot, { mobType: choice.target, maxDistance, memoryManager: this.memoryManager, shouldTry, diagnostics: {} });
           if (animal) break;
         }
       }
     }
     if (!animal) {
+      diagnostics = {};
       animal = findFoodAnimal(bot, { maxDistance, memoryManager: this.memoryManager, shouldTry, diagnostics });
     }
     if (!animal) {
-      if (diagnostics.seen) this.noteHuntStatus(`Detected ${diagnostics.seen} nearby food animals but found no eligible hunt (${Object.keys(diagnostics.rejected || {}).join(', ')}).`);
+      if (diagnostics.seen) {
+        const reasons = Object.entries(diagnostics.rejected || {}).map(([k, v]) => `${k}: ${v}`).join(', ');
+        this.noteHuntStatus(`Detected ${diagnostics.seen} nearby food animals but found no eligible hunt (${reasons}).`);
+      }
       return null;
     }
     return { key: `hunt:${animal.id}`, label: `Hunt a free-roaming ${animal.name} for food`, tool: 'hunt_food', routeTarget: animal.position,
@@ -553,7 +571,12 @@ class SurvivalRoutine {
     return craft(target);
   }
 
-  stoneStaircaseAction(bot) {
+  stoneStaircaseAction(bot, {
+    key = 'stone:staircase',
+    label = 'Dig a short safe staircase for cobblestone',
+    depth = 4,
+    maxBlocks = 16,
+  } = {}) {
     if (typeof bot.blockAt !== 'function' || !bot.entity?.position) return null;
     const feet = bot.entity.position.floored();
     const dim = bot.game?.dimension || 'overworld';
@@ -565,7 +588,7 @@ class SurvivalRoutine {
     ];
     for (const d of dirs) {
       let safe = true;
-      for (let step = 1; step <= 4 && safe; step++) {
+      for (let step = 1; step <= depth && safe; step++) {
         const base = feet.offset(d.dx * step, -step, d.dz * step);
         for (const dy of [0, 1, 2]) {
           const p = base.offset(0, dy, 0);
@@ -576,10 +599,10 @@ class SurvivalRoutine {
       }
       if (!safe) continue;
       return {
-        key: 'stone:staircase',
-        label: 'Dig a short safe staircase for cobblestone',
+        key,
+        label,
         tool: 'excavate_pattern',
-        args: { pattern: 'stairs_down', direction: d.name, width: 1, height: 2, depth: 4, maxBlocks: 16 },
+        args: { pattern: 'stairs_down', direction: d.name, width: 1, height: 2, depth, maxBlocks },
         timeoutMs: 25000,
         allowDig: true,
         pickup: true,
@@ -673,43 +696,90 @@ class SurvivalRoutine {
     if (!bot.blockAt || !this.origin) return null;
     const radius = this.config.safety.survivalExploreRadius ?? 128;
     const feet = bot.entity.position.floored();
+    const currentKey = `explore:${Math.floor(feet.x / 4)},${Math.floor(feet.z / 4)}`;
     const threats = evaluateSurvivalState(bot, this.config).nearbyHostiles;
+    const rings = [
+      { offsets: [[8, 0], [0, 8], [-8, 0], [0, -8], [6, 6], [-6, 6], [-6, -6], [6, -6]], dys: [0, 1, -1, 2, -2, 3, -3] },
+      { offsets: [[16, 0], [0, 16], [-16, 0], [0, -16], [12, 12], [-12, 12], [-12, -12], [12, -12], [24, 0], [0, 24], [-24, 0], [0, -24]], dys: [0, -1, 1, -2, 2, -3, 3, -4, 4, -5, 5] },
+    ];
     const candidates = [];
-    for (const [dx, dz] of [[8, 0], [0, 8], [-8, 0], [0, -8], [6, 6], [-6, 6], [-6, -6], [6, -6]]) {
-      for (const dy of [0, 1, -1, 2, -2, 3, -3]) {
-        const p = feet.offset(dx, dy, dz);
-        const key = `explore:${Math.floor(p.x / 4)},${Math.floor(p.z / 4)}`;
-        if (p.distanceTo(this.origin) > radius || this.visited.has(key) || !this.ready({ key })) continue;
-        if (threats.some(h => p.distanceTo(new Vec3(h.position.x, h.position.y, h.position.z)) < 12)) continue;
-        const ground = bot.blockAt(p.offset(0, -1, 0));
-        if (ground?.boundingBox !== 'block' || /lava|magma|campfire|cactus/.test(ground.name)) continue;
-        if (![p, p.offset(0, 1, 0)].every(v => ['air', 'short_grass', 'tall_grass', 'fern'].includes(bot.blockAt(v)?.name))) continue;
-        if (this.memoryManager?.isProtectedPosition?.(p, bot.game?.dimension || 'overworld')?.protected) continue;
-        if (!this.routeReady(bot, key, p)) continue;
-        const action = { key, label: 'Look for food or trees on nearby safe ground', tool: 'move_to',
-          args: { x: p.x, y: p.y, z: p.z, range: 2, walkOnly: true }, routeTarget: p };
-        const risk = this.exploreRisk?.(p) || 0;
-        const biome = purpose && biomeAt(bot, p);
-        const preferred = !biome?.underground && (purpose === 'wood' ? biome?.forest : biome?.village);
-        candidates.push({ action, risk, preferred, position: p, kind: 'explore', goal: new goals.GoalNear(p.x, p.y, p.z, 2) });
-        break;
+    for (const ring of rings) {
+      for (const [dx, dz] of ring.offsets) {
+        for (const dy of ring.dys) {
+          const p = feet.offset(dx, dy, dz);
+          const key = `explore:${Math.floor(p.x / 4)},${Math.floor(p.z / 4)}`;
+          if (key === currentKey || p.distanceTo(this.origin) > radius || this.visited.has(key) || !this.ready({ key })) continue;
+          if (threats.some(h => p.distanceTo(new Vec3(h.position.x, h.position.y, h.position.z)) < 12)) continue;
+          const ground = bot.blockAt(p.offset(0, -1, 0));
+          if (ground?.boundingBox !== 'block' || /lava|magma|campfire|cactus/.test(ground.name)) continue;
+          if (![p, p.offset(0, 1, 0)].every(v => ['air', 'short_grass', 'tall_grass', 'fern'].includes(bot.blockAt(v)?.name))) continue;
+          if (this.memoryManager?.isProtectedPosition?.(p, bot.game?.dimension || 'overworld')?.protected) continue;
+          if (!this.routeReady(bot, key, p)) continue;
+          const action = { key, label: 'Look for food or trees on nearby safe ground', tool: 'move_to',
+            args: { x: p.x, y: p.y, z: p.z, range: 2, walkOnly: true }, routeTarget: p };
+          const risk = this.exploreRisk?.(p) || 0;
+          const biome = purpose && biomeAt(bot, p);
+          const preferred = !biome?.underground && (purpose === 'wood' ? biome?.forest : biome?.village);
+          candidates.push({ action, risk, preferred, position: p, kind: 'explore', goal: new goals.GoalNear(p.x, p.y, p.z, 2) });
+          break;
+        }
       }
+      if (candidates.length) break;
     }
     candidates.sort((a, b) => a.risk - b.risk || Number(Boolean(b.preferred)) - Number(Boolean(a.preferred)));
     const safe = candidates.filter(row => row.risk === candidates[0]?.risk);
     return rankWalkRoutes(bot, safe)[0]?.action || null;
   }
 
+  escapeFoliageAction(bot) {
+    if (this.emergencyHideout || typeof bot.blockAt !== 'function' || !bot.entity?.position) return null;
+    const feet = bot.entity.position.floored();
+    const dim = bot.game?.dimension || 'overworld';
+    const SOFT_TRAP_RE = /_(?:leaves|vines)$|^(?:vine|snow|cobweb|sweet_berry_bush|bamboo|dirt|grass_block|coarse_dirt|gravel|sand|red_sand)$/;
+    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      for (const dy of [1, 0]) {
+        const p = feet.offset(dx, dy, dz);
+        const blk = bot.blockAt(p);
+        if (!blk || blk.boundingBox !== 'block') continue;
+        if (!SOFT_TRAP_RE.test(blk.name || '')) continue;
+        if (this.memoryManager?.isProtectedPosition?.(p, dim)?.protected) continue;
+        if (!checkBlockBreakPermission(bot, blk, this.config, this.memoryManager).allowed) continue;
+        if (!this.ready({ key: `escape:leaf:${p}` })) continue;
+        return {
+          key: `escape:leaf:${p}`,
+          label: `Clear blocking ${blk.name} to break free`,
+          tool: 'mine_block',
+          args: { x: p.x, y: p.y, z: p.z },
+          timeoutMs: 8000,
+          allowDig: true,
+        };
+      }
+    }
+    return null;
+  }
+
   idleNudgeAction(bot, survival) {
     if (typeof bot.blockAt !== 'function' || !bot.entity?.position) return null;
     if (this.now() - (this._idleAt ?? this.now()) < 3000) return null;
     if (this.now() - (this._lastIdleNudgeAt ?? -Infinity) < 4000) return null;
-    if (this.suspended || this.campHolding || bot.isSleeping || bot.targetDigBlock || bot._autoEating || this.pendingCooking) return null;
+    if (this.suspended || this.campHolding || this.emergencyHideout || bot.isSleeping || bot.targetDigBlock || bot._autoEating || this.pendingCooking) return null;
     if (bot._playerNavigationActive || bot._followingPlayerName) return null;
     if (this.taskManager.activeTask || this.taskManager.processing || this.taskManager.queue?.length) return null;
     if (this.now() < this.resumeAfterThreat) return null;
 
     const feet = bot.entity.position.floored();
+    const allCardinalBlocked = [[1, 0], [-1, 0], [0, 1], [0, -1]].every(([dx, dz]) =>
+      bot.blockAt(feet.offset(dx, 1, dz))?.boundingBox === 'block' ||
+      bot.blockAt(feet.offset(dx, 0, dz))?.boundingBox === 'block'
+    );
+    if (allCardinalBlocked || (this._noPathMoveStreak >= 2 && this._noPathMovePos && feet.distanceTo(this._noPathMovePos) < 1.5)) {
+      const clearAction = this.escapeFoliageAction(bot);
+      if (clearAction) {
+        this._lastIdleNudgeAt = this.now();
+        this._idleAt = this.now();
+        return clearAction;
+      }
+    }
     const hostiles = survival?.nearbyHostiles || [];
     const dim = bot.game?.dimension || 'overworld';
     const candidates = [];
@@ -740,8 +810,21 @@ class SurvivalRoutine {
       }
     }
     if (!candidates.length) return null;
-    candidates.sort((a, b) => b.score - a.score);
-    const chosen = candidates[0].p;
+    if (!this.ready({ key: 'idle:nudge:cooldown' })) return null;
+    const recent = this._recentIdleSpots || [];
+    const usable = candidates.filter(c => this.routeReady(bot, c.key, c.p) && !navigationFailure(bot, 'idle', c.p));
+    if (!usable.length) return null;
+    const fresh = usable.filter(c => !recent.some(prev => c.p.distanceTo(prev) < 1.5));
+    const pool = fresh.length ? fresh : usable;
+    pool.sort((a, b) => b.score - a.score);
+    const ranked = bot.pathfinder?.getPathFromTo && pool.length > 1
+      ? rankWalkRoutes(bot, pool.slice(0, 4).map(c => ({
+        ...c, position: c.p, kind: 'idle', goal: new goals.GoalNear(c.p.x, c.p.y, c.p.z, 0.75),
+      })))
+      : pool;
+    if (!ranked.length) return null;
+    const chosen = ranked[0].p;
+    this._recentIdleSpots = [...recent.slice(-5), chosen.clone()];
     this._lastIdleNudgeAt = this.now();
     this._idleAt = this.now();
     return {
@@ -749,6 +832,7 @@ class SurvivalRoutine {
       label: 'Move off idle spot',
       tool: 'move_to',
       args: { x: chosen.x, y: chosen.y, z: chosen.z, range: 0.75, walkOnly: true },
+      routeTarget: chosen,
       timeoutMs: 4500,
     };
   }
@@ -760,33 +844,37 @@ class SurvivalRoutine {
       this._idlePos = bot.entity.position.clone();
       this._idleAt = this.now();
     }
-    if (typeof bot.blockAt === 'function' && !process.env.NODE_TEST_CONTEXT && this.now() - (this._lastLiveViewAt ?? -Infinity) >= 2000) {
-      this._lastLiveViewAt = this.now();
-      try {
-        const { buildSpatialSnapshot } = require('../tools/perception');
-        const snap = buildSpatialSnapshot(bot, { radius: 6 });
-        const time = bot.time?.timeOfDay ?? '?';
-        const phase = Number.isFinite(time) ? (time >= 12541 && time <= 23458 ? 'night' : time >= 11200 ? 'dusk' : 'day') : 'unknown';
-        const text = [
-          `Time: ${new Date(this.now()).toISOString()} | ${bot.username || 'bot'} @ (${snap.position.x}, ${snap.position.y}, ${snap.position.z}) facing ${snap.facing}`,
-          `HP: ${Math.round((bot.health ?? 20) * 10) / 10}/20 | Food: ${bot.food ?? 20}/20 | Phase: ${phase} (${time}) | skyLight: ${snap.skyLight} | inCave: ${snap.inCave}`,
-          `Job: ${this.job || 'idle'} | Standing on: ${snap.standingOn}`,
-          `Legend: ${snap.legend}`,
-          '',
-          '--- FIRST-PERSON VIEW (35x11) ---',
-          snap.firstPersonView,
-          '',
-          '--- TOP-DOWN MAP (North up) ---',
-          snap.topDownNorthUp,
-          '',
-          `Exits: ${JSON.stringify(snap.exits)}`,
-          `Entities: ${JSON.stringify(snap.entities.slice(0, 8))}`,
-          `Drops: ${JSON.stringify(snap.droppedItems.slice(0, 6))}`,
-        ].join('\n');
-        const outPath = path.join(process.cwd(), 'logs', 'live-view.txt');
-        fs.writeFile(outPath, text, () => {});
-      } catch (_err) {
-        // Live view dump is best-effort only
+    if (typeof bot.blockAt === 'function' && !process.env.NODE_TEST_CONTEXT && this.now() - (this._lastLiveViewAt ?? -Infinity) >= 3000) {
+      const f = bot.entity.position.floored();
+      const viewSig = `${f.x},${f.y},${f.z},${Math.round((bot.entity.yaw ?? 0) * 10)},${Math.round(bot.health ?? 20)},${bot.food ?? 20},${this.job || 'idle'}`;
+      if (viewSig !== this._lastLiveViewSig || this.now() - (this._lastLiveViewAt ?? -Infinity) >= 10000) {
+        this._lastLiveViewAt = this.now();
+        this._lastLiveViewSig = viewSig;
+        try {
+          const snap = buildSpatialSnapshot(bot, { radius: 6 });
+          const time = bot.time?.timeOfDay ?? '?';
+          const phase = Number.isFinite(time) ? (time >= 12541 && time <= 23458 ? 'night' : time >= 11200 ? 'dusk' : 'day') : 'unknown';
+          const text = [
+            `Time: ${new Date(this.now()).toISOString()} | ${bot.username || 'bot'} @ (${snap.position.x}, ${snap.position.y}, ${snap.position.z}) facing ${snap.facing}`,
+            `HP: ${Math.round((bot.health ?? 20) * 10) / 10}/20 | Food: ${bot.food ?? 20}/20 | Phase: ${phase} (${time}) | skyLight: ${snap.skyLight} | inCave: ${snap.inCave}`,
+            `Job: ${this.job || 'idle'} | Standing on: ${snap.standingOn}`,
+            `Legend: ${snap.legend}`,
+            '',
+            '--- FIRST-PERSON VIEW (35x11) ---',
+            snap.firstPersonView,
+            '',
+            '--- TOP-DOWN MAP (North up) ---',
+            snap.topDownNorthUp,
+            '',
+            `Exits: ${JSON.stringify(snap.exits)}`,
+            `Entities: ${JSON.stringify(snap.entities.slice(0, 8))}`,
+            `Drops: ${JSON.stringify(snap.droppedItems.slice(0, 6))}`,
+          ].join('\n');
+          const outPath = path.join(process.cwd(), 'logs', 'live-view.txt');
+          fs.writeFile(outPath, text, () => {});
+        } catch (_err) {
+          // Live view dump is best-effort only
+        }
       }
     }
     this.biome = biomeAt(bot);
@@ -922,6 +1010,12 @@ class SurvivalRoutine {
           this.job = 'emergency-shelter';
           return this.run(bot, hideout, false);
         }
+        const time = bot.time?.timeOfDay;
+        if (this.emergencyHideout && !urgent && Number.isFinite(time) && time >= 12541 && time <= 23458) {
+          this.campHolding = true;
+          this.job = 'emergency-shelter';
+          return;
+        }
       }
     }
     if (this.pausedTaskId && !hungry && !injured && !danger) {
@@ -1036,6 +1130,7 @@ class SurvivalRoutine {
       }
       const beforeReserve = this.foodReserve(bot);
       const beforeFood = bot.food;
+      const beforePos = bot.entity?.position?.clone?.() || null;
       const beforeInventory = this.counts(bot);
       const beforeCounts = JSON.stringify(beforeInventory);
       const nowTs = this.now();
@@ -1112,12 +1207,14 @@ class SurvivalRoutine {
           }
         }
         if (result.ok && action.key.startsWith('explore:')) this.visited.add(action.key);
+        const surfaceUnmoved = action.tool === 'go_to_surface' && result.ok && beforePos && bot.entity?.position &&
+          bot.entity.position.distanceTo(beforePos) < 1.5;
         // Successful tool text alone cannot establish that food/materials arrived.
-        if (!result.ok || ((action.verify || !['move_to', 'go_to_surface'].includes(action.tool)) && !changed)) {
+        if (!result.ok || surfaceUnmoved || ((action.verify || !['move_to', 'go_to_surface'].includes(action.tool)) && !changed)) {
           if (action.foodBreak) this.nextFoodBreak = this.now() + 3000;
           const count = (this.failureCounts.get(action.key) || 0) + 1;
           this.failureCounts.set(action.key, count);
-          const code = result.errorCode || 'NO_VERIFIED_OUTPUT';
+          const code = surfaceUnmoved ? 'SURFACE_NO_PROGRESS' : (result.errorCode || 'NO_VERIFIED_OUTPUT');
           const backoffMs = action.tool === 'eat_food' ? 3000
             : action.tool === 'craft_item' && code === 'MISSING_INGREDIENTS' ? 5000
             : Math.min(300000, 30000 * Math.pow(2, count - 1));
@@ -1135,6 +1232,18 @@ class SurvivalRoutine {
               const coolMs = Math.min(120000, 30000 * Math.pow(2, this.huntStreakFailures - 2));
               this.failures.set('hunt:stall:cooldown', this.now() + coolMs);
               this.nextFoodBreak = Math.max(this.nextFoodBreak || 0, this.now() + coolMs);
+            }
+          }
+          if (action.tool === 'move_to' && action.args?.walkOnly && /NO_PATH|BOT_STUCK/.test(code)) {
+            const curFeet = bot.entity.position.floored();
+            if (this._noPathMovePos && curFeet.distanceTo(this._noPathMovePos) < 1.5) {
+              this._noPathMoveStreak = (this._noPathMoveStreak || 0) + 1;
+            } else {
+              this._noPathMovePos = curFeet;
+              this._noPathMoveStreak = 1;
+            }
+            if (this._noPathMoveStreak >= 3) {
+              this.failures.set('idle:nudge:cooldown', this.now() + 10000);
             }
           }
           if (action.label === 'Gather nearby tree wood') {
@@ -1164,6 +1273,10 @@ class SurvivalRoutine {
           if (action.tool === 'hunt_food') {
             this.huntStreakFailures = 0;
             this.failures.delete('hunt:stall:cooldown');
+          }
+          if (action.tool === 'move_to') {
+            this._noPathMoveStreak = 0;
+            this._noPathMovePos = null;
           }
           if (action.label === 'Gather nearby tree wood') {
             this.harvestStreakFailures = 0;

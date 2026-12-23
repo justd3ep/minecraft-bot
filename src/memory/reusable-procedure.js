@@ -3,13 +3,10 @@
 const crypto = require('crypto');
 const { isPortableWorkflow } = require('./portable-workflow');
 const { normalizeMinecraftName } = require('../utils/validation');
+const { IGNORED_PROCEDURE_TOOLS: IGNORED } = require('./tool-sets');
 
 const EVIDENCE_VERSION = 3;
 const MIN_SUCCESSES = 2;
-const IGNORED = new Set(['send_chat', 'remember_fact', 'get_player_status', 'get_inventory', 'look_around', 'look_snapshot',
-  'inspect_block', 'inspect_blocks', 'scan_structure', 'find_nearest_block', 'find_nearest_entity',
-  'get_nearby_players', 'recall_memory', 'get_task_status', 'list_build_generators', 'inspect_build_area',
-  'plan_crafting_dependencies', 'list_schematics', 'inspect_schematic', 'find_flat_build_site', 'get_villager_trades']);
 const normalizeMode = mode => typeof mode === 'number' ? ['survival', 'creative', 'adventure', 'spectator'][mode] : mode;
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
   ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, canonical(v)])) : value;

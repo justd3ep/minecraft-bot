@@ -1,5 +1,7 @@
 'use strict';
 
+const { stopPathfinder } = require('../bot/plugins');
+const { gotoWithGuard } = require('../bot/navigation-guard');
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
@@ -219,17 +221,11 @@ function createBuildingTools({ config, memoryManager, logger }) {
             };
           }
           if (bot.entity.position.distanceTo(targetPos) > 4.2) {
-            let moveTimer = null;
-            try {
-              await Promise.race([
-                bot.pathfinder.goto(new goals.GoalNear(x, y, z, 3)),
-                new Promise((_, reject) => {
-                  moveTimer = setTimeout(() => reject(new Error('Navigation timed out')), 5000);
-                }),
-              ]);
-            } finally {
-              if (moveTimer) clearTimeout(moveTimer);
-            }
+            await gotoWithGuard(bot, new goals.GoalNear(x, y, z, 3), {
+              timeoutMs: 5000,
+              timeoutMessage: 'Navigation timed out',
+              abortSignal,
+            });
           }
           if (isInsideBotHitbox(bot, targetPos)) {
             await stepOutOfBlock(bot, targetPos, { abortSignal });

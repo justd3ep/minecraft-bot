@@ -4,6 +4,7 @@ const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
+const { gotoWithGuard } = require('../bot/navigation-guard');
 const { SKILL_GENERATOR_NAMES, generateSkillBlueprint } = require('../builder/skill-adapter');
 const { matchesBlock, parseProperties } = require('../builder/schematic-library');
 const { placementGoal, visibleReference, orderBuildBlocks, sleep: buildSleep, placeWithState, placeBlockSafely, isInteractiveBlock, snapshotBlock, clickWithinReach, getSupportConstraint, isCeilingAnchorBlock, isHorizontalDirectionalBlock, inferDefaultFacing } = require('../builder/autobuild-policy');
@@ -810,20 +811,15 @@ class BlueprintEngine {
           break;
         }
         const runNavAttempt = async () => {
-          let navTimer = null;
           try {
-            await Promise.race([
-              bot.pathfinder.goto(goal || new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2)),
-              new Promise((_, reject) => {
-                navTimer = setTimeout(() => reject(new Error('Build step nav timed out')), navTimeoutMs);
-              }),
-            ]);
+            await gotoWithGuard(bot, goal || new goals.GoalNear(targetPos.x, targetPos.y, targetPos.z, 2), {
+              timeoutMs: navTimeoutMs,
+              timeoutMessage: 'Build step nav timed out',
+              abortSignal,
+            });
             return true;
           } catch (_navErr) {
-            stopPathfinder(bot);
             return false;
-          } finally {
-            if (navTimer) clearTimeout(navTimer);
           }
         };
         const navOk = await runNavAttempt();
@@ -1155,18 +1151,14 @@ class BlueprintEngine {
           await prepareCreativeBreak(bot);
         } else {
           if (bot.entity.position.distanceTo(entry.pos) > 4.2 && bot.pathfinder?.goto) {
-            let navTimer = null;
             try {
-              await Promise.race([
-                bot.pathfinder.goto(new goals.GoalNear(entry.pos.x, entry.pos.y, entry.pos.z, 3)),
-                new Promise((_, reject) => {
-                  navTimer = setTimeout(() => reject(new Error('Clear site nav timed out')), 4000);
-                }),
-              ]);
+              await gotoWithGuard(bot, new goals.GoalNear(entry.pos.x, entry.pos.y, entry.pos.z, 3), {
+                timeoutMs: 4000,
+                timeoutMessage: 'Clear site nav timed out',
+                abortSignal,
+              });
             } catch (_navErr) {
-              stopPathfinder(bot);
-            } finally {
-              if (navTimer) clearTimeout(navTimer);
+              // Try clearing from current position
             }
           }
           if (bot.entity.position.distanceTo(entry.pos) > 5.0) continue;
@@ -1349,10 +1341,11 @@ class BlueprintEngine {
           if (isCreative(bot)) {
             await reachBuildTarget(bot, anchorPos, { abortSignal, config, deadlineAt });
           } else if (bot.pathfinder?.goto && bot.entity.position.distanceTo(anchorPos) > 4.2) {
-            await Promise.race([
-              bot.pathfinder.goto(new goals.GoalNear(anchorPos.x, anchorPos.y, anchorPos.z, 2)),
-              new Promise((_, reject) => setTimeout(() => reject(new Error('Correction dig nav timed out')), 4500)),
-            ]).catch(() => stopPathfinder(bot));
+            await gotoWithGuard(bot, new goals.GoalNear(anchorPos.x, anchorPos.y, anchorPos.z, 2), {
+              timeoutMs: 4500,
+              timeoutMessage: 'Correction dig nav timed out',
+              abortSignal,
+            }).catch(() => {});
           }
           await prepareCreativeBreak(bot);
           const before = snapshotBlock(anchorBlock);
@@ -1484,18 +1477,14 @@ async function stepOutOfBlock(bot, targetPos, { abortSignal = null, deadlineAt =
       const stepTimeoutMs = Number.isFinite(deadlineAt)
         ? Math.min(1800, Math.max(250, deadlineAt - Date.now()))
         : 1800;
-      let stepTimer = null;
       try {
-        await Promise.race([
-          bot.pathfinder.goto(new goals.GoalBlock(standPos.x, standPos.y, standPos.z)),
-          new Promise((_, reject) => {
-            stepTimer = setTimeout(() => reject(new Error('Step-out timed out')), stepTimeoutMs);
-          }),
-        ]);
+        await gotoWithGuard(bot, new goals.GoalBlock(standPos.x, standPos.y, standPos.z), {
+          timeoutMs: stepTimeoutMs,
+          timeoutMessage: 'Step-out timed out',
+          abortSignal,
+        });
       } catch (_err) {
-        stopPathfinder(bot);
-      } finally {
-        if (stepTimer) clearTimeout(stepTimer);
+        // Proceed after step-out attempt
       }
       if (!isInsideBotHitbox(bot, targetPos)) return true;
     }

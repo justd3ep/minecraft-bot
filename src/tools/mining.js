@@ -15,16 +15,9 @@ const {
 const { countItem, summarizeInventory } = require('./inventory');
 const { isCreative, prepareCreativeBreak, reachBuildTarget, flyTo, listExposedNeighbors } = require('../bot/creative');
 const { navigateMiningGoal, miningTravelBudget } = require('./mining-navigation');
+const { gotoWithGuard } = require('../bot/navigation-guard');
 const { navigationFailure, rememberNavigationFailure } = require('../bot/navigation-failures');
-
-const NATURAL_ACCESS_BLOCKS = new Set([
-  'dirt', 'grass_block', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium',
-  'sand', 'red_sand', 'gravel', 'mud', 'clay', 'stone', 'cobblestone',
-  'deepslate', 'tuff', 'granite', 'diorite', 'andesite', 'calcite', 'dripstone_block',
-  'blackstone', 'basalt', 'end_stone', 'netherrack', 'snow_block', 'oak_leaves', 'birch_leaves',
-  'spruce_leaves', 'jungle_leaves', 'acacia_leaves', 'dark_oak_leaves',
-  'mangrove_leaves', 'cherry_leaves',
-]);
+const { NATURAL_ACCESS_BLOCKS } = require('../utils/blocks');
 
 const UNREACHABLE_COOLDOWN_MS = 90000;
 const botUnreachableCache = new WeakMap();
@@ -685,38 +678,30 @@ async function moveWithinDigReach(bot, pos, config, memoryManager, abortSignal) 
         checkBlockBreakPermission(bot, blocker, config, memoryManager).allowed && !hasAdjacentHazard(bot, blocker.position)) return;
     // Obstructed while within reach: try stepping into a clear view or closer (GoalNear(..., 2))
     if (bot.world && goals.GoalLookAtBlock) {
-      let aroundTimer = null;
       try {
-        await Promise.race([
-          bot.pathfinder.goto(new goals.GoalLookAtBlock(pos, bot.world, { reach: 4 })),
-          new Promise((_, reject) => {
-            aroundTimer = setTimeout(() => reject(new Error('Walk-around timed out')), 2200);
-          }),
-        ]);
+        await gotoWithGuard(bot, new goals.GoalLookAtBlock(pos, bot.world, { reach: 4 }), {
+          timeoutMs: 2200,
+          timeoutMessage: 'Walk-around timed out',
+          abortSignal,
+        });
         if (!findBlockingBlock(bot, pos)) {
           return;
         }
       } catch (_err) {
-        stopPathfinder(bot);
-      } finally {
-        if (aroundTimer) clearTimeout(aroundTimer);
+        // Fall through to close-in attempt
       }
     }
 
     // If still far back (>= 2.8 blocks) with solid wall/buried ore in front, walk closer so fewer blockers block sightline
     if (bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) > 2.8) {
-      let closeTimer = null;
       try {
-        await Promise.race([
-          bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 2)),
-          new Promise((_, reject) => {
-            closeTimer = setTimeout(() => reject(new Error('Close-in timed out')), 2500);
-          }),
-        ]);
+        await gotoWithGuard(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 2), {
+          timeoutMs: 2500,
+          timeoutMessage: 'Close-in timed out',
+          abortSignal,
+        });
       } catch (_err) {
-        stopPathfinder(bot);
-      } finally {
-        if (closeTimer) clearTimeout(closeTimer);
+        // Proceed with current position
       }
     }
     return;
@@ -797,19 +782,13 @@ async function pickupDropsNear(bot, originPos, maxDistance = 5, abortSignal = nu
       }
       continue;
     }
-    let timer = null;
     try {
-      await Promise.race([
-        bot.pathfinder.goto(new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 1.0)),
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, 2000);
-        }),
-      ]);
+      await gotoWithGuard(bot, new goals.GoalNear(drop.position.x, drop.position.y, drop.position.z, 1.0), {
+        timeoutMs: 2000,
+        abortSignal,
+      });
     } catch (_err) {
-      stopPathfinder(bot);
-    } finally {
-      if (timer) clearTimeout(timer);
-      stopPathfinder(bot);
+      // Skip unreachable drop
     }
   }
 }
@@ -931,18 +910,14 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal, 
 
     const blockerDist = bot.entity.position.distanceTo(blocker.position.offset(0.5, 0.5, 0.5));
     if (blockerDist > 4.4 && typeof bot.pathfinder?.goto === 'function') {
-      let stepTimer = null;
       try {
-        await Promise.race([
-          bot.pathfinder.goto(new goals.GoalNear(blocker.position.x, blocker.position.y, blocker.position.z, 2)),
-          new Promise((_, reject) => {
-            stepTimer = setTimeout(() => reject(new Error('Blocker approach timed out')), 2500);
-          }),
-        ]);
+        await gotoWithGuard(bot, new goals.GoalNear(blocker.position.x, blocker.position.y, blocker.position.z, 2), {
+          timeoutMs: 2500,
+          timeoutMessage: 'Blocker approach timed out',
+          abortSignal,
+        });
       } catch (_err) {
-        stopPathfinder(bot);
-      } finally {
-        if (stepTimer) clearTimeout(stepTimer);
+        // Proceed from current reach
       }
     }
 
@@ -993,18 +968,14 @@ async function digBlockReliably(bot, block, config, memoryManager, abortSignal, 
       bot.entity.position.distanceTo(pos.offset(0.5, 0.5, 0.5)) > 4.2 &&
       typeof bot.pathfinder?.goto === 'function'
     ) {
-      let advanceTimer = null;
       try {
-        await Promise.race([
-          bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 1.8)),
-          new Promise((_, reject) => {
-            advanceTimer = setTimeout(() => reject(new Error('Pocket advance timed out')), 2000);
-          }),
-        ]);
+        await gotoWithGuard(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 1.8), {
+          timeoutMs: 2000,
+          timeoutMessage: 'Pocket advance timed out',
+          abortSignal,
+        });
       } catch (_err) {
-        stopPathfinder(bot);
-      } finally {
-        if (advanceTimer) clearTimeout(advanceTimer);
+        // Continue clearing from current position
       }
     }
   }
@@ -1134,8 +1105,15 @@ function createMiningTools({ config, memoryManager, logger }) {
         try {
           digResult = await digBlockReliably(bot, block, config, memoryManager, abortSignal, { logStands: stands });
         } catch (error) {
-          if (checkedHarvest && !abortSignal?.aborted) rememberNavigationFailure(bot, 'harvest', pos, error.code || 'HARVEST_FAILED');
-          if (!checkedHarvest || !/block not in view/i.test(error.message)) throw error;
+          const msg = String(error?.message || '');
+          const isNoPath = /no path/i.test(msg);
+          const isPathTimeout = /took too? long to decide path/i.test(msg);
+          const normalizedCode = isNoPath ? 'NO_PATH' : isPathTimeout ? 'PATHFINDER_TIMEOUT' : (error.code || 'HARVEST_FAILED');
+          if (checkedHarvest && !abortSignal?.aborted) rememberNavigationFailure(bot, 'harvest', pos, normalizedCode);
+          if (isNoPath || isPathTimeout) {
+            return { ok: false, errorCode: normalizedCode, error: msg };
+          }
+          if (!checkedHarvest || !/block not in view/i.test(msg)) throw error;
           return { ok: false, errorCode: 'HARVEST_OUT_OF_VIEW', error: 'The target lost its clear sightline before digging.' };
         }
         if (!digResult.broken) {
@@ -1844,19 +1822,15 @@ function createMiningTools({ config, memoryManager, logger }) {
             }
             const floorCheck = bot.blockAt(new Vec3(centerX, minY - 1, centerZ));
             if (floorCheck && floorCheck.boundingBox === 'block') {
-              let stepTimer = null;
               try {
-                await Promise.race([
-                  bot.pathfinder.goto(new goals.GoalBlock(centerX, minY, centerZ)),
-                  new Promise((_, reject) => {
-                    stepTimer = setTimeout(() => reject(new Error('Step timed out')), 3500);
-                  }),
-                ]);
+                await gotoWithGuard(bot, new goals.GoalBlock(centerX, minY, centerZ), {
+                  timeoutMs: 3500,
+                  timeoutMessage: 'Step timed out',
+                  abortSignal,
+                });
                 stepsAdvanced += 1;
               } catch (_err) {
-                stopPathfinder(bot);
-              } finally {
-                if (stepTimer) clearTimeout(stepTimer);
+                // Keep excavation going from current spot
               }
             } else {
               stopReason = 'CAVERN_OR_DROP_AHEAD';

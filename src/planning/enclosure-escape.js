@@ -5,6 +5,8 @@ const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { UNBREAKABLE_OR_HAZARD_BLOCKS, checkBlockBreakPermission } = require('../utils/safety');
 const { stopPathfinder } = require('../bot/plugins');
+const { gotoWithGuard } = require('../bot/navigation-guard');
+const { rememberNavigationFailure } = require('../bot/navigation-failures');
 const {
   isCreative,
   ensureBuildItem,
@@ -592,19 +594,17 @@ async function moveInternalStep(bot, dest, { config = null, abortSignal = null, 
     const goal = exact
       ? new goals.GoalBlock(Math.floor(dest.x), Math.floor(dest.y), Math.floor(dest.z))
       : new goals.GoalNear(dest.x, dest.y, dest.z, 1);
-    let timer = null;
     try {
-      await Promise.race([
-        bot.pathfinder.goto(goal),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Escape step timed out')), timeoutMs);
-        }),
-      ]);
-      return;
-    } finally {
-      if (timer) clearTimeout(timer);
-      stopPathfinder(bot);
+      await gotoWithGuard(bot, goal, {
+        timeoutMs,
+        timeoutMessage: 'Escape step timed out',
+        abortSignal,
+      });
+    } catch (err) {
+      if (!abortSignal?.aborted) rememberNavigationFailure(bot, 'escape', dest, err.code || 'ESCAPE_STEP_FAILED');
+      throw err;
     }
+    return;
   }
   if (typeof bot.setControlState === 'function') {
     if (typeof bot.lookAt === 'function') {

@@ -13,11 +13,11 @@ function state(bot) {
   return failures.get(bot);
 }
 
-function rememberNavigationFailure(bot, kind, target, code) {
+function rememberNavigationFailure(bot, kind, target, code, { ttlMs = 90000 } = {}) {
   const entries = state(bot);
   if (entries.size >= 128) entries.delete(entries.keys().next().value);
   entries.set(key(kind, target), { kind, target: target.clone(), origin: bot.entity.position.clone(), context: context(bot),
-    until: Date.now() + 90000, code });
+    until: Date.now() + ttlMs, code });
 }
 
 function navigationFailure(bot, kind, target) {

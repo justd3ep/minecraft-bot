@@ -2,6 +2,7 @@
 
 const { normalizeMinecraftName } = require('./validation');
 const { isNonSurvivalMode } = require('./creative');
+const { UNBREAKABLE_OR_HAZARD_BLOCKS, isNaturalTerrainBlock } = require('./blocks');
 
 const HOSTILE_MOB_TYPES = new Set([
   'zombie',
@@ -50,69 +51,7 @@ const FOOD_MOB_TYPES = new Set([
   'goat',
 ]);
 
-const UNBREAKABLE_OR_HAZARD_BLOCKS = new Set([
-  'bedrock',
-  'barrier',
-  'command_block',
-  'chain_command_block',
-  'repeating_command_block',
-  'end_portal_frame',
-  'end_portal',
-  'nether_portal',
-  'lava',
-  'water',
-  'air',
-  'cave_air',
-  'void_air',
-]);
-
-const NATURAL_TERRAIN_EXACT = new Set([
-  'dirt',
-  'grass_block',
-  'coarse_dirt',
-  'rooted_dirt',
-  'podzol',
-  'mycelium',
-  'mud',
-  'muddy_mangrove_roots',
-  'sand',
-  'red_sand',
-  'gravel',
-  'clay',
-  'stone',
-  'deepslate',
-  'andesite',
-  'diorite',
-  'granite',
-  'tuff',
-  'calcite',
-  'dripstone_block',
-  'sandstone',
-  'red_sandstone',
-  'moss_block',
-  'snow_block',
-  'ice',
-  'packed_ice',
-  'netherrack',
-  'basalt',
-  'blackstone',
-  'end_stone',
-  'ancient_debris',
-  'raw_iron_block',
-  'raw_copper_block',
-  'raw_gold_block',
-  'amethyst_block',
-  'amethyst_cluster',
-  'budding_amethyst',
-]);
-
 /** Return true for natural terrain, stone, ores, and wild trees (never player-crafted masonry/wood/stations). */
-function isNaturalTerrainBlock(blockName) {
-  const n = normalizeMinecraftName(blockName);
-  if (!n || UNBREAKABLE_OR_HAZARD_BLOCKS.has(n)) return false;
-  if (NATURAL_TERRAIN_EXACT.has(n)) return true;
-  return /_(?:ore|log|leaves)$/.test(n);
-}
 
 /**
  * Determine whether a Minecraft username is authorized to command the bot.

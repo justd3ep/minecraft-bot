@@ -15,20 +15,18 @@ const { getModeProfile, normalizeGameMode } = require('../utils/game-mode');
 const { assessAction, isObservationTool, retrySignature, RETRY_ERRORS } = require('./action-evidence');
 const { DailyJournal } = require('./daily-journal');
 const { biomeAt } = require('../survival/biome');
+const { extractTokens: tokens } = require('./tool-sets');
 
 const hash = value => crypto.createHash('sha256').update(String(value)).digest('hex').slice(0, 20);
-const STOP_WORDS = new Set(['the', 'and', 'this', 'that', 'with', 'from', 'then', 'please', 'now', 'again', 'into', 'your']);
 const RESOURCE_GATHERING_TOOLS = new Set(['collect_blocks', 'mine_block', 'excavate_pattern', 'hunt_food', 'farm']);
+// Pure movement tools should not mint +1 progress rewards for pacing in place.
+const PURE_MOVEMENT_TOOLS = new Set(['move_to', 'go_to_surface']);
+// Skip rewriting SKILL.md on high-frequency non-harmful tools in the hot loop.
+const SKIP_SKILL_FILE_TOOLS = new Set(['move_to', 'go_to_surface', 'send_chat', 'remember_fact', 'save_location', 'run_checklist']);
+const SKILL_WRITE_COOLDOWN_MS = 30000;
 // Emergency responses must not absorb health-loss/death penalties; otherwise Q-learning
 // concludes that fleeing or eating caused the death (seen in live memory.db).
 const NON_FAULT_EMERGENCY_TOOLS = new Set(['flee', 'eat_food', 'go_to_surface']);
-function tokens(text) {
-  const lower = String(text || '').toLowerCase();
-  return [...new Set(`${lower} ${lower.replace(/_/g, ' ')}`.split(/[^a-z_]+/).flatMap(word => {
-    if (word.length < 3 || STOP_WORDS.has(word)) return [];
-    return [word, word.replace(/(?:ing|ed|s)$/, '')];
-  }).filter(Boolean))].slice(0, 30);
-}
 
 function captureLearningState(bot) {
   if (!bot?.entity) return null;
@@ -105,6 +103,7 @@ class ExperienceBrain extends EventEmitter {
     this.sequence = 0;
     this.attached = null;
     this.listeners = [];
+    this._lastSkillWriteAt = new Map();
     if (this.enabled) {
       if (config.learning?.writeSkills !== false) fs.mkdirSync(this.skillsDir, { recursive: true });
       this.db.prepare('INSERT OR IGNORE INTO brain_metrics(scope) VALUES (?)').run(this.scope);
@@ -274,10 +273,14 @@ class ExperienceBrain extends EventEmitter {
     this.observeState(context.bot);
     const before = captureLearningState(context.bot);
     const safeArgs = this._clean(args || {});
-    let rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.filename || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
+    let rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.mobType || safeArgs.filename || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
     if (!rawTarget && name === 'mine_block' && [safeArgs.x, safeArgs.y, safeArgs.z].every(Number.isFinite) && typeof context.bot?.blockAt === 'function') {
       const blk = context.bot.blockAt(new Vec3(safeArgs.x, safeArgs.y, safeArgs.z));
       if (blk?.name && blk.name !== 'air') rawTarget = blk.name;
+    }
+    if (!rawTarget && ['hunt_food', 'attack_entity'].includes(name) && safeArgs.entityId !== undefined && context.bot?.entities) {
+      const ent = context.bot.entities[safeArgs.entityId];
+      if (ent?.name) rawTarget = ent.name;
     }
     const target = typeof rawTarget === 'string' || typeof rawTarget === 'number' ? String(rawTarget).slice(0, 120) : '';
     const token = { id: crypto.randomUUID(), name, args: safeArgs, target, before, task: context.task || this.getTask(),
@@ -347,7 +350,7 @@ class ExperienceBrain extends EventEmitter {
     const verifiedProgress = assessment.progress;
     const transfer = ['retrieve_items', 'store_items', 'drop_items', 'collect_items'].includes(token.name);
     const ignoreCreativeGathering = !profile.resourceGatheringUseful && RESOURCE_GATHERING_TOOLS.has(token.name);
-    const countsAsProgress = !token.observation && Boolean(verifiedProgress) && !transfer && !ignoreCreativeGathering;
+    const countsAsProgress = !token.observation && Boolean(verifiedProgress) && !transfer && !ignoreCreativeGathering && !PURE_MOVEMENT_TOOLS.has(token.name);
     const elapsedMs = Math.max(0, token.finishedAt - token.startedAt);
     const speedFactor = RESOURCE_GATHERING_TOOLS.has(token.name) && !diamondOre
       ? (elapsedMs > 30000 ? 0.25 : elapsedMs > 15000 ? 0.5 : 1)
@@ -413,7 +416,7 @@ class ExperienceBrain extends EventEmitter {
     });
     const id = insert();
     if (id && (event.reward || event.healthLoss || event.deaths || event.policyReward)) {
-      this._writeSkill(contextKey, actionKey);
+      this._writeSkill(contextKey, actionKey, { force: Boolean(event.healthLoss || event.deaths) });
       this.emit('experience', { experienceId: id, kind: event.kind, tool: event.toolName,
         reward: data.reward, diamonds: data.diamonds, healthLost: data.health_loss, deaths: data.deaths });
     }
@@ -455,15 +458,22 @@ class ExperienceBrain extends EventEmitter {
     for (const token of tokens(`${data.tool_name} ${event.target || ''} ${data.instruction}`)) stmt.run(this.scope, token, data.context_key, data.action_key);
   }
 
-  _writeSkill(contextKey, actionKey) {
+  _writeSkill(contextKey, actionKey, { force = false } = {}) {
     if (this.config.learning?.writeSkills === false) return;
     const row = this.db.prepare('SELECT * FROM brain_action_values WHERE scope=? AND context_key=? AND action_key=?').get(this.scope, contextKey, actionKey);
     if (!row) return;
-    // Chat/preferences and zero-progress observations belong in the journal,
-    // never in generated gameplay evidence files.
-    if (['send_chat', 'remember_fact', 'save_location', 'run_checklist'].includes(row.tool_name) ||
-        (!row.safe_successes && !row.health_lost && !row.deaths && !row.last_error)) return;
-    const status = row.health_lost || row.deaths ? 'CAUTION' : row.safe_successes >= 3 ? 'PREFERRED' : row.q_value > 0 ? 'CANDIDATE' : 'FAILED_PREREQUISITE';
+    // Chat/preferences, trivial movement, and zero-progress observations belong in SQLite/journal,
+    // never in repeatedly rewritten gameplay evidence files.
+    const harmful = Boolean(row.health_lost || row.deaths);
+    if ((SKIP_SKILL_FILE_TOOLS.has(row.tool_name) && !harmful) ||
+        (!row.safe_successes && !harmful && !row.last_error)) return;
+    const status = harmful ? 'CAUTION' : row.safe_successes >= 3 ? 'PREFERRED' : row.q_value > 0 ? 'CANDIDATE' : 'FAILED_PREREQUISITE';
+    const throttleKey = `${contextKey}|${actionKey}`;
+    const prev = this._lastSkillWriteAt?.get(throttleKey);
+    const nowTs = this.now();
+    if (!force && prev && prev.status === status && nowTs - prev.at < SKILL_WRITE_COOLDOWN_MS) return;
+    if (this._lastSkillWriteAt.size >= 512) this._lastSkillWriteAt.delete(this._lastSkillWriteAt.keys().next().value);
+    this._lastSkillWriteAt.set(throttleKey, { status, at: nowTs });
     const dir = path.join(this.skillsDir, hash(`${this.scope}|${contextKey}|${actionKey}`));
     fs.mkdirSync(dir, { recursive: true });
     const filePath = path.join(dir, 'SKILL.md');

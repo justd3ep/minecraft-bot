@@ -4,10 +4,11 @@ const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { evaluateSurvivalState } = require('../utils/safety');
 const { stopPathfinder } = require('../bot/plugins');
+const { gotoWithGuard } = require('../bot/navigation-guard');
+const { navigationFailure, rememberNavigationFailure } = require('../bot/navigation-failures');
 const { escapeCandidates, clearEscapeCorridor, safeFeet, urgentThreats, nearbyEscapeStep, RANGED_MOBS } = require('./threats');
 
 const cancelled = () => Object.assign(new Error('Escape cancelled.'), { code: 'CANCELLED' });
-const failedGoals = new WeakMap();
 const RECOVERY_KEY = 'survival_recovery_v1';
 
 function recoverySituation(bot, threats, memory, config) {
@@ -95,11 +96,7 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
     bot.pathfinder.setMovements?.(movements);
   }
   const visited = new Set();
-  const failures = failedGoals.get(bot) || new Map();
-  failedGoals.set(bot, failures);
   const dimension = bot.game?.dimension;
-  const keyFor = point => `${dimension}:${point.floored()}`;
-  for (const [key, until] of failures) if (until <= Date.now()) failures.delete(key);
   let error;
   let blockedLegs = 0;
   let situation, tactic, mixedTactics = false;
@@ -125,11 +122,11 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
       }
       const origin = bot.entity.position.clone();
       visited.add(origin.floored().toString());
-      const available = c => !failures.has(keyFor(c.point)) && !visited.has(c.point.floored().toString());
+      const available = c => !navigationFailure(bot, 'escape', c.point) && !visited.has(c.point.floored().toString());
       if (!leg) situation = recoverySituation(bot, threats, memoryManager, config);
       const methods = {
         direct: () => candidates.find(c => c.direct && available(c)),
-        foothold: () => nearbyEscapeStep(bot, threats, key => visited.has(key) || failures.has(`${dimension}:${key}`)),
+        foothold: () => nearbyEscapeStep(bot, threats, key => visited.has(key) || navigationFailure(bot, 'escape', new Vec3(...key.slice(1, -1).split(',').map(Number)))),
         detour: () => candidates.find(c => !c.direct && available(c)),
       };
       const order = new Set([leg === 0 ? situation?.preferred : null, 'direct', 'foothold', 'detour']);
@@ -148,29 +145,21 @@ async function fleeThreats(bot, config, memoryManager, { distance = 24, preferBa
         blockedLegs = 0;
         continue;
       }
-      let timer, onAbort;
       try {
         const p = candidate.point;
         const goal = candidate.exact ? new goals.GoalBlock(Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)) : new goals.GoalNear(p.x, p.y, p.z, 0.75);
-        await Promise.race([
-          bot.pathfinder.goto(goal),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error('Short escape route timed out.')), 1800);
-            onAbort = () => reject(cancelled());
-            signal?.addEventListener('abort', onAbort, { once: true });
-          }),
-        ]);
+        await gotoWithGuard(bot, goal, {
+          timeoutMs: 1800,
+          timeoutMessage: 'Short escape route timed out.',
+          abortSignal: signal,
+        });
         if (bot.entity.position.distanceTo(origin) < 0.45) throw new Error('The escape route did not move the bot.');
         blockedLegs = 0;
       } catch (err) {
-        stopPathfinder(bot);
         if (signal?.aborted) throw cancelled();
         error = err.message;
-        failures.set(keyFor(candidate.point), Date.now() + 5000);
+        rememberNavigationFailure(bot, 'escape', candidate.point, err.code || 'ESCAPE_BLOCKED', { ttlMs: 5000 });
         if (++blockedLegs >= 2) break;
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
       }
     }
   } finally {

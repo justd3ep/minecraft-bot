@@ -64,14 +64,27 @@ function progressionJob(routine, bot, counts) {
     return { id: 'smelt-iron', action };
   }
   if (readyPoints < miningReserve) {
-    return { id: 'stock-food-before-mining', action: routine.foodAction(bot, counts) };
+    const food = routine.foodAction(bot, counts);
+    if (food || (bot.food ?? 20) < 18 || (bot.health ?? 20) < 16 || (routine.searchSteps || 0) < 2) {
+      return { id: 'stock-food-before-mining', action: food };
+    }
   }
-  return { id: 'mine-iron', action: routine.harvest(bot, block => /^(?:deepslate_)?iron_ore$/.test(block.name),
-    'Mine exposed iron for the next upgrade', block => exposed(bot, block)) };
+  const ironAction = routine.harvest(bot, block => /^(?:deepslate_)?iron_ore$/.test(block.name),
+    'Mine exposed iron for the next upgrade', block => exposed(bot, block, 12));
+  if (ironAction) return { id: 'mine-iron', action: ironAction };
+  const stairs = (bot.entity?.position?.y ?? 64) > 40 &&
+    routine.ready({ key: 'iron:staircase' }) &&
+    routine.stoneStaircaseAction?.(bot, {
+      key: 'iron:staircase',
+      label: 'Dig a safe staircase down to search for iron',
+      depth: 6,
+      maxBlocks: 20,
+    });
+  return { id: 'mine-iron', action: stairs || null };
 }
 
-function exposed(bot, block) {
-  return Math.abs(block.position.y - bot.entity.position.y) <= 4 &&
+function exposed(bot, block, maxDy = 4) {
+  return Math.abs(block.position.y - bot.entity.position.y) <= maxDy &&
     [[1,0,0],[-1,0,0],[0,1,0],[0,0,1],[0,0,-1]].some(offset => bot.blockAt(block.position.offset(...offset))?.name === 'air');
 }
 

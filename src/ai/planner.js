@@ -11,6 +11,8 @@ const { buildCompactPromptState } = require('../bot/events');
 const { focusStarterPlan } = require('../survival/survival-starter');
 const { normalizeGameMode } = require('../utils/game-mode');
 const { SkillLoader } = require('../skills/skill-loader');
+const { buildWorldModel } = require('../brain/world-model');
+const { buildSpatialSnapshot } = require('../tools/perception');
 const path = require('path');
 
 function numberedSkillSteps(skill) {
@@ -545,7 +547,6 @@ class Planner {
           task,
         })
       : null;
-    const { buildWorldModel } = require('../brain/world-model');
     const worldModel = buildWorldModel({ stateSnapshot, memoryContext, task });
 
     const fastMode = this.config?.ai?.fastMode !== false;
@@ -613,8 +614,7 @@ class Planner {
       let spatialView = null;
       if (bot?.entity?.position && typeof bot.blockAt === 'function') {
         try {
-          const { buildSpatialSnapshot } = require('../tools/perception');
-          spatialView = buildSpatialSnapshot(bot, { radius: 5 });
+          spatialView = buildSpatialSnapshot(bot, { radius: 5, includeFirstPerson: false });
         } catch (_err) {
           spatialView = null;
         }

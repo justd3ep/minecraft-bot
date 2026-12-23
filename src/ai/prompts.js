@@ -1,5 +1,8 @@
 'use strict';
 
+const { resumeRequest } = require('../memory/build-projects');
+const { requestedTemplates } = require('../memory/project-state');
+
 /**
  * Build system and step prompts for the autonomous Minecraft agent.
  */
@@ -65,8 +68,6 @@ function buildContextPrompt({ instruction, requestedBy, stateSnapshot, spatialVi
   const contextTask = task || { instruction };
   const resolvedBuildAnchor = shouldResumePersistedBuild(contextTask, candidate) ? candidate : null;
   if (memoryContext) {
-    const { resumeRequest } = require('../memory/build-projects');
-    const { requestedTemplates } = require('../memory/project-state');
     const requested = requestedTemplates(instruction);
     memoryContext = {
       ...memoryContext, activeBuildSite: resolvedBuildAnchor,

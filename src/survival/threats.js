@@ -1,9 +1,9 @@
 'use strict';
 
 const { Vec3 } = require('vec3');
+const { HAZARD_NO_WATER_RE: HAZARDS } = require('../utils/blocks');
 
 const RANGED_MOBS = new Set(['skeleton', 'stray', 'bogged', 'pillager', 'witch', 'blaze', 'ghast', 'guardian', 'elder_guardian', 'shulker', 'breeze']);
-const HAZARDS = /lava|fire|magma|cactus|campfire|powder_snow|sweet_berry/;
 const SPIDERS = new Set(['spider', 'cave_spider']);
 const threatMemory = new WeakMap();
 

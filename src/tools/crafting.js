@@ -4,6 +4,7 @@ const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { stopPathfinder } = require('../bot/plugins');
+const { gotoWithGuard } = require('../bot/navigation-guard');
 const { CraftingPlanner, SMELTING_SOURCES, FUEL_ITEMS } = require('../planning/crafting-planner');
 const { summarizeInventory, countItem } = require('./inventory');
 const { isCreativeMode, ensureCreativeItem } = require('../utils/creative');
@@ -28,29 +29,13 @@ function nearbyCraftingTable(bot) {
 
 async function gotoWithTimeout(bot, pos, range = 3, timeoutMs = 10000, abortSignal = null) {
   if (abortSignal?.aborted) throw Object.assign(new Error('Navigation cancelled.'), { code: 'CANCELLED' });
-  if (bot.entity.position.distanceTo(pos) <= Math.max(3.5, range + 0.5)) {
-    return;
-  }
-  let timer = null;
-  let onAbort = null;
-  try {
-    await Promise.race([
-      bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, range)),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(Object.assign(new Error('Navigation timed out'), { code: 'NAVIGATION_TIMEOUT' })), timeoutMs);
-        if (abortSignal) {
-          onAbort = () => reject(Object.assign(new Error('Navigation cancelled.'), { code: 'CANCELLED' }));
-          abortSignal.addEventListener('abort', onAbort, { once: true });
-        }
-      }),
-    ]);
-  } catch (err) {
-    stopPathfinder(bot);
-    throw err;
-  } finally {
-    if (timer) clearTimeout(timer);
-    if (abortSignal && onAbort) abortSignal.removeEventListener('abort', onAbort);
-  }
+  if (bot.entity.position.distanceTo(pos) <= Math.max(3.5, range + 0.5)) return;
+  return gotoWithGuard(bot, new goals.GoalNear(pos.x, pos.y, pos.z, range), {
+    timeoutMs,
+    timeoutCode: 'NAVIGATION_TIMEOUT',
+    timeoutMessage: 'Navigation timed out',
+    abortSignal,
+  });
 }
 
 async function findOrPlaceUtilityBlock(bot, blockName, memoryManager, abortSignal = null) {

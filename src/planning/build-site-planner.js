@@ -1,9 +1,8 @@
 'use strict';
 
 const { Vec3 } = require('vec3');
-
-const AIR = new Set(['air', 'cave_air', 'void_air']);
-const HAZARDS = new Set(['water', 'flowing_water', 'lava', 'flowing_lava', 'fire', 'soul_fire', 'powder_snow', 'cactus', 'magma_block']);
+const { AIR_BLOCKS: AIR, isHazardBlock } = require('../utils/blocks');
+const HAZARDS = { has: (name) => isHazardBlock(name, { includeWater: true }) };
 const GROUND = new Set(['grass_block', 'dirt', 'coarse_dirt', 'rooted_dirt', 'podzol', 'mycelium', 'stone', 'deepslate', 'tuff', 'calcite',
   'granite', 'diorite', 'andesite', 'sand', 'red_sand', 'sandstone', 'red_sandstone', 'gravel', 'clay', 'mud', 'packed_mud',
   'snow_block', 'ice', 'packed_ice', 'blue_ice', 'netherrack', 'end_stone', 'basalt', 'blackstone', 'soul_sand', 'soul_soil', 'moss_block']);

@@ -8,35 +8,7 @@ const { isPortableWorkflow } = require('./portable-workflow');
 const { EVIDENCE_VERSION, observeProcedure, isPromotedProcedure } = require('./reusable-procedure');
 const { retireUnverifiedSkills } = require('./skill-cleanup');
 const { scopeFor } = require('../bot/runtime-context');
-
-const STOP_WORDS = new Set([
-  'the', 'and', 'for', 'with', 'from', 'into', 'that', 'this', 'please', 'now',
-  'some', 'more', 'your', 'about', 'can', 'you', 'bot', 'just', 'get', 'then',
-]);
-
-const READ_ONLY_TOOLS = new Set([
-  'get_player_status',
-  'get_inventory',
-  'look_around',
-  'look_snapshot',
-  'inspect_block',
-  'inspect_blocks',
-  'scan_structure',
-  'find_nearest_block',
-  'find_nearest_entity',
-  'get_nearby_players',
-  'recall_memory',
-  'stop_current_task',
-  'get_task_status',
-  'run_checklist',
-  'inspect_build_area',
-  'list_build_generators',
-  'plan_crafting_dependencies',
-  'list_schematics',
-  'inspect_schematic',
-  'find_flat_build_site',
-  'get_villager_trades',
-]);
+const { STOP_WORDS, READ_ONLY_TOOLS } = require('./tool-sets');
 
 const GATHER_ALIASES = {
   diamond: ['diamond'],

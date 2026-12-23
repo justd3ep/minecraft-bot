@@ -2,16 +2,16 @@
 
 const { normalizeMinecraftName } = require('../utils/validation');
 const { isNaturalTerrainBlock } = require('../utils/safety');
+const { BARRIER_RE: BARRIERS, HAZARD_WITH_WATER_RE: HAZARDS } = require('../utils/blocks');
 const { goals } = require('mineflayer-pathfinder');
 const { Vec3 } = require('vec3');
 const { visibleThreat } = require('./threats');
 const { rankWalkRoutes } = require('./route-probe');
 const { navigationFailure } = require('../bot/navigation-failures');
+const { isInCave } = require('./biome');
 
 const FOOD_DROPS = Object.freeze({ cow: 'beef', mooshroom: 'beef', pig: 'porkchop', sheep: 'mutton', chicken: 'chicken', rabbit: 'rabbit' });
 const LAND_FOOD_ANIMALS = new Set(Object.keys(FOOD_DROPS));
-const BARRIERS = /(?:_fence|_fence_gate|_wall|_door|_trapdoor|_pane)$|^(?:iron_bars|barrier)$/;
-const HAZARDS = /^(?:lava|water|powder_snow|fire|soul_fire|campfire|soul_campfire|cactus|magma_block)$/;
 const NEIGHBORS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
 const OPEN_GROUND_RADIUS = 16;
 
@@ -63,7 +63,7 @@ function groundBlocker(bot, position, height, blocks) {
   }
   // A riverbank or terraced hillside can run out of dry land well before 16 blocks.
   if (foundBarrier) return 'enclosed';
-  if (!unloaded && naturalFooting >= 8 && naturalSpread >= 3 && isNaturalTerrainBlock(at(origin.offset(0, -1, 0))?.name)) return null;
+  if (!unloaded && naturalFooting >= 4 && naturalSpread >= 2 && isNaturalTerrainBlock(at(origin.offset(0, -1, 0))?.name)) return null;
   return unloaded ? 'unloaded terrain' : 'unverified footing';
 }
 
@@ -74,8 +74,11 @@ function foodAnimalBlocker(bot, entity, memoryManager, blocks) {
   const keys = data?.metadataKeys;
   const nameIndex = keys?.indexOf('custom_name') ?? -1;
   const babyIndex = keys?.indexOf('baby') ?? -1;
-  if (entity.isBaby || (babyIndex >= 0 && entity.metadata?.[babyIndex])) return 'juvenile';
-  if (entity.owner || entity.vehicle || entity.customName || entity.nameTag || entity.leashed || entity.metadata?.[nameIndex >= 0 ? nameIndex : 2]) return 'named or kept';
+  const babyVal = babyIndex >= 0 ? entity.metadata?.[babyIndex] : undefined;
+  if (entity.isBaby === true || babyVal === true || (typeof babyVal === 'number' && babyVal < 0)) return 'juvenile';
+  const nameVal = entity.metadata?.[nameIndex >= 0 ? nameIndex : 2];
+  if (entity.owner || entity.vehicle || entity.customName || entity.nameTag || entity.leashed ||
+      (typeof nameVal === 'string' ? nameVal.length > 0 : Boolean(nameVal))) return 'named or kept';
   if (memoryManager?.isProtectedPosition?.(entity.position.floored(), bot.game?.dimension || 'overworld')?.protected) return 'protected area';
   const height = Math.ceil(data?.height || entity.height || 1.8);
   return groundBlocker(bot, entity.position, height, blocks);
@@ -83,20 +86,6 @@ function foodAnimalBlocker(bot, entity, memoryManager, blocks) {
 
 function canHuntFoodAnimal(bot, entity, memoryManager) {
   return !foodAnimalBlocker(bot, entity, memoryManager, new Map());
-}
-
-function isInCave(bot, position) {
-  const feet = position.floored();
-  const mobBlock = bot.blockAt?.(feet);
-  if (typeof mobBlock?.skyLight !== 'number' || mobBlock.skyLight > 2) return false;
-  let roofBlocks = 0;
-  for (let dy = 2; dy <= 14; dy++) {
-    const above = bot.blockAt?.(feet.offset(0, dy, 0));
-    if (!above || above.boundingBox !== 'block') continue;
-    if (/(?:_leaves|_log|_wood|vine|mushroom_block)$/.test(above.name || '')) continue;
-    if (++roofBlocks >= 2) return true;
-  }
-  return false;
 }
 
 function findFoodAnimal(bot, { maxDistance, mobType, entityId, memoryManager, shouldTry = () => true, diagnostics }) {

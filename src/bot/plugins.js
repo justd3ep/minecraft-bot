@@ -1,7 +1,6 @@
 'use strict';
 
 const { pathfinder, Movements } = require('mineflayer-pathfinder');
-const { plugin: collectBlock } = require('mineflayer-collectblock');
 const { plugin: pvp } = require('mineflayer-pvp');
 const { plugin: toolPlugin } = require('mineflayer-tool');
 const { isCreative } = require('./creative');
@@ -31,7 +30,6 @@ function pvpWithPhysicsTick(bot) {
 function loadBotPlugins(bot) {
   bot.loadPlugin(pathfinder);
   bot.loadPlugin(toolPlugin);
-  bot.loadPlugin(collectBlock);
   bot.loadPlugin(pvpWithPhysicsTick);
 }
 
@@ -51,8 +49,10 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
   movements.allowSprinting = true;
   movements.allowEntityDetection = true;
   movements.maxDropDown = 4;
-  movements.digCost = 2;
-  movements.placeCost = 2;
+  // Keep digging/placing more expensive than walking so pathfinder avoids
+  // place -> break with shovel -> place loops during climbs and pit escapes.
+  movements.digCost = 4;
+  movements.placeCost = 6;
   // Prefer navigating around water rather than wading through rivers/oceans
   movements.liquidCost = 14;
   const riskHook = attachLearnedRiskCost(bot, movements, { memoryManager, config });
@@ -147,9 +147,6 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
   bot.pathfinder.tickTimeout = 40;
   installAdaptivePathfinding(bot);
 
-  if (bot.collectBlock) {
-    bot.collectBlock.movements = movements;
-  }
   if (bot.pvp) {
     bot.pvp.movements = movements;
     bot.pvp.followRange = 2;
@@ -158,7 +155,7 @@ function configureBotMovements(bot, { config, memoryManager, logger } = {}) {
   }
 
   if (logger) {
-    logger.debug('Configured Mineflayer pathfinder, collectBlock, tool, and pvp plugins.');
+    logger.debug('Configured Mineflayer pathfinder, tool, and pvp plugins.');
   }
 
   return movements;

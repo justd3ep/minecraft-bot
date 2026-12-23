@@ -5,19 +5,21 @@ const { evaluateSurvivalState, HOSTILE_MOB_TYPES } = require('../utils/safety');
 const { normalizeMinecraftName } = require('../utils/validation');
 const { detectStructureBounds, scanStructureRegion, computeSavedBlueprintRepairDiff } = require('../planning/structure-inspector');
 const { getEquippedSlots } = require('./inventory');
-const { capabilities } = require('../bot/creative');
+const { capabilities, isCreative } = require('../bot/creative');
 const { scanCoversProject } = require('../planning/construction-verifier');
-const { isCreative } = require('../bot/creative');
 const { logReachableFrom, logApproaches } = require('./mining');
 const { navigationFailure } = require('../bot/navigation-failures');
 const { FOOD_DROPS } = require('../survival/food-hunting');
 const { visibleThreat } = require('../survival/threats');
+const { isInCave } = require('../survival/biome');
+const {
+  HAZARD_NO_WATER_RE: HAZARD_BLOCK_RE,
+  CONTAINER_RE,
+  FURNACE_RE,
+  DOOR_OR_FENCE_RE,
+} = require('../utils/blocks');
 
 const SNAPSHOT_LEGEND = '@=you .=open +=step_up ^=cliff_up -=step_down v=drop_pit #=wall T=log L=leaves W=water ~=hazard C=crafting_table F=furnace B=bed X=chest D=door/fence O=ore H=hostile A=food_animal P=player i=drop ?=unloaded';
-const HAZARD_BLOCK_RE = /^(?:lava|flowing_lava|fire|soul_fire|campfire|soul_campfire|cactus|magma_block|powder_snow)$/;
-const CONTAINER_RE = /^(?:chest|trapped_chest|barrel|ender_chest)$/;
-const FURNACE_RE = /^(?:furnace|blast_furnace|smoker)$/;
-const DOOR_OR_FENCE_RE = /(?:_door|_trapdoor|_fence|_fence_gate|_wall)$|^iron_bars$/;
 
 function yawToFacing(yaw = 0) {
   const fx = -Math.sin(yaw);
@@ -229,21 +231,14 @@ function renderFirstPersonAscii(bot, { width = 35, height = 11, maxDist = 18 } =
   return screen.map(r => r.join('')).join('\n');
 }
 
-function buildSpatialSnapshot(bot, { radius = 6 } = {}) {
+function buildSpatialSnapshot(bot, { radius = 6, includeFirstPerson = true } = {}) {
   const pos = bot.entity.position;
   const feet = pos.floored();
   const r = Math.max(3, Math.min(12, Math.floor(radius)));
   const facing = yawToFacing(bot.entity.yaw ?? 0);
   const botBlock = bot.blockAt?.(feet);
   const skyLight = typeof botBlock?.skyLight === 'number' ? botBlock.skyLight : null;
-  let roofBlocks = 0;
-  for (let dy = 2; dy <= 14; dy++) {
-    const above = bot.blockAt?.(feet.offset(0, dy, 0));
-    if (!above || above.boundingBox !== 'block') continue;
-    if (/(?:_leaves|_log|_wood|vine|mushroom_block)$/.test(above.name || '')) continue;
-    roofBlocks++;
-  }
-  const inCave = skyLight !== null && skyLight <= 2 && roofBlocks >= 2;
+  const inCave = isInCave(bot, feet);
 
   // Build top-down grid (north = top row, west = left col)
   const grid = [];
@@ -329,8 +324,8 @@ function buildSpatialSnapshot(bot, { radius = 6 } = {}) {
     skyLight,
     inCave,
     radius: r,
-    legend: `${SNAPSHOT_LEGEND} (first-person: #=near =/mid :=far)`,
-    firstPersonView: renderFirstPersonAscii(bot),
+    legend: includeFirstPerson ? `${SNAPSHOT_LEGEND} (first-person: #=near =/mid :=far)` : SNAPSHOT_LEGEND,
+    ...(includeFirstPerson ? { firstPersonView: renderFirstPersonAscii(bot) } : {}),
     topDownNorthUp: topDownMap,
     frontSliceFacing: frontRows.join('\n'),
     exits,

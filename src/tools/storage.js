@@ -3,7 +3,7 @@
 const { Vec3 } = require('vec3');
 const { goals } = require('mineflayer-pathfinder');
 const { normalizeMinecraftName } = require('../utils/validation');
-const { stopPathfinder } = require('../bot/plugins');
+const { gotoWithGuard } = require('../bot/navigation-guard');
 const {
   ARMOR_DESTINATIONS,
   getEquippedGearEntries,
@@ -25,22 +25,13 @@ function villageSupplyLimit(name) {
   return 0;
 }
 
-async function navigateNearChest(bot, pos, timeoutMs = 8000) {
+async function navigateNearChest(bot, pos, timeoutMs = 8000, abortSignal = null) {
   if (bot.entity.position.distanceTo(pos) <= 4.0) return;
-  let timer = null;
-  try {
-    await Promise.race([
-      bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, 3)),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('Navigation to chest timed out')), timeoutMs);
-      }),
-    ]);
-  } catch (err) {
-    stopPathfinder(bot);
-    throw err;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  return gotoWithGuard(bot, new goals.GoalNear(pos.x, pos.y, pos.z, 3), {
+    timeoutMs,
+    timeoutMessage: 'Navigation to chest timed out',
+    abortSignal,
+  });
 }
 
 function isArmorItemName(name) {

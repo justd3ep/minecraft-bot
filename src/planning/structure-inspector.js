@@ -6,6 +6,7 @@ const { normalizeMinecraftName } = require('../utils/validation');
 const { checkBlockBreakPermission } = require('../utils/safety');
 const { checkMaterialPolicy } = require('../utils/game-mode');
 const { stopPathfinder } = require('../bot/plugins');
+const { gotoWithGuard } = require('../bot/navigation-guard');
 const { equipBestToolForBlock } = require('../tools/mining');
 const { summarizeInventory } = require('../tools/inventory');
 const { matchesBlock } = require('../builder/schematic-library');
@@ -1538,19 +1539,11 @@ async function executeStructureEdits(
         continue;
       }
     } else if (bot.entity.position.distanceTo(pos) > 4.2) {
-      let navTimer = null;
-      try {
-        await Promise.race([
-          bot.pathfinder.goto(new goals.GoalNear(target.x, target.y, target.z, 3)),
-          new Promise((_, reject) => {
-            navTimer = setTimeout(() => reject(new Error('Nav timed out')), 4500);
-          }),
-        ]);
-      } catch (_err) {
-        stopPathfinder(bot);
-      } finally {
-        if (navTimer) clearTimeout(navTimer);
-      }
+      await gotoWithGuard(bot, new goals.GoalNear(target.x, target.y, target.z, 3), {
+        timeoutMs: 4500,
+        timeoutMessage: 'Nav timed out',
+        abortSignal,
+      }).catch(() => {});
     }
 
     try {
@@ -1809,23 +1802,11 @@ async function executeStructureEdits(
         }
       }
     } else if (dist > 3.9 || dist < 1.3 || !clickWithinReach(bot, ref.referenceBlock, ref.faceVector, 3.9)) {
-      const runEditNav = async () => {
-        let navTimer = null;
-        try {
-          await Promise.race([
-            bot.pathfinder.goto(new goals.GoalNear(step.x, step.y, step.z, 3)),
-            new Promise((_, reject) => {
-              navTimer = setTimeout(() => reject(new Error('Nav timed out')), 4500);
-            }),
-          ]);
-          return true;
-        } catch (_err) {
-          stopPathfinder(bot);
-          return false;
-        } finally {
-          if (navTimer) clearTimeout(navTimer);
-        }
-      };
+      const runEditNav = () => gotoWithGuard(bot, new goals.GoalNear(step.x, step.y, step.z, 3), {
+        timeoutMs: 4500,
+        timeoutMessage: 'Nav timed out',
+        abortSignal,
+      }).then(() => true).catch(() => false);
       const navOk = await runEditNav();
       if (!navOk && midEditEscapes < 2 && Date.now() + 2500 < deadline && !abortSignal?.aborted) {
         if (analyzeEnclosure(bot, { radius: 14, maxCells: 1200, target: targetPos }).enclosed) {
@@ -1847,19 +1828,11 @@ async function executeStructureEdits(
 
     const botFeet = bot.entity.position.floored();
     if (botFeet.x === step.x && (botFeet.y === step.y || botFeet.y + 1 === step.y) && botFeet.z === step.z) {
-      let outTimer = null;
-      try {
-        await Promise.race([
-          bot.pathfinder.goto(new goals.GoalNear(step.x + 2, step.y, step.z + 2, 1)),
-          new Promise((_, reject) => {
-            outTimer = setTimeout(() => reject(new Error('Step-out timed out')), 3000);
-          }),
-        ]);
-      } catch (_err) {
-        stopPathfinder(bot);
-      } finally {
-        if (outTimer) clearTimeout(outTimer);
-      }
+      await gotoWithGuard(bot, new goals.GoalNear(step.x + 2, step.y, step.z + 2, 1), {
+        timeoutMs: 3000,
+        timeoutMessage: 'Step-out timed out',
+        abortSignal,
+      }).catch(() => {});
     }
 
     try {

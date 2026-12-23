@@ -203,18 +203,23 @@ async function navigateWithRecovery(bot, goal, { timeoutMs = 35000, abortSignal,
 }
 
 const SOFT_PIT_BLOCKS = /^(?:dirt|grass_block|coarse_dirt|rooted_dirt|podzol|mud|sand|red_sand|gravel|clay|stone|cobblestone|deepslate|cobbled_deepslate|tuff|andesite|diorite|granite|sandstone|netherrack|snow_block|crafting_table)$/;
+// Prefer solid non-shovel blocks (cobblestone/planks/stone) over dirt so a shovel doesn't insta-break our own step.
+const PILLAR_PREFERRED = /^(?:cobblestone|cobbled_deepslate|stone|andesite|diorite|granite|tuff|sandstone|netherrack|[a-z_]+_planks)$/;
 const PILLAR_BLOCKS = /^(?:dirt|cobblestone|cobbled_deepslate|stone|andesite|diorite|granite|tuff|sandstone|netherrack|[a-z_]+_planks)$/;
 
-async function tryDirectPitEscape(bot, target, { memoryManager = null, config = null, abortSignal = null } = {}) {
+async function tryDirectPitEscape(bot, target, { memoryManager = null, config = null, abortSignal = null, placedPositions = null } = {}) {
   if (!bot?.entity?.position || typeof bot.blockAt !== 'function') return false;
   const startPos = bot.entity.position.clone();
   const feet = startPos.floored();
   const dim = bot.game?.dimension || 'overworld';
   const isProtected = (pos) => !config?.safety?.allowPlayerStructureBreaking &&
     Boolean(memoryManager?.isProtectedPosition?.(pos, dim)?.protected);
-  let acted = false;
+  const wasJustPlaced = (pos) => Boolean(placedPositions?.has(pos.floored().toString()));
+  let dugSide = false;
+  let pillared = false;
 
   // 1. Try clearing 1-2 safe natural blocks (or an unprotected crafting_table) toward target.
+  //    Never dig back out a block we just placed during this escape sequence.
   if (typeof bot.dig === 'function') {
     const dx = target.x - startPos.x;
     const dz = target.z - startPos.z;
@@ -229,30 +234,32 @@ async function tryDirectPitEscape(bot, target, { memoryManager = null, config = 
       const frontFeet = feet.offset(ox, 0, oz);
       const headBlk = bot.blockAt(frontHead);
       const feetBlk = bot.blockAt(frontFeet);
-      if (headBlk?.boundingBox === 'block' && SOFT_PIT_BLOCKS.test(headBlk.name) && !isProtected(frontHead)) {
+      if (headBlk?.boundingBox === 'block' && SOFT_PIT_BLOCKS.test(headBlk.name) && !isProtected(frontHead) && !wasJustPlaced(frontHead)) {
         try {
           stopPathfinder(bot);
           await bot.dig(headBlk, true);
-          acted = true;
+          dugSide = true;
         } catch (_err) { /* Try next direction */ }
       }
-      if (feetBlk?.boundingBox === 'block' && SOFT_PIT_BLOCKS.test(feetBlk.name) && !isProtected(frontFeet)) {
+      if (feetBlk?.boundingBox === 'block' && SOFT_PIT_BLOCKS.test(feetBlk.name) && !isProtected(frontFeet) && !wasJustPlaced(frontFeet)) {
         try {
           stopPathfinder(bot);
           await bot.dig(feetBlk, true);
-          acted = true;
+          dugSide = true;
         } catch (_err) { /* Try next direction */ }
       }
-      if (acted) break;
+      if (dugSide) break;
     }
   }
 
-  // 2. If headroom above is clear and we carry building blocks, pillar up 1 block.
-  if (!abortSignal?.aborted && typeof bot.placeBlock === 'function' && typeof bot.equip === 'function' &&
+  // 2. Only pillar up if we did NOT already open a side exit (avoids dig+place oscillation).
+  if (!dugSide && !abortSignal?.aborted && typeof bot.placeBlock === 'function' && typeof bot.equip === 'function' &&
       typeof bot.setControlState === 'function') {
     const head1 = bot.blockAt(feet.offset(0, 2, 0));
     const below = bot.blockAt(feet.offset(0, -1, 0));
-    const scaffold = (bot.inventory?.items?.() || []).find(item => PILLAR_BLOCKS.test(item.name) && item.count > 0);
+    const invItems = bot.inventory?.items?.() || [];
+    const scaffold = invItems.find(item => PILLAR_PREFERRED.test(item.name) && item.count > 0) ||
+      invItems.find(item => PILLAR_BLOCKS.test(item.name) && item.count > 0);
     if (head1?.boundingBox === 'empty' && below?.boundingBox === 'block' && scaffold && !isProtected(feet)) {
       try {
         stopPathfinder(bot);
@@ -260,7 +267,8 @@ async function tryDirectPitEscape(bot, target, { memoryManager = null, config = 
         bot.setControlState('jump', true);
         await new Promise(resolve => setTimeout(resolve, 260));
         await bot.placeBlock(below, new Vec3(0, 1, 0));
-        acted = true;
+        placedPositions?.add(feet.toString());
+        pillared = true;
       } catch (_err) {
         // Best-effort pillar
       } finally {
@@ -269,7 +277,7 @@ async function tryDirectPitEscape(bot, target, { memoryManager = null, config = 
     }
   }
 
-  return acted || bot.entity.position.y - startPos.y >= 0.8;
+  return { acted: dugSide || pillared || bot.entity.position.y - startPos.y >= 0.8, pillared };
 }
 
 async function _navigateWithRecoveryInner(bot, goal, { timeoutMs = 35000, abortSignal } = {}) {
@@ -1282,6 +1290,7 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
         let chosenSurface = null;
         let lastErr = null;
         const attemptedTargets = [];
+        const placedPositions = new Set();
         const maxExitAttempts = isCreative(bot) ? 1 : Math.min(2, rankedExits.length);
         for (let i = 0; i < maxExitAttempts; i++) {
           const exit = rankedExits[i].position;
@@ -1320,8 +1329,17 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
             if (abortSignal?.aborted || err.code === 'CANCELLED') throw err;
             if (!walkOnly && /^(?:NO_PATH|BOT_STUCK|PATH_SEARCH_TIMEOUT|NAVIGATION_TIMEOUT)$/.test(err.code || '')) {
               const esc = await escapeEnclosure(bot, exit, { config, memoryManager, logger, abortSignal }).catch(() => ({ escaped: false }));
-              const dugOrPillared = esc?.escaped || await tryDirectPitEscape(bot, exit, { memoryManager, config, abortSignal }).catch(() => false);
-              if (dugOrPillared) {
+              const pitRes = esc?.escaped ? { acted: true, pillared: false } :
+                await tryDirectPitEscape(bot, exit, { memoryManager, config, abortSignal, placedPositions }).catch(() => ({ acted: false, pillared: false }));
+              if (pitRes.acted) {
+                const mv = bot.pathfinder?.movements;
+                const oldDigCost = mv?.digCost;
+                const oldPlaceCost = mv?.placeCost;
+                if (mv && pitRes.pillared) {
+                  // Discourage pathfinder from immediately breaking the step we just placed.
+                  mv.digCost = Math.max(oldDigCost ?? 4, 10);
+                  mv.placeCost = Math.max(oldPlaceCost ?? 6, 12);
+                }
                 try {
                   await navigateWithRecovery(bot, surfaceGoal, {
                     timeoutMs: Math.min(12000, config.safety.toolExecutionTimeoutMs),
@@ -1332,6 +1350,11 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
                 } catch (retryErr) {
                   if (abortSignal?.aborted || retryErr.code === 'CANCELLED') throw retryErr;
                   err = retryErr;
+                } finally {
+                  if (mv && pitRes.pillared) {
+                    mv.digCost = oldDigCost;
+                    mv.placeCost = oldPlaceCost;
+                  }
                 }
               }
             }
