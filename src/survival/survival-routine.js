@@ -22,6 +22,7 @@ const { VillageStart } = require('./village-start');
 const { biomeAt, nearbyBiomes } = require('./biome');
 const { readyFoodPoints } = require('./meal-reserve');
 const { buildSpatialSnapshot } = require('../tools/perception');
+const { ExplorationMap } = require('../memory/exploration-map');
 
 const COOKING = { beef: 'cooked_beef', porkchop: 'cooked_porkchop', mutton: 'cooked_mutton', chicken: 'cooked_chicken', rabbit: 'cooked_rabbit', cod: 'cooked_cod', salmon: 'cooked_salmon', potato: 'baked_potato' };
 const ROUTE_FAILURE = /PATH|NAVIGATION|REACH|ACCESS|FOOTHOLD|VISIBLE|OUT_OF_VIEW|SURFACE_NOT_FOUND/;
@@ -41,6 +42,7 @@ class SurvivalRoutine {
     Object.assign(this, { config, registry, survivalManager, taskManager, memoryManager, logger, now });
     this.camp = new SurvivalCamp(memoryManager);
     this.village = new VillageStart(memoryManager, config);
+    this.worldMap = new ExplorationMap({ memoryManager, config, now });
     this.scoreboard = new SurvivalScoreboard({ memory: memoryManager, requests, now });
     this.running = null;
     this.urgent = false;
@@ -708,7 +710,9 @@ class SurvivalRoutine {
         for (const dy of ring.dys) {
           const p = feet.offset(dx, dy, dz);
           const key = `explore:${Math.floor(p.x / 4)},${Math.floor(p.z / 4)}`;
-          if (key === currentKey || p.distanceTo(this.origin) > radius || this.visited.has(key) || !this.ready({ key })) continue;
+          if (key === currentKey || p.distanceTo(this.origin) > radius || this.visited.has(key) ||
+              (this.worldMap?.isExplored(bot.game?.dimension || 'overworld', p.x, p.z) && ring === rings[0]) ||
+              !this.ready({ key })) continue;
           if (threats.some(h => p.distanceTo(new Vec3(h.position.x, h.position.y, h.position.z)) < 12)) continue;
           const ground = bot.blockAt(p.offset(0, -1, 0));
           if (ground?.boundingBox !== 'block' || /lava|magma|campfire|cactus/.test(ground.name)) continue;
@@ -726,9 +730,37 @@ class SurvivalRoutine {
       }
       if (candidates.length) break;
     }
-    candidates.sort((a, b) => a.risk - b.risk || Number(Boolean(b.preferred)) - Number(Boolean(a.preferred)));
-    const safe = candidates.filter(row => row.risk === candidates[0]?.risk);
-    return rankWalkRoutes(bot, safe)[0]?.action || null;
+    if (candidates.length) {
+      candidates.sort((a, b) => a.risk - b.risk || Number(Boolean(b.preferred)) - Number(Boolean(a.preferred)));
+      const safe = candidates.filter(row => row.risk === candidates[0]?.risk);
+      return rankWalkRoutes(bot, safe)[0]?.action || null;
+    }
+    const frontier = this.worldMap?.pickFrontierTarget(bot, this.origin, {
+      maxRadius: radius,
+      skip: (p, cx, cz) => {
+        const key = `explore:chunk:${cx},${cz}`;
+        return !this.ready({ key }) || !this.routeReady(bot, key, p);
+      },
+    });
+    if (frontier) {
+      const fKey = `explore:chunk:${Math.floor(frontier.x / 16)},${Math.floor(frontier.z / 16)}`;
+      for (const dy of [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]) {
+        const p = new Vec3(frontier.x, frontier.y + dy, frontier.z);
+        if (threats.some(h => p.distanceTo(new Vec3(h.position.x, h.position.y, h.position.z)) < 12)) continue;
+        const ground = bot.blockAt(p.offset(0, -1, 0));
+        if (ground?.boundingBox !== 'block' || /lava|magma|campfire|cactus/.test(ground.name)) continue;
+        if (![p, p.offset(0, 1, 0)].every(v => ['air', 'short_grass', 'tall_grass', 'fern'].includes(bot.blockAt(v)?.name))) continue;
+        if (this.memoryManager?.isProtectedPosition?.(p, bot.game?.dimension || 'overworld')?.protected) continue;
+        return {
+          key: fKey,
+          label: 'Explore toward unexplored chunk frontier',
+          tool: 'move_to',
+          args: { x: p.x, y: p.y, z: p.z, range: 2, walkOnly: true },
+          routeTarget: p,
+        };
+      }
+    }
+    return null;
   }
 
   escapeFoliageAction(bot) {
@@ -878,6 +910,11 @@ class SurvivalRoutine {
       }
     }
     this.biome = biomeAt(bot);
+    if (typeof bot.blockAt === 'function' && this.worldMap) {
+      const hasVillage = Boolean(this.village?.state?.center && bot.entity.position.distanceTo(this.village.state.center) <= 48);
+      this.worldMap.recordPosition(bot, { biome: this.biome?.name || 'unknown', hasVillage });
+      this.worldMap.maybeWriteMapFile(bot);
+    }
     if (!this.biomeSurvey || this.now() - this.biomeSurvey.at >= 10000 ||
         bot.entity.position.distanceTo(this.biomeSurvey.position) >= 16) {
       const names = nearbyBiomes(bot);
@@ -1068,7 +1105,18 @@ class SurvivalRoutine {
       const stallMs = this.biome?.forest && ['starter-kit', 'stock-wood'].includes(job.id) ? 45000 : 90000;
       const stalled = this.now() - this.jobProgressAt >= stallMs;
       if (stalled && job.id !== 'ready' && !this.ready(action)) this.requestModelRecovery(bot, `No verified supply or equipment progress for ${Math.round(stallMs / 1000)} seconds`);
-      if (job.id === 'ready' && !needsSupplies) return;
+      if (job.id === 'ready' && !needsSupplies) {
+        if (this.config.safety.survivalRoamEnabled !== false && isOverworld(bot) && !this.biome?.underground &&
+            Number.isFinite(bot.time?.timeOfDay) && bot.time.timeOfDay < 10500 &&
+            (bot.food ?? 20) >= 14 && (bot.health ?? 20) >= 16) {
+          const roam = this.exploreAction(bot, null);
+          if (roam && this.ready(roam)) {
+            this.job = 'explore-frontier';
+            return this.run(bot, roam, false);
+          }
+        }
+        return;
+      }
     }
     if (!this.ready(action)) action = null;
     const needsStarter = !this.automaticCraftingPaused && this.config.safety.survivalBootstrapEnabled !== false && Boolean(this.starterTarget(bot, counts));
@@ -1124,9 +1172,13 @@ class SurvivalRoutine {
       const movements = bot.pathfinder?.movements;
       const oldDig = movements?.canDig;
       const oldSprint = movements?.allowSprinting;
+      const oldParkour = movements?.allowParkour;
       if (movements) {
         if (!action.allowDig) movements.canDig = false; // Searching for food must not tunnel through houses.
-        movements.allowSprinting = false; // Conserve hunger while finding a supply.
+        movements.allowParkour = true;
+        // Mineflayer-pathfinder needs sprinting to execute 2-3 block parkour jumps;
+        // only throttle sprinting when hunger drops low.
+        movements.allowSprinting = (bot.food ?? 20) > 10;
       }
       const beforeReserve = this.foodReserve(bot);
       const beforeFood = bot.food;
@@ -1298,7 +1350,7 @@ class SurvivalRoutine {
         }
       } finally {
         clearTimeout(deadline);
-        if (movements) { movements.canDig = oldDig; movements.allowSprinting = oldSprint; }
+        if (movements) { movements.canDig = oldDig; movements.allowSprinting = oldSprint; movements.allowParkour = oldParkour; }
         bot._survivalRoutineActive = false;
       }
     }).catch(err => {

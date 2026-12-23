@@ -214,6 +214,7 @@ function buildConfig(overrides = {}) {
       survivalCookedFoodReserve: parseNumber(env.SURVIVAL_COOKED_FOOD_RESERVE, 20, { min: 2, max: 64 }),
       survivalSearchRadius: parseNumber(env.SURVIVAL_SEARCH_RADIUS, 64, { min: 8, max: 128 }),
       survivalExploreRadius: parseNumber(env.SURVIVAL_EXPLORE_RADIUS, 128, { min: 8, max: 256 }),
+      survivalRoamEnabled: parseBool(env.SURVIVAL_ROAM_ENABLED, true),
       hostileDetectionRadius: parseNumber(env.HOSTILE_DETECTION_RADIUS, 32, { min: 16, max: 64 }),
       protectedItems: parseList(env.PROTECTED_ITEMS, [
         'diamond',

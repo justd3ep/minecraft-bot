@@ -249,6 +249,23 @@ function initializeSchema(db) {
       PRIMARY KEY(scope,task_id)
     );
     CREATE INDEX IF NOT EXISTS idx_daily_journal ON daily_journal_entries(scope,day);
+    CREATE TABLE IF NOT EXISTS explored_chunks (
+      scope TEXT NOT NULL,
+      dimension TEXT NOT NULL DEFAULT 'overworld',
+      chunk_x INTEGER NOT NULL,
+      chunk_z INTEGER NOT NULL,
+      biome TEXT NOT NULL DEFAULT 'unknown',
+      surface_y INTEGER,
+      has_water INTEGER NOT NULL DEFAULT 0,
+      has_trees INTEGER NOT NULL DEFAULT 0,
+      has_village INTEGER NOT NULL DEFAULT 0,
+      has_hazard INTEGER NOT NULL DEFAULT 0,
+      visit_count INTEGER NOT NULL DEFAULT 1,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      PRIMARY KEY(scope, dimension, chunk_x, chunk_z)
+    );
+    CREATE INDEX IF NOT EXISTS idx_explored_chunks_dim ON explored_chunks(scope, dimension, last_seen_at);
     CREATE TABLE IF NOT EXISTS reusable_procedure_evidence (
       scope TEXT NOT NULL, task_id TEXT NOT NULL, fingerprint TEXT NOT NULL, created_at TEXT NOT NULL,
       PRIMARY KEY(scope,task_id),

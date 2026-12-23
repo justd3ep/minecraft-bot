@@ -32,7 +32,7 @@ function rankWalkRoutes(bot, candidates, limit = 3) {
   for (const [key, row] of cache) if (row.until <= now) cache.delete(key);
   const movements = Object.assign(Object.create(pathfinder.movements), {
     canDig: false, canOpenDoors: false, scafoldingBlocks: [], allow1by1towers: false,
-    allowParkour: false, maxDropDown: 1, allowFreeMotion: false, entityIntersections: {},
+    allowParkour: true, maxDropDown: 2, allowFreeMotion: false, entityIntersections: {},
   });
   const ranked = options.map((candidate, i) => {
     const key = `${routeKey(bot, candidate.position)}:${candidate.kind}`;
