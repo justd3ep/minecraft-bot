@@ -71,9 +71,14 @@ async function main() {
         try {
           const row = db.prepare("SELECT content FROM facts WHERE key='survival_scores_v1'").get();
           const history = row?.content ? JSON.parse(row.content) : [];
+          const hasMapTable = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='explored_chunks'").get());
+          const exploration = hasMapTable
+            ? db.prepare('SELECT COUNT(*) AS chunks, COALESCE(SUM(has_village), 0) AS villages FROM explored_chunks').get()
+            : { chunks: 0, villages: 0 };
           report.scoreboard = {
             latestRun: history[0] || null,
             recentRuns: history.slice(0, 5),
+            exploration,
           };
         } finally {
           db.close();

@@ -23,6 +23,8 @@ const { biomeAt, nearbyBiomes } = require('./biome');
 const { readyFoodPoints } = require('./meal-reserve');
 const { buildSpatialSnapshot } = require('../tools/perception');
 const { ExplorationMap } = require('../memory/exploration-map');
+const { isNaturalTerrainBlock } = require('../utils/blocks');
+const CONSTRUCTED_ROOF_RE = /(?:_stairs|_slab|_planks|_bricks|_fence|_door|_trapdoor|_carpet)$/;
 
 const COOKING = { beef: 'cooked_beef', porkchop: 'cooked_porkchop', mutton: 'cooked_mutton', chicken: 'cooked_chicken', rabbit: 'cooked_rabbit', cod: 'cooked_cod', salmon: 'cooked_salmon', potato: 'baked_potato' };
 const ROUTE_FAILURE = /PATH|NAVIGATION|REACH|ACCESS|FOOTHOLD|VISIBLE|OUT_OF_VIEW|SURFACE_NOT_FOUND/;
@@ -429,10 +431,21 @@ class SurvivalRoutine {
     });
     if (drop && this.ready({ key: 'food:drops' })) return { key: 'food:drops', label: 'Collect dropped food', tool: 'collect_items',
       args: { maxDistance: 8, itemName: drop.getDroppedItem().name } };
-    const crop = this.harvest(bot, b => {
-      const age = Number(b.getProperties?.().age);
-      return (['carrots', 'potatoes', 'wheat'].includes(b.name) && age >= 7) || (b.name === 'beetroots' && age >= 3);
-    }, 'Harvest ripe food');
+    const isRipeCrop = b => {
+      const age = Number(b?.getProperties?.().age);
+      return (['carrots', 'potatoes', 'wheat'].includes(b?.name) && age >= 7) || (b?.name === 'beetroots' && age >= 3);
+    };
+    const nearbyRipe = bot.findBlock?.({ matching: isRipeCrop, maxDistance: 12 });
+    if (nearbyRipe && this.ready({ key: 'food:farm' }) && this.registry?.has?.('farm_crops')) {
+      return {
+        key: 'food:farm',
+        label: 'Harvest and replant ripe crops',
+        tool: 'farm_crops',
+        args: { action: 'cycle', radius: 12, maxPlots: 6 },
+        timeoutMs: 30000,
+      };
+    }
+    const crop = this.harvest(bot, isRipeCrop, 'Harvest ripe food');
     if (crop) return crop;
     return this.huntAction(bot, counts, { urgent });
   }
@@ -814,6 +827,9 @@ class SurvivalRoutine {
     }
     const hostiles = survival?.nearbyHostiles || [];
     const dim = bot.game?.dimension || 'overworld';
+    const standingOn = bot.blockAt(feet.offset(0, -1, 0))?.name || '';
+    const onRoof = CONSTRUCTED_ROOF_RE.test(standingOn) ||
+      (standingOn === 'air' && CONSTRUCTED_ROOF_RE.test(bot.blockAt(feet.offset(0, -2, 0))?.name || ''));
     const candidates = [];
     for (let dx = -4; dx <= 4; dx++) {
       for (let dz = -4; dz <= 4; dz++) {
@@ -832,10 +848,12 @@ class SurvivalRoutine {
           if (hostiles.length && clearance < curClearance - 0.5) continue;
           if (!this.ready({ key: `idle:${p}` })) continue;
           const key = `idle:${p}`;
+          const targetGround = bot.blockAt(p.offset(0, -1, 0))?.name || '';
+          const roofExitBonus = onRoof && isNaturalTerrainBlock(targetGround) ? (dy < 0 ? 3.5 : 2.0) : 0;
           candidates.push({
             p,
             key,
-            score: (hostiles.length ? clearance * 2 : 0) + (feet.y >= 85 && dy < 0 ? 1.5 : 0) + dist * 0.2,
+            score: (hostiles.length ? clearance * 2 : 0) + (feet.y >= 85 && dy < 0 ? 1.5 : 0) + roofExitBonus + dist * 0.2,
           });
           break;
         }

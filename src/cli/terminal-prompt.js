@@ -240,6 +240,8 @@ class TerminalPrompt {
           '  /learnings          Show saved survival & shortcut lessons from learnings.md',
           '  /brain [curve|skills|voyager|survival|creative] Show experience stats, learning curve, Q-skills, or Voyager skills',
           '  /survival           Show the current job, camp, and recent Survival runs',
+          '  /map                Show the persistent explored ASCII chunk map',
+          '  /villages           List all remembered village coordinates',
           '  /curriculum         Show Voyager progression milestones and next suggested task',
           '  /journal [date]     Show daily work journal (optional YYYY-MM-DD date)',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
@@ -367,6 +369,41 @@ class TerminalPrompt {
         this.printLine(`${new Date(row.startedAt).toISOString()} | ${row.status} | first night ${row.firstNight} | first cooked meal ${meal} | deaths ${row.deaths} | AI requests ${row.modelRequests}`);
       }
       return { handled: true, command: 'survival' };
+    }
+
+    if (lower === '/map') {
+      const bot = this.connectionManager?.getBot();
+      const map = this.taskManager?.survivalRoutine?.worldMap;
+      if (!map) {
+        this.printLine('Exploration map is not initialized yet.');
+        return { handled: true, command: 'map' };
+      }
+      const dim = bot?.game?.dimension || 'overworld';
+      const stats = map.getStats(dim);
+      this.printLine(`World Map (${dim}) | Explored chunks: ${stats.chunks || 0} | Villages: ${stats.villages || 0}`);
+      this.printLine('Legend: @=bot V=village W=water T=forest .=explored (blank=unexplored)');
+      this.printLine(map.renderAsciiMap(bot, { radiusChunks: 8 }));
+      return { handled: true, command: 'map' };
+    }
+
+    if (lower === '/villages') {
+      const bot = this.connectionManager?.getBot();
+      const map = this.taskManager?.survivalRoutine?.worldMap;
+      if (!map) {
+        this.printLine('Exploration map is not initialized yet.');
+        return { handled: true, command: 'villages' };
+      }
+      const dim = bot?.game?.dimension || 'overworld';
+      const villages = map.listVillages(dim);
+      if (!villages.length) {
+        this.printLine(`No villages discovered yet in ${dim}.`);
+      } else {
+        this.printLine(`Remembered villages (${villages.length}):`);
+        for (const v of villages) {
+          this.printLine(`  - (${v.chunk_x * 16 + 8}, ${v.surface_y ?? '?'}, ${v.chunk_z * 16 + 8}) biome=${v.biome} seen=${v.last_seen_at}`);
+        }
+      }
+      return { handled: true, command: 'villages' };
     }
 
     if (lower === '/status' || lower === 'status') {
