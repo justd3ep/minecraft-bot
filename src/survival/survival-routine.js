@@ -78,6 +78,7 @@ class SurvivalRoutine {
     this.lastActionLog = { label: null, at: -Infinity };
     this.harvestStreakFailures = 0;
     this.stoneStreakFailures = 0;
+    this.ironStreakFailures = 0;
     this.huntStreakFailures = 0;
     this.emergencyHideout = null;
     this._idlePos = bot.entity.position.clone();
@@ -1166,6 +1167,17 @@ class SurvivalRoutine {
       if (action?.tool === 'craft_item') return;
       action = null;
     }
+    if (!action && !urgent && !this.suspended && ['mine-iron', 'mine-diamond', 'stock-food'].includes(this.job)) {
+      const invItems = bot.inventory?.items?.() || [];
+      if (invItems.length >= 35 && this.ready({ key: 'inv:drop_trash' }) && this.registry?.has?.('drop_items')) {
+        const trashSet = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'diorite', 'andesite', 'granite', 'tuff']);
+        const trash = invItems.find(i => trashSet.has(i.name) && !(this.config.safety.protectedItems || []).includes(i.name));
+        if (trash) {
+          action = { key: 'inv:drop_trash', label: `Free inventory space by dropping ${trash.name}`,
+            tool: 'drop_items', args: { itemName: trash.name, count: trash.count } };
+        }
+      }
+    }
     if (!action && (urgent || needsSupplies || needsStarter || (local && this.job !== 'ready')) && !this.suspended) {
       const feet = bot.entity.position.floored();
       const surfaceWalk = { key: 'biome:surface', label: 'Look for a safe route out of the cave', tool: 'go_to_surface',
@@ -1380,6 +1392,13 @@ class SurvivalRoutine {
               this.stoneStreakFailures = 0;
             }
           }
+          if (action.label === 'Mine exposed iron for the next upgrade' && code === 'MINING_TRAVEL_TIMEOUT') {
+            this.ironStreakFailures = (this.ironStreakFailures || 0) + 1;
+            if (this.ironStreakFailures >= 2) {
+              this.failures.set('harvest:iron:cooldown', this.now() + 90000);
+              this.ironStreakFailures = 0;
+            }
+          }
           const message = `[Survival] ${action.label} failed (${code}); retry deferred for ${Math.round(backoffMs / 1000)} seconds. ${result.error || ''}`;
           const category = `${action.tool}:${code}`;
           if (EXPECTED_RETRY.test(code) || ROUTE_FAILURE.test(code) || (this.failureWarnings.get(category) ?? -Infinity) + 60000 > this.now()) {
@@ -1410,6 +1429,10 @@ class SurvivalRoutine {
           if (action.label === 'Gather exposed stone for starter equipment') {
             this.stoneStreakFailures = 0;
             this.failures.delete('harvest:stone:cooldown');
+          }
+          if (action.label === 'Mine exposed iron for the next upgrade') {
+            this.ironStreakFailures = 0;
+            this.failures.delete('harvest:iron:cooldown');
           }
           this.failureCounts.delete(action.key);
           this.routeFailures.delete(action.key);

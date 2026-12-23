@@ -242,6 +242,7 @@ class TerminalPrompt {
           '  /survival           Show the current job, camp, and recent Survival runs',
           '  /map                Show the persistent explored ASCII chunk map',
           '  /villages           List all remembered village coordinates',
+          '  /goto village       Walk to the closest remembered village (zero LLM)',
           '  /curriculum         Show Voyager progression milestones and next suggested task',
           '  /journal [date]     Show daily work journal (optional YYYY-MM-DD date)',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
@@ -384,6 +385,32 @@ class TerminalPrompt {
       this.printLine('Legend: @=bot V=village W=water T=forest .=explored (blank=unexplored)');
       this.printLine(map.renderAsciiMap(bot, { radiusChunks: 8 }));
       return { handled: true, command: 'map' };
+    }
+
+    if (lower === '/goto village' || lower === '/village') {
+      const bot = this.connectionManager?.getBot();
+      const map = this.taskManager?.survivalRoutine?.worldMap;
+      if (!bot?.entity || !map) {
+        this.printLine('Bot is offline or exploration map is not initialized.');
+        return { handled: true, command: 'goto_village' };
+      }
+      const dim = bot.game?.dimension || 'overworld';
+      const villages = map.listVillages(dim);
+      if (!villages.length) {
+        this.printLine(`No remembered villages in ${dim} yet.`);
+        return { handled: true, command: 'goto_village' };
+      }
+      const pos = bot.entity.position;
+      const nearest = [...villages].sort((a, b) =>
+        Math.hypot(a.chunk_x * 16 + 8 - pos.x, a.chunk_z * 16 + 8 - pos.z) -
+        Math.hypot(b.chunk_x * 16 + 8 - pos.x, b.chunk_z * 16 + 8 - pos.z))[0];
+      const tx = nearest.chunk_x * 16 + 8;
+      const ty = nearest.surface_y ?? Math.round(pos.y);
+      const tz = nearest.chunk_z * 16 + 8;
+      this.printLine(`Walking to remembered village at (${tx}, ${ty}, ${tz})...`);
+      const res = await this.taskManager.registry?.executeTool?.('move_to', { x: tx, y: ty, z: tz, range: 6 }, { bot, config: this.config });
+      this.printLine(res?.ok ? `Arrived at village (${tx}, ${ty}, ${tz}).` : (res?.error || 'Could not reach village.'));
+      return { handled: true, command: 'goto_village', target: { x: tx, y: ty, z: tz } };
     }
 
     if (lower === '/villages') {

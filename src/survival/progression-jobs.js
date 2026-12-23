@@ -93,8 +93,9 @@ function progressionJob(routine, bot, counts) {
       return { id: 'stock-food-before-mining', action: food };
     }
   }
-  const ironAction = routine.harvest(bot, block => /^(?:deepslate_)?iron_ore$/.test(block.name),
-    'Mine exposed iron for the next upgrade', block => exposed(bot, block, 12));
+  const ironAction = routine.ready({ key: 'harvest:iron:cooldown' }) &&
+    routine.harvest(bot, block => /^(?:deepslate_)?iron_ore$/.test(block.name),
+      'Mine exposed iron for the next upgrade', block => exposed(bot, block, 12));
   if (ironAction) return { id: 'mine-iron', action: ironAction };
   const stairs = (bot.entity?.position?.y ?? 64) > 40 &&
     routine.ready({ key: 'iron:staircase' }) &&

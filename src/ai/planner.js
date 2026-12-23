@@ -414,7 +414,7 @@ class Planner {
       cats.add('storage');
       matchedDomain = true;
     }
-    if (/\b(build|house|home|cabin|shelter|cottage|tower|bridge|wall|roof|floor|door|window|stair|climb|climbing|foothold|scaffold|repair|fix|patch|restore|schem|tropica|blueprint|place|edit|extend|expand|upper|clear|remodel|finish|undo|rollback|revert|continue|resume)\b|roll\s+back/i.test(text)) {
+    if (/\b(build|house|home|cabin|cottage|tower|bridge|wall|roof|floor|door|window|balcony|climb|climbing|foothold|scaffold|repair|fix|patch|restore|schem|tropica|blueprint|edit|extend|expand|upper|remodel|finish|undo|rollback|revert|continue|resume)\b|roll\s+back|\b(?:add|make|install|extend|put)\s+(?:a\s+|an\s+|the\s+|some\s+)?(?:stairs?|ladder)\b/i.test(text)) {
       cats.add('building');
       if (!isCreativeMode) {
         cats.add('mining');

@@ -408,7 +408,7 @@ class ChatHandler extends EventEmitter {
       const lowerText = addr.text.toLowerCase();
       const isControlCmd =
         /^(?:say|chat)\s*:/i.test(addr.text) ||
-        ['stop', 'cancel', 'abort', 'halt', 'rerun', 'retry', 'status', 'inventory', 'inv', 'what is in your inventory?', 'stop following', 'unfollow', 'eat', 'come here', 'return to base', 'go home', 'map', 'villages', 'farm', 'help', 'tpaccept', 'tpyes'].includes(lowerText) ||
+        ['stop', 'cancel', 'abort', 'halt', 'rerun', 'retry', 'status', 'inventory', 'inv', 'what is in your inventory?', 'stop following', 'unfollow', 'eat', 'come here', 'return to base', 'go home', 'map', 'villages', 'go to village', 'farm', 'help', 'tpaccept', 'tpyes'].includes(lowerText) ||
         /^(?:follow|come\s+(?:to\s+)?)/i.test(lowerText) ||
         /^(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)?(?:accept\s+(?:my\s+|the\s+|this\s+)?(?:tp|tpa|tpahere|teleport)(?:\s+request)?|tpaccept|tpyes)(?:\s+(?:please|pls))?[?!.]*$/i.test(addr.text);
       const canPublicChat =
@@ -654,6 +654,27 @@ class ChatHandler extends EventEmitter {
         ? `Villages: ${villages.map(v => `(${v.chunk_x * 16 + 8}, ${v.surface_y ?? '?'}, ${v.chunk_z * 16 + 8})`).join(', ')}`
         : `No villages found yet in ${dim}.`);
       return { handled: true, mode: 'instant', command: 'villages', villages };
+    }
+
+    if (lower === 'go to village' && bot?.entity) {
+      const map = this.taskManager?.survivalRoutine?.worldMap;
+      const dim = bot.game?.dimension || 'overworld';
+      const villages = map?.listVillages?.(dim) || [];
+      if (!villages.length) {
+        replyInGame(`No remembered villages in ${dim} yet.`);
+        return { handled: true, mode: 'instant', command: 'go_to_village' };
+      }
+      const pos = bot.entity.position;
+      const nearest = [...villages].sort((a, b) =>
+        Math.hypot(a.chunk_x * 16 + 8 - pos.x, a.chunk_z * 16 + 8 - pos.z) -
+        Math.hypot(b.chunk_x * 16 + 8 - pos.x, b.chunk_z * 16 + 8 - pos.z))[0];
+      const tx = nearest.chunk_x * 16 + 8;
+      const ty = nearest.surface_y ?? Math.round(pos.y);
+      const tz = nearest.chunk_z * 16 + 8;
+      replyInGame(`Heading to village (${tx}, ${ty}, ${tz})...`);
+      const res = await this.registry.executeTool('move_to', { x: tx, y: ty, z: tz, range: 6 }, { bot, config: this.config, memoryManager: this.memoryManager });
+      replyInGame(res.ok ? `Arrived at village (${tx}, ${ty}, ${tz}).` : (res.error || 'Could not reach village.'));
+      return { handled: true, mode: 'instant', command: 'go_to_village', res };
     }
 
     if (lower === 'farm' && bot?.entity && this.registry?.has?.('farm_crops')) {
