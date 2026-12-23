@@ -1317,7 +1317,7 @@ function createMiningTools({ config, memoryManager, logger }) {
             for (const p of positions) {
               const key = `${p.x},${p.y},${p.z}`;
               if (skippedCoords.has(key) || unreachableMap.has(key)) continue;
-              if (isLogBlock && navigationFailure(bot, 'harvest', p)) {
+              if (navigationFailure(bot, 'harvest', p)) {
                 skippedCoords.add(key);
                 continue;
               }
@@ -1487,6 +1487,7 @@ function createMiningTools({ config, memoryManager, logger }) {
               rememberNavigationFailure(bot, 'harvest', block.position, err.code || 'HARVEST_FAILED');
             } else {
               quarantineUnreachableCluster(block.position, cooldownMs);
+              rememberNavigationFailure(bot, 'harvest', block.position, err.code || 'HARVEST_FAILED');
             }
             consecutiveFailures += 1;
             logger?.debug?.(`Skipping unreachable ${block.name} at ${block.position}: ${err.message}`);

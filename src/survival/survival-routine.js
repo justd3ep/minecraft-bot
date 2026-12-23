@@ -249,7 +249,8 @@ class SurvivalRoutine {
   requestModelRecovery(bot, reason) {
     if (!this.localProgressionEnabled || this.modelHandoffReady || this.suspended ||
         this.taskManager.activeTask || this.taskManager.queue?.length || this.taskManager.processing ||
-        bot._playerNavigationActive || bot._followingPlayerName) return;
+        bot._playerNavigationActive || bot._followingPlayerName ||
+        (isOverworld(bot) && Number.isFinite(bot.time?.timeOfDay) && bot.time.timeOfDay >= 11200 && bot.time.timeOfDay <= 23458)) return;
     const { x, y, z } = bot.entity.position.floored();
     this.recoveryContext = {
       reason, job: this.job, missingStarterItem: this.starterTarget(bot, this.counts(bot)),

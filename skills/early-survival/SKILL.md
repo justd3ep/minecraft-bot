@@ -16,9 +16,9 @@ Resume from live inventory. Keep better gear. Verify pickups.
 2. Make a bed from 3 matching sheep wool and 3 planks. Sleep at dusk in a safe Overworld bed. Shelter at night if no sheep. Sun burns exposed zombies and skeletons. Avoid creepers anytime and spiders in darkness.
 3. Mine 20-30 cobblestone. Craft stone_pickaxe, stone_axe and stone_shovel. Reserve 8 cobblestone for a furnace.
 4. Before smelting, locate a reachable or carried furnace. On FURNACE_REQUIRED, get a crafting_table and 8 cobblestone, craft furnace, verify it, then retry once.
-5. Hunt free-roaming pigs, sheep, cows, chickens, rabbits or mooshrooms. On NO_FOOD_MOBS_FOUND rescan once or forage. Use eatAfter=false. Cook the collected meat. Eat raw only in emergencies.
-6. Stock ready food before iron. Axe for trees/mobs, pickaxe for ores/stone, shovel for dirt/sand/gravel. Mine coal and iron_ore/deepslate_iron_ore -> raw_iron with stone pickaxe. Use safe stairs. Never dig straight down.
-7. Smelt raw_iron actually in inventory with coal, charcoal or wood. Verify iron_ingot gains. Get 30 for tools and armour, or 31 with iron_shovel.
-8. Craft iron_pickaxe and iron_axe. Wear iron_helmet, iron_chestplate, iron_leggings and iron_boots. Equip a shield if available.
-9. Before diamonds, verify iron-or-better pickaxe/axe, stone-or-better shovel, full worn iron-or-better armour and 20 cooked food items.
+5. Hunt wild pigs, sheep, cows, chickens, rabbits or mooshrooms (eatAfter=false). For scans use find_nearest_entity category="passive" maxDistance=64+; never pass mobs to explore_area targetBlock. Cook meat; eat raw only in emergencies.
+6. Stock food before iron. Axe=trees/mobs, pickaxe=ores/stone, shovel=dirt/sand/gravel. Mine coal & iron_ore with stone pickaxe using safe stairs; never dig straight down.
+7. Smelt raw_iron in inventory with coal, charcoal or wood. Verify iron_ingot gain (30 for tools+armour, 31 with iron_shovel).
+8. Craft iron_pickaxe/iron_axe; wear iron helmet, chestplate, leggings, boots. Equip a shield if available.
+9. Before diamonds, verify iron+ pickaxe/axe, stone+ shovel, full iron+ armour and 20 cooked foods.
 10. Mine diamonds with the iron-or-better pickaxe, finish the vein and verify the diamond gain.

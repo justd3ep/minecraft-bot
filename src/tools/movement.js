@@ -996,6 +996,15 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
             .map((n) => bot.registry.blocksByName[n]?.id)
             .filter((id) => id !== undefined);
           if (validIds.length === 0) {
+            const isMob = Boolean(bot.registry?.entitiesByName?.[cleanTarget]) ||
+              /^(?:cow|pig|sheep|chicken|rabbit|mooshroom|goat|hoglin|zombie|skeleton|spider|creeper)$/.test(cleanTarget);
+            if (isMob) {
+              return {
+                ok: false,
+                errorCode: 'MOB_NOT_A_BLOCK',
+                error: `"${targetBlock}" is a mob/entity, not a block. Use hunt_food or find_nearest_entity({ category: "passive", maxDistance: 64 }), or call explore_area without targetBlock.`,
+              };
+            }
             return {
               ok: false,
               errorCode: 'UNKNOWN_BLOCK_TYPE',
