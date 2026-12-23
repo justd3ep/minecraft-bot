@@ -3,14 +3,21 @@
 const fs = require('fs');
 const path = require('path');
 const { Vec3 } = require('vec3');
-const { scopeFor } = require('../bot/runtime-context');
 
 const chunkCoord = v => Math.floor(v / 16);
 const chunkKey = (dim, cx, cz) => `${dim}:${cx}:${cz}`;
+const worldMapScope = config => {
+  const host = String(config?.minecraft?.host || 'local').trim().toLowerCase();
+  const port = config?.minecraft?.port || 25565;
+  const epoch = String(config?.team?.worldEpoch || 'default').trim().toLowerCase() || 'default';
+  return `${host}:${port}/${epoch}`;
+};
 
 /**
  * Persistent Xaero-style fog-of-war chunk map backed by SQLite (`explored_chunks`)
  * with automatic village landmark persistence into `locations`.
+ * Scoped by server `host:port/worldEpoch` (not username) so all accounts on the
+ * same world share one map; bump TEAM_WORLD_EPOCH when the server seed changes.
  */
 class ExplorationMap {
   constructor({ memoryManager = null, config = {}, now = Date.now } = {}) {
@@ -18,7 +25,7 @@ class ExplorationMap {
     this.db = memoryManager?.db || null;
     this.config = config;
     this.now = now;
-    this.scope = String(scopeFor(config) || 'default').toLowerCase();
+    this.scope = worldMapScope(config);
     this._memoryChunks = new Map();
     this._lastChunkKey = null;
     this._lastMapDumpAt = -Infinity;
@@ -97,7 +104,10 @@ class ExplorationMap {
   rememberVillage(dimension, pos) {
     const cx = chunkCoord(pos.x);
     const cz = chunkCoord(pos.z);
-    const name = `village_${dimension}_${cx}_${cz}`;
+    const epoch = String(this.config?.team?.worldEpoch || 'default').trim().toLowerCase() || 'default';
+    const name = epoch === 'default'
+      ? `village_${dimension}_${cx}_${cz}`
+      : `village_${epoch}_${dimension}_${cx}_${cz}`;
     try {
       if (this.memory?.saveLocation) {
         this.memory.saveLocation({
@@ -107,7 +117,7 @@ class ExplorationMap {
           x: pos.x,
           y: pos.y,
           z: pos.z,
-          notes: 'Auto-saved discovered village',
+          notes: `Auto-saved discovered village (world=${this.scope})`,
         });
       }
     } catch {
@@ -256,4 +266,4 @@ class ExplorationMap {
   }
 }
 
-module.exports = { ExplorationMap, chunkCoord };
+module.exports = { ExplorationMap, chunkCoord, worldMapScope };
