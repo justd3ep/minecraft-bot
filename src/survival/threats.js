@@ -40,7 +40,7 @@ function urgentThreats(bot, survival, { attackerId } = {}) {
     if (name === 'enderman' && h.id !== attackerId) return false;
     const entity = bot.entities?.[h.id] || { position: new Vec3(h.position.x, h.position.y, h.position.z) };
     if (entity.isValid === false || entity.health === 0) { recent.delete(h.id); return false; }
-    if (h.id !== attackerId && SPIDERS.has(name) && bot.time?.isDay && !bot.isRaining) {
+    if (h.id !== attackerId && SPIDERS.has(name) && bot.time?.isDay && !bot.isRaining && h.distance > 3.5 && (bot.health ?? 20) >= 16) {
       const block = bot.blockAt?.(entity.position.floored());
       if (Math.max(block?.skyLight || 0, block?.light || 0) >= 12) return false;
     }

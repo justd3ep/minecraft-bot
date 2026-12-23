@@ -1257,7 +1257,7 @@ class SurvivalRoutine {
         this.recentAttempts = this.recentAttempts.slice(-6);
         const searching = action.key.startsWith('explore:') ||
           (this.job === 'find-village' && action.key.startsWith('village:walk:')) || action.key === 'biome:surface';
-        if (progressed) this.searchSteps = 0;
+        if (progressed || (this.job === 'mine-iron' && action.tool === 'excavate_pattern' && result.ok)) this.searchSteps = 0;
         else if (searching) this.searchSteps++;
         if (action.tool === 'craft_item') {
           const name = action.args.itemName;
