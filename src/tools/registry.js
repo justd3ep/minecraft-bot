@@ -172,7 +172,7 @@ class ToolRegistry {
       this.brain?.enabled &&
       !isNonSurvivalMode(context.bot) &&
       (this.brain.dead || context.bot?.health <= (this.config?.safety?.criticalHealthThreshold ?? 5)) &&
-      ['mine_block', 'collect_blocks', 'excavate_pattern', 'clear_area', 'place_block', 'edit_structure', 'build_blueprint', 'build_schematic', 'add_upper_floor'].includes(name)
+      ['mine_block', 'collect_blocks', 'excavate_pattern', 'clear_area', 'place_block', 'edit_structure', 'build_blueprint', 'build_schematic', 'add_upper_floor', 'farm_crops'].includes(name)
     ) {
       return {
         ok: false,

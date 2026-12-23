@@ -14,6 +14,7 @@ const { createBuildingTools } = require('./building');
 const { createSchematicTools } = require('./schematics');
 const { createStorageTools } = require('./storage');
 const { createInteractionTools } = require('./interaction');
+const { createFarmingTools } = require('./farming');
 const { createSystemTools } = require('./system');
 
 /**
@@ -50,6 +51,7 @@ function createDefaultToolRegistry({ config, logger, memoryManager, autoLearner,
     ...createSchematicTools({ config, memoryManager, logger }),
     ...createStorageTools({ config, memoryManager }),
     ...createInteractionTools({ config, memoryManager }),
+    ...createFarmingTools({ memoryManager }),
     ...createSystemTools({
       config,
       memoryManager,

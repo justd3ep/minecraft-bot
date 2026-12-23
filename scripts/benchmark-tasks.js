@@ -5,6 +5,7 @@ const { Vec3 } = require('vec3');
 const { buildConfig } = require('../src/utils/config');
 const { ToolRegistry } = require('../src/tools/registry');
 const { createBuildingTools } = require('../src/tools/building');
+const { createFarmingTools } = require('../src/tools/farming');
 const { SurvivalRoutine } = require('../src/survival/survival-routine');
 const { progressionJob } = require('../src/survival/progression-jobs');
 const { recordAdditionTargets, verifyAdditions } = require('../src/planning/addition-verifier');
@@ -389,6 +390,70 @@ async function resumeInterruptedBuild() {
   };
 }
 
+async function cropFarming() {
+  const config = buildConfig();
+  const world = new Map([
+    ['0,63,0', 'water'],
+    ['1,63,0', 'farmland'],
+    ['2,63,0', 'farmland'],
+    ['1,64,0', 'wheat'],
+    ['2,64,0', 'wheat'],
+    ['3,63,0', 'dirt'],
+  ]);
+  const inventory = { wheat_seeds: 2, wooden_hoe: 1 };
+  const bot = {
+    version: '26.1', health: 20, food: 20, game: { dimension: 'overworld' },
+    entity: { position: new Vec3(1, 64, 1) },
+    inventory: {
+      slots: [],
+      items: () => Object.entries(inventory).filter(([, c]) => c > 0).map(([name, count]) => ({ name, count })),
+    },
+    blockAt(p) {
+      const k = `${p.x},${p.y},${p.z}`;
+      const name = world.get(k) || (p.y < 63 ? 'stone' : 'air');
+      return {
+        name,
+        position: p,
+        boundingBox: ['air', 'wheat'].includes(name) ? 'empty' : 'block',
+        getProperties: () => name === 'wheat' ? { age: p.x === 1 ? '7' : '3' } : name === 'farmland' ? { moisture: '7' } : {},
+      };
+    },
+    async equip(item) { bot.heldItem = item; },
+    async dig(blk) {
+      if (blk.name === 'wheat') {
+        world.delete(`${blk.position.x},${blk.position.y},${blk.position.z}`);
+        inventory.wheat = (inventory.wheat || 0) + 1;
+        inventory.wheat_seeds = (inventory.wheat_seeds || 0) + 2;
+      }
+    },
+    async activateBlock(blk) {
+      if (blk.name === 'dirt' && bot.heldItem?.name === 'wooden_hoe') {
+        world.set(`${blk.position.x},${blk.position.y},${blk.position.z}`, 'farmland');
+      }
+    },
+    async placeBlock(ref, face) {
+      const pos = ref.position.plus(face);
+      if (bot.heldItem?.name === 'wheat_seeds' && ref.name === 'farmland') {
+        inventory.wheat_seeds--;
+        world.set(`${pos.x},${pos.y},${pos.z}`, 'wheat');
+      }
+    },
+  };
+  const registry = new ToolRegistry({ config });
+  registry.registerMany(createFarmingTools());
+  const inspect = await registry.executeTool('farm_crops', { action: 'inspect', radius: 4 }, { bot });
+  const cycle = await registry.executeTool('farm_crops', { action: 'cycle', radius: 4, maxPlots: 4 }, { bot });
+  return {
+    ok: inspect.ok && inspect.waterNearby && inspect.matureFound === 1 && inspect.growingCount === 1 &&
+      cycle.ok && cycle.harvested === 1 && cycle.replanted === 1 && cycle.tilled === 1 && cycle.planted === 2 &&
+      (cycle.itemGains.wheat || 0) >= 1,
+    deaths: 0,
+    healthLost: 0,
+    modelRequests: 0,
+    details: { harvested: cycle.harvested, tilled: cycle.tilled, planted: cycle.planted, replanted: cycle.replanted, wheatGain: cycle.itemGains.wheat || 0 },
+  };
+}
+
 function formatTable(report) {
   const lines = [
     `Task Benchmark Scoreboard (${report.passed}/${report.total} passed | ${report.totalElapsedMs}ms | deaths=${report.totalDeaths} | healthLost=${report.totalHealthLost} | llmRequests=${report.totalModelRequests})`,
@@ -409,6 +474,7 @@ async function main() {
     await runScenario('small_shelter_night', smallShelterNight),
     await runScenario('upper_floor_addition', upperFloorAddition),
     await runScenario('resume_interrupted_build', resumeInterruptedBuild),
+    await runScenario('crop_farming', cropFarming),
   ];
   const report = {
     benchmark: 'offline_task_scoreboard',
