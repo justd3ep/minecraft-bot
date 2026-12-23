@@ -1234,14 +1234,29 @@ class SurvivalRoutine {
       if (action?.tool === 'craft_item') return;
       action = null;
     }
-    if (!action && !urgent && !this.suspended && ['mine-iron', 'mine-diamond', 'stock-food'].includes(this.job)) {
+    if (!action && !urgent && !this.suspended) {
       const invItems = bot.inventory?.items?.() || [];
-      if (invItems.length >= 35 && this.ready({ key: 'inv:drop_trash' }) && this.registry?.has?.('drop_items')) {
+      if (['mine-iron', 'mine-copper', 'mine-diamond', 'stock-food', 'starter-kit', 'explore-frontier'].includes(this.job) &&
+          invItems.length >= 33 && this.ready({ key: 'inv:drop_trash' }) && this.registry?.has?.('drop_items')) {
         const trashSet = new Set(['rotten_flesh', 'spider_eye', 'poisonous_potato', 'diorite', 'andesite', 'granite', 'tuff']);
         const trash = invItems.find(i => trashSet.has(i.name) && !(this.config.safety.protectedItems || []).includes(i.name));
         if (trash) {
           action = { key: 'inv:drop_trash', label: `Free inventory space by dropping ${trash.name}`,
             tool: 'drop_items', args: { itemName: trash.name, count: trash.count } };
+        }
+      }
+      if (!action && !this.emergencyHideout && invItems.length < 33 && this.ready({ key: 'loot:pickup' }) &&
+          this.registry?.has?.('collect_items')) {
+        const VALUABLE_DROP_RE = /^(?:raw_(?:iron|copper|gold)|(?:iron|copper|gold)_ingot|diamond|coal|charcoal|emerald|shield|totem_of_undying|[a-z_]+_(?:sword|axe|pickaxe|shovel|helmet|chestplate|leggings|boots|bed))$/;
+        const loot = Object.values(bot.entities || {}).find(e => {
+          const item = e?.getDroppedItem?.();
+          return e?.name === 'item' && item && VALUABLE_DROP_RE.test(item.name) && e.position &&
+            bot.entity.position.distanceTo(e.position) <= 8;
+        });
+        if (loot) {
+          const itemName = loot.getDroppedItem().name;
+          action = { key: 'loot:pickup', label: `Collect dropped ${itemName}`,
+            tool: 'collect_items', args: { maxDistance: 8, itemName } };
         }
       }
     }

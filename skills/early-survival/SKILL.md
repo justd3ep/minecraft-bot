@@ -16,8 +16,8 @@ Resume from live inventory. Keep better gear. Verify pickups.
 2. Make a bed from 3 matching sheep wool and 3 planks. Sleep at dusk in a safe Overworld bed. Shelter at night if no sheep. Sun burns exposed zombies and skeletons. Avoid creepers anytime and spiders in darkness.
 3. Mine 20-30 cobblestone. Craft stone_pickaxe, stone_axe and stone_shovel. Reserve 8 cobblestone for a furnace.
 4. Before smelting, locate a reachable or carried furnace. On FURNACE_REQUIRED, get a crafting_table and 8 cobblestone, craft furnace, verify it, then retry once.
-5. Hunt wild pigs, sheep, cows, chickens, rabbits or mooshrooms (eatAfter=false). For scans use find_nearest_entity category="passive" maxDistance=64+; never pass mobs to explore_area targetBlock. Cook meat; eat raw only in emergencies.
-6. Stock food before iron. Axe=trees/mobs, pickaxe=ores/stone, shovel=dirt/sand/gravel. Mine coal & iron_ore with stone pickaxe using safe stairs; never dig straight down.
+5. Hunt wild pigs, sheep, cows, chickens, rabbits or mooshrooms (eatAfter=false); on NO_FOOD_MOBS_FOUND use find_nearest_entity category="passive" maxDistance=64+ (not explore_area targetBlock). Cook meat; eat raw only in emergencies.
+6. Stock food before iron. Axe=trees/mobs, pickaxe=ores/stone, shovel=dirt/sand. Mine coal and iron_ore/deepslate_iron_ore -> raw_iron with stone pickaxe, safe stairs; never dig straight down.
 7. Smelt raw_iron in inventory with coal, charcoal or wood. Verify iron_ingot gain (30 for tools+armour, 31 with iron_shovel).
 8. Craft iron_pickaxe/iron_axe; wear iron helmet, chestplate, leggings, boots. Equip a shield if available.
 9. Before diamonds, verify iron+ pickaxe/axe, stone+ shovel, full iron+ armour and 20 cooked foods.
