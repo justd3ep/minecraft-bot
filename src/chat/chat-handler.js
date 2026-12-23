@@ -658,22 +658,14 @@ class ChatHandler extends EventEmitter {
 
     if (lower === 'go to village' && bot?.entity) {
       const map = this.taskManager?.survivalRoutine?.worldMap;
-      const dim = bot.game?.dimension || 'overworld';
-      const villages = map?.listVillages?.(dim) || [];
-      if (!villages.length) {
-        replyInGame(`No remembered villages in ${dim} yet.`);
+      const target = map?.findNearestVillage?.(bot);
+      if (!target) {
+        replyInGame(`No remembered villages in ${bot.game?.dimension || 'overworld'} yet.`);
         return { handled: true, mode: 'instant', command: 'go_to_village' };
       }
-      const pos = bot.entity.position;
-      const nearest = [...villages].sort((a, b) =>
-        Math.hypot(a.chunk_x * 16 + 8 - pos.x, a.chunk_z * 16 + 8 - pos.z) -
-        Math.hypot(b.chunk_x * 16 + 8 - pos.x, b.chunk_z * 16 + 8 - pos.z))[0];
-      const tx = nearest.chunk_x * 16 + 8;
-      const ty = nearest.surface_y ?? Math.round(pos.y);
-      const tz = nearest.chunk_z * 16 + 8;
-      replyInGame(`Heading to village (${tx}, ${ty}, ${tz})...`);
-      const res = await this.registry.executeTool('move_to', { x: tx, y: ty, z: tz, range: 6 }, { bot, config: this.config, memoryManager: this.memoryManager });
-      replyInGame(res.ok ? `Arrived at village (${tx}, ${ty}, ${tz}).` : (res.error || 'Could not reach village.'));
+      replyInGame(`Heading to village (${target.x}, ${target.y}, ${target.z})...`);
+      const res = await this.registry.executeTool('move_to', { x: target.x, y: target.y, z: target.z, range: 6 }, { bot, config: this.config, memoryManager: this.memoryManager });
+      replyInGame(res.ok ? `Arrived at village (${target.x}, ${target.y}, ${target.z}).` : (res.error || 'Could not reach village.'));
       return { handled: true, mode: 'instant', command: 'go_to_village', res };
     }
 

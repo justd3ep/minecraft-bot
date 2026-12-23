@@ -147,6 +147,23 @@ class ExplorationMap {
     return [...this._memoryChunks.values()].filter(r => r.dimension === dimension && r.has_village);
   }
 
+  findNearestVillage(bot) {
+    const dim = bot?.game?.dimension || 'overworld';
+    const villages = this.listVillages(dim);
+    if (!villages.length || !bot?.entity?.position) return null;
+    const pos = bot.entity.position;
+    const nearest = [...villages].sort((a, b) =>
+      Math.hypot(a.chunk_x * 16 + 8 - pos.x, a.chunk_z * 16 + 8 - pos.z) -
+      Math.hypot(b.chunk_x * 16 + 8 - pos.x, b.chunk_z * 16 + 8 - pos.z))[0];
+    return {
+      x: nearest.chunk_x * 16 + 8,
+      y: nearest.surface_y ?? Math.round(pos.y),
+      z: nearest.chunk_z * 16 + 8,
+      biome: nearest.biome,
+      lastSeenAt: nearest.last_seen_at,
+    };
+  }
+
   getStats(dimension = 'overworld') {
     if (this._canUseDb()) {
       return this.db.prepare(
