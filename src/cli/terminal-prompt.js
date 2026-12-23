@@ -243,6 +243,8 @@ class TerminalPrompt {
           '  /map                Show the persistent explored ASCII chunk map',
           '  /villages           List all remembered village coordinates',
           '  /goto village       Walk to the closest remembered village (zero LLM)',
+          '  /death              Show the last saved death coordinates',
+          '  /goto death         Walk to the last saved death site for loot recovery',
           '  /curriculum         Show Voyager progression milestones and next suggested task',
           '  /journal [date]     Show daily work journal (optional YYYY-MM-DD date)',
           '  /learn <rule>       Save a permanent rule/shortcut to learnings.md',
@@ -403,6 +405,27 @@ class TerminalPrompt {
       const res = await this.taskManager.registry?.executeTool?.('move_to', { x: target.x, y: target.y, z: target.z, range: 6 }, { bot, config: this.config });
       this.printLine(res?.ok ? `Arrived at village (${target.x}, ${target.y}, ${target.z}).` : (res?.error || 'Could not reach village.'));
       return { handled: true, command: 'goto_village', target: { x: target.x, y: target.y, z: target.z } };
+    }
+
+    if (lower === '/death' || lower === '/goto death') {
+      const bot = this.connectionManager?.getBot();
+      const loc = this.taskManager?.survivalRoutine?.lastDeath || this.memoryManager?.getLocation?.('last_death') || null;
+      if (!loc) {
+        this.printLine('No death location recorded yet.');
+        return { handled: true, command: 'death' };
+      }
+      if (lower === '/death') {
+        this.printLine(`Last death: (${loc.x}, ${loc.y}, ${loc.z}) in ${loc.dimension || 'overworld'}${loc.at ? ` at ${loc.at}` : ''}`);
+        return { handled: true, command: 'death', target: { x: loc.x, y: loc.y, z: loc.z } };
+      }
+      if (!bot?.entity) {
+        this.printLine('Bot is offline.');
+        return { handled: true, command: 'goto_death' };
+      }
+      this.printLine(`Walking to last death site at (${loc.x}, ${loc.y}, ${loc.z})...`);
+      const res = await this.taskManager.registry?.executeTool?.('move_to', { x: loc.x, y: loc.y, z: loc.z, range: 4 }, { bot, config: this.config });
+      this.printLine(res?.ok ? `Arrived at last death site (${loc.x}, ${loc.y}, ${loc.z}).` : (res?.error || 'Could not reach death site.'));
+      return { handled: true, command: 'goto_death', target: { x: loc.x, y: loc.y, z: loc.z } };
     }
 
     if (lower === '/villages') {

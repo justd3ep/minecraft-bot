@@ -37,6 +37,12 @@ function progressionJob(routine, bot, counts) {
       tool: 'equip_item', args: { itemName: copperPiece, destination: copperSlot[0] },
       verify: () => getEquippedSlots(bot)[copperSlot[0]]?.name === copperPiece } };
   }
+  const hasShield = equipped.offHand?.name === 'shield' || (counts.shield || 0) > 0;
+  const plankCount = Object.entries(counts).reduce((sum, [n, c]) => sum + (n.endsWith('_planks') ? c : 0), 0);
+  if (!hasShield && !routine.automaticCraftingPaused && (counts.iron_ingot || 0) >= 1 && plankCount >= 6 &&
+      bot.registry?.itemsByName?.shield) {
+    return { id: 'craft-shield', action: routine.starterAction(bot, counts, 'shield') };
+  }
 
   const missing = !has('pickaxe') ? ['pickaxe', 3] : !has('axe') ? ['axe', 3] : armour?.[1];
   const reserve = Math.max(20, routine.config.safety.survivalCookedFoodReserve ?? 20);

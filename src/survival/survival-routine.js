@@ -113,7 +113,23 @@ class SurvivalRoutine {
     this.needsCookingFuel = false;
     this.pendingIron = false;
     this.needsIronFuel = false;
-    this.onDeath = () => { this.dead = true; this.campHolding = false; this.emergencyHideout = null; this.scoreboard.death(); this.interrupt(); this.survivalManager._emergencyController?.abort(); };
+    this.lastDeath = null;
+    this.onDeath = () => {
+      if (bot.entity?.position) {
+        const p = bot.entity.position.floored();
+        const dim = bot.game?.dimension || 'overworld';
+        const at = new Date(this.now()).toISOString();
+        this.lastDeath = { x: p.x, y: p.y, z: p.z, dimension: dim, at };
+        try {
+          this.memoryManager?.saveLocation?.({
+            name: 'last_death', category: 'death', dimension: dim, x: p.x, y: p.y, z: p.z,
+            notes: `Last death at ${at}`,
+          });
+        } catch { /* Best-effort death bookmark. */ }
+      }
+      this.dead = true; this.campHolding = false; this.emergencyHideout = null;
+      this.scoreboard.death(); this.interrupt(); this.survivalManager._emergencyController?.abort();
+    };
     this.onSpawn = () => {
       this.dead = false;
       this.biomeSurvey = null;
