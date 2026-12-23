@@ -422,7 +422,9 @@ class SurvivalRoutine {
     const cooking = this.cookingAction(bot, counts, mealTarget);
     if (this.ready(cooking)) return cooking;
     if (nearbyOnly) return this.huntAction(bot, counts, { urgent, nearbyOnly });
-    const table = counts.crafting_table || bot.findBlock?.({ matching: bot.registry?.blocksByName?.crafting_table?.id ?? -1, maxDistance: 8 });
+    const placedTable = !counts.crafting_table && this.ready({ key: 'station:table:unreachable' }) &&
+      bot.findBlock?.({ matching: bot.registry?.blocksByName?.crafting_table?.id ?? -1, maxDistance: 4 });
+    const table = counts.crafting_table || placedTable;
     if (!this.automaticCraftingPaused && (counts.wheat || 0) >= 3 && table && this.ready({ key: 'craft:bread' })) return { key: 'craft:bread', label: 'Craft bread from wheat', tool: 'craft_item', args: { itemName: 'bread', count: 1 } };
     const drop = Object.values(bot.entities || {}).find(e => {
       const item = e.getDroppedItem?.();
@@ -552,7 +554,9 @@ class SurvivalRoutine {
     if (!target || this.automaticCraftingPaused) return null;
     const names = Object.keys(counts);
     const craft = (itemName, count = 1) => ({ key: `craft:${itemName}`, label: `Craft ${itemName}`, tool: 'craft_item', args: { itemName, count } });
-    const table = counts.crafting_table || bot.findBlock?.({ matching: bot.registry?.blocksByName?.crafting_table?.id ?? -1, maxDistance: 8 });
+    const placedTable = !counts.crafting_table && this.ready({ key: 'station:table:unreachable' }) &&
+      bot.findBlock?.({ matching: bot.registry?.blocksByName?.crafting_table?.id ?? -1, maxDistance: 4 });
+    const table = counts.crafting_table || placedTable;
     const returnToTable = !table && this.camp.returnForStation(bot, this, 'crafting_table');
     const usesSticks = /_(?:pickaxe|axe|shovel)$/.test(target);
     const plank = names.find(n => n.endsWith('_planks') && counts[n] >= 2);
@@ -1007,7 +1011,7 @@ class SurvivalRoutine {
         this.job = 'starter-kit';
         if (this.ready(starter)) return this.run(bot, starter, false);
         const lastCode = this.craftFailureCodes?.get(starter.key);
-        if (starter.tool === 'craft_item' && lastCode !== 'MISSING_INGREDIENTS') return; // Keep the current workstation during a transient retry delay.
+        if (starter.tool === 'craft_item' && !['MISSING_INGREDIENTS', 'CRAFTING_TABLE_REQUIRED'].includes(lastCode)) return; // Keep the current workstation during a transient retry delay.
         if (starter.tool === 'craft_item' && lastCode === 'MISSING_INGREDIENTS') {
           const wood = this.treeAction(bot);
           if (this.ready(wood)) return this.run(bot, wood, false);
@@ -1300,8 +1304,11 @@ class SurvivalRoutine {
           this.failureCounts.set(action.key, count);
           const code = surfaceUnmoved ? 'SURFACE_NO_PROGRESS' : (result.errorCode || 'NO_VERIFIED_OUTPUT');
           const backoffMs = action.tool === 'eat_food' ? 3000
-            : action.tool === 'craft_item' && code === 'MISSING_INGREDIENTS' ? 5000
+            : action.tool === 'craft_item' && ['MISSING_INGREDIENTS', 'CRAFTING_TABLE_REQUIRED'].includes(code) ? 5000
             : Math.min(300000, 30000 * Math.pow(2, count - 1));
+          if (action.tool === 'craft_item' && code === 'CRAFTING_TABLE_REQUIRED') {
+            this.failures.set('station:table:unreachable', this.now() + 60000);
+          }
           if (action.routeTarget && (ROUTE_FAILURE.test(code) || deadlineExpired)) {
             if (this.routeFailures.size >= 128) this.routeFailures.delete(this.routeFailures.keys().next().value);
             this.routeFailures.set(action.key, { context: routeKey(bot, action.routeTarget), until: this.now() + backoffMs });
