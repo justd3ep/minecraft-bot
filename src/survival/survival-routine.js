@@ -728,6 +728,47 @@ class SurvivalRoutine {
     };
   }
 
+  torchAction(bot, counts) {
+    if (!this.biome?.underground || this.emergencyHideout || typeof bot.blockAt !== 'function' || typeof bot.findBlocks !== 'function') return null;
+    if (!bot.entity?.position) return null;
+    const feet = bot.entity.position.floored();
+    const blk = bot.blockAt(feet);
+    if (!blk || !/^(?:air|cave_air)$/.test(blk.name)) return null;
+    const light = Math.max(blk.light ?? 15, blk.skyLight ?? 15);
+    if (light > 7) return null;
+    const below = bot.blockAt(feet.offset(0, -1, 0));
+    if (!below || below.boundingBox !== 'block' || /water|lava|magma|cactus|fire/.test(below.name)) return null;
+    const dim = bot.game?.dimension || 'overworld';
+    if (this.memoryManager?.isProtectedPosition?.(feet, dim)?.protected) return null;
+    const existing = bot.findBlocks({
+      matching: b => Boolean(b?.name && /(?:^|_)torch$/.test(b.name)),
+      maxDistance: 8,
+      count: 1,
+    }) || [];
+    if (existing.length) return null;
+    if ((counts.torch || 0) > 0 && this.ready({ key: 'torch:place' })) {
+      return {
+        key: 'torch:place',
+        label: 'Place a torch to light the dark cave',
+        tool: 'place_block',
+        args: { blockType: 'torch', x: feet.x, y: feet.y, z: feet.z },
+        timeoutMs: 6000,
+      };
+    }
+    const hasFuel = (counts.coal || 0) > 0 || (counts.charcoal || 0) > 0;
+    if (!this.automaticCraftingPaused && hasFuel && (counts.stick || 0) > 0 && (counts.torch || 0) === 0 &&
+        this.ready({ key: 'craft:torch' })) {
+      return {
+        key: 'craft:torch',
+        label: 'Craft torches for dark caves',
+        tool: 'craft_item',
+        args: { itemName: 'torch', count: 1 },
+        timeoutMs: 8000,
+      };
+    }
+    return null;
+  }
+
   exploreAction(bot, purpose) {
     if (!bot.blockAt || !this.origin) return null;
     const radius = this.config.safety.survivalExploreRadius ?? 128;
@@ -1139,6 +1180,11 @@ class SurvivalRoutine {
       action = this.foodAction(bot, counts, { urgent });
     }
     if (!urgent && local && !action) {
+      const torch = this.torchAction(bot, counts);
+      if (torch && this.ready(torch)) {
+        this.job = 'light-cave';
+        return this.run(bot, torch, false);
+      }
       const biomeJob = this.biomeSupplyAction(bot, counts);
       if (this.ready(biomeJob?.action)) {
         this.job = biomeJob.job;

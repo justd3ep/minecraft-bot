@@ -203,35 +203,50 @@ function createCombatTools({ config, memoryManager }) {
         let bites = 0;
         const maxBites = 4;
 
-        try {
-          while ((bot.food ?? 20) < 18 && bites < maxBites) {
-            if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
-            let nextItem = null;
-            if (foodName) {
-              const norm = normalizeMinecraftName(foodName);
-              nextItem = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
-            } else {
-              nextItem = findBestFoodInInventory(bot, { allowRaw: rawAllowed });
+        const consumeOnce = async (targetItem) => {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            await bot.equip(targetItem, 'hand');
+            if (abortSignal?.aborted) return false;
+            try {
+              await bot.consume();
+              return true;
+            } catch (err) {
+              bot.deactivateItem?.();
+              if (attempt === 0 && /Promise timed out/i.test(err?.message || '') && !abortSignal?.aborted && (bot.food ?? 20) < 18) {
+                await new Promise(resolve => setTimeout(resolve, 150));
+                if (abortSignal?.aborted) return false;
+                continue;
+              }
+              throw err;
             }
-            if (!nextItem) break;
-            await bot.equip(nextItem, 'hand');
-            if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
-            await bot.consume();
-            eatenItems.push(nextItem.name);
-            bites += 1;
-            // If mock doesn't change bot.food or only 1 bite was requested via full bar (>=18), break after 1st bite
-            if (bites === 1 && bot.food === beforeFood) break;
           }
+          return false;
+        };
 
-          if (eatenItems.length === 0) {
-            await bot.equip(item, 'hand');
-            if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
-            await bot.consume();
-            eatenItems.push(item.name);
+        while ((bot.food ?? 20) < 18 && bites < maxBites) {
+          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
+          let nextItem = null;
+          if (foodName) {
+            const norm = normalizeMinecraftName(foodName);
+            nextItem = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
+          } else {
+            nextItem = findBestFoodInInventory(bot, { allowRaw: rawAllowed });
           }
-        } catch (err) {
-          bot.deactivateItem?.();
-          throw err;
+          if (!nextItem) break;
+          if (!(await consumeOnce(nextItem))) {
+            return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
+          }
+          eatenItems.push(nextItem.name);
+          bites += 1;
+          // If mock doesn't change bot.food or only 1 bite was requested via full bar (>=18), break after 1st bite
+          if (bites === 1 && bot.food === beforeFood) break;
+        }
+
+        if (eatenItems.length === 0) {
+          if (!(await consumeOnce(item))) {
+            return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
+          }
+          eatenItems.push(item.name);
         }
 
         return {
