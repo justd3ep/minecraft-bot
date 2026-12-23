@@ -212,8 +212,8 @@ function buildConfig(overrides = {}) {
       survivalVillageSearchRadius: parseNumber(env.SURVIVAL_VILLAGE_SEARCH_RADIUS, 384, { min: 32, max: 640 }),
       survivalFoodReserve: parseNumber(env.SURVIVAL_FOOD_RESERVE, 24, { min: 8, max: 128 }),
       survivalCookedFoodReserve: parseNumber(env.SURVIVAL_COOKED_FOOD_RESERVE, 20, { min: 2, max: 64 }),
-      survivalSearchRadius: parseNumber(env.SURVIVAL_SEARCH_RADIUS, 64, { min: 8, max: 128 }),
-      survivalExploreRadius: parseNumber(env.SURVIVAL_EXPLORE_RADIUS, 128, { min: 8, max: 256 }),
+      survivalSearchRadius: parseNumber(env.SURVIVAL_SEARCH_RADIUS, 128, { min: 8, max: 256 }),
+      survivalExploreRadius: parseNumber(env.SURVIVAL_EXPLORE_RADIUS, 512, { min: 8, max: 1024 }),
       survivalRoamEnabled: parseBool(env.SURVIVAL_ROAM_ENABLED, true),
       hostileDetectionRadius: parseNumber(env.HOSTILE_DETECTION_RADIUS, 32, { min: 16, max: 64 }),
       protectedItems: parseList(env.PROTECTED_ITEMS, [

@@ -456,8 +456,10 @@ class SurvivalRoutine {
     if (!urgent && !this.ready({ key: 'hunt:stall:cooldown' })) return null;
     const armed = Object.keys(counts).some(name => /_(sword|axe)$/.test(name));
     if (!urgent && !armed && !nearbyOnly && this.config.safety.survivalBootstrapEnabled !== false) return null;
-    const radius = nearbyOnly ? (armed ? 16 : 6) : 64;
-    const maxDistance = Math.min(radius, this.config.safety.survivalSearchRadius ?? 64);
+    const radius = nearbyOnly ? (armed ? 16 : 6) : 256;
+    const maxDistance = nearbyOnly
+      ? Math.min(radius, this.config.safety.survivalSearchRadius ?? 128)
+      : Math.min(256, Math.max(128, this.config.safety.survivalSearchRadius ?? 128));
     let diagnostics = {};
     const shouldTry = entity => this.ready({ key: `hunt:${entity.id}` }) && this.routeReady(bot, `hunt:${entity.id}`, entity.position);
     let animal = null;

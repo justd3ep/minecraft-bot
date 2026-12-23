@@ -433,7 +433,7 @@ function createCombatTools({ config, memoryManager }) {
           maxDistance: {
             type: 'number',
             minimum: 6,
-            maximum: 64,
+            maximum: 256,
             default: 36,
           },
           eatAfter: {

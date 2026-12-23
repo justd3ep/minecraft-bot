@@ -165,7 +165,7 @@ class ExplorationMap {
    * Pick the nearest unexplored chunk within `maxRadius` blocks of `origin`
    * (skipping chunks marked hazardous), returning a safe world waypoint step.
    */
-  pickFrontierTarget(bot, origin = null, { maxRadius = 256, minStep = 24, maxStep = 40, skip = () => false } = {}) {
+  pickFrontierTarget(bot, origin = null, { maxRadius = 512, minStep = 24, maxStep = 40, skip = () => false } = {}) {
     if (!bot?.entity?.position) return null;
     const dim = bot.game?.dimension || 'overworld';
     const feet = bot.entity.position.floored();
