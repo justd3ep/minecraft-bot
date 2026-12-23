@@ -97,6 +97,13 @@ function progressionJob(routine, bot, counts) {
     routine.harvest(bot, block => /^(?:deepslate_)?iron_ore$/.test(block.name),
       'Mine exposed iron for the next upgrade', block => exposed(bot, block, 12));
   if (ironAction) return { id: 'mine-iron', action: ironAction };
+  const needsCopperArmour = supportsCopper && Object.entries(ARMOUR).some(([slot, [type]]) => !copperOrBetterGear(type).test(equipped[slot]?.name || ''));
+  if (needsCopperArmour && (counts.raw_copper || 0) < 8 && (counts.copper_ingot || 0) < 8 &&
+      routine.ready({ key: 'harvest:copper:cooldown' })) {
+    const copperAction = routine.harvest(bot, block => /^(?:deepslate_)?copper_ore$/.test(block.name),
+      'Mine exposed copper for interim armour', block => exposed(bot, block, 10));
+    if (copperAction) return { id: 'mine-copper', action: copperAction };
+  }
   const stairs = (bot.entity?.position?.y ?? 64) > 40 &&
     routine.ready({ key: 'iron:staircase' }) &&
     routine.stoneStaircaseAction?.(bot, {

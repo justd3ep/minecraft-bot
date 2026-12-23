@@ -149,9 +149,11 @@ class SurvivalManager {
       const nearbyPack = (survival.nearbyHostiles || []).some(h =>
         h.id !== target?.id && (h.name === 'creeper' ? h.distance <= 16 : h.distance <= 20)
       );
+      const shieldedSingleMelee = Boolean(gear.equippedShield) && target && !RANGED_MOBS.has(target.name);
+      const minDefendHp = shieldedSingleMelee ? 6 : Math.max(10, this.config.safety.lowHealthThreshold);
       const canDefend = target && target.name !== 'creeper' && threats.length === 1 && !nearbyPack &&
         this.config.safety.autoDefendEnabled && this.config.safety.allowHostileCombat &&
-        (bot.health ?? 20) > Math.max(10, this.config.safety.lowHealthThreshold) && (bot.food ?? 20) > 8 && armed &&
+        (bot.health ?? 20) > minDefendHp && (bot.food ?? 20) > 8 && armed &&
         (RANGED_MOBS.has(target.name) || target.distance <= 8) &&
         (!RANGED_MOBS.has(target.name) || gear.equippedShield || ((bot.health ?? 20) >= 14 && target.distance <= 8));
       if (canDefend) {

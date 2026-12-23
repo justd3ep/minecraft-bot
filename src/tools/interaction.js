@@ -125,6 +125,22 @@ function findAdjacentSolidGroundForBed(bot, bounds) {
       if (safe(foot) && safe(head)) return { foot, head, supportBlock: bot.blockAt(foot.offset(0, -1, 0)) };
     }
   }
+  // Fallback: lateral/offset pairs and +/-1 elevation on hilly or cramped terrain.
+  for (const dy of [0, 1, -1]) {
+    for (let dx = -2; dx <= 2; dx++) {
+      for (let dz = -2; dz <= 2; dz++) {
+        if (dx === 0 && dz === 0) continue;
+        const foot = origin.offset(dx, dy, dz);
+        if (foot.equals(origin) || origin.distanceTo(foot) > 3.5) continue;
+        if (!safe(foot)) continue;
+        for (const [hx, hz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+          const head = foot.offset(hx, 0, hz);
+          if (head.equals(origin) || origin.distanceTo(head) > 4.2) continue;
+          if (safe(head)) return { foot, head, supportBlock: bot.blockAt(foot.offset(0, -1, 0)) };
+        }
+      }
+    }
+  }
   return null;
 }
 
