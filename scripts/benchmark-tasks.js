@@ -454,6 +454,49 @@ async function cropFarming() {
   };
 }
 
+async function crampedHoleRecovery() {
+  const config = buildConfig({ SURVIVAL_LOCAL_PROGRESSION_ENABLED: 'true', SURVIVAL_BOOTSTRAP_ENABLED: 'true' });
+  const world = new Map();
+  const inventory = { crafting_table: 1, cobblestone: 10, stick: 4, black_bed: 1 };
+  const bot = makeSurvivalBot(world, inventory, { timeOfDay: 3000, position: new Vec3(10, 64, 10) });
+  let clock = 50000;
+  const registry = new ToolRegistry({ config });
+  registry.executeTool = async (name) => {
+    if (name === 'craft_item') return { ok: false, errorCode: 'CRAFTING_TABLE_REQUIRED' };
+    if (name === 'go_to_surface') {
+      bot.entity.position = new Vec3(10, 70, 10);
+      return { ok: true };
+    }
+    return { ok: false, errorCode: 'UNSUPPORTED_TOOL' };
+  };
+  const routine = new SurvivalRoutine({
+    config, registry, survivalManager: { _emergencyRunning: false },
+    taskManager: mockTaskManager(), memoryManager: mockMemory(), now: () => clock,
+  });
+  routine.bot = bot;
+  routine.origin = bot.entity.position.clone();
+  routine.biome = { name: 'dripstone_caves', underground: true };
+  routine.recentAttempts = [];
+  routine.failureWarnings = new Map();
+  routine._loopBreaker = { sig: null, count: 0, escapeNeeded: false };
+
+  const craftAction = { key: 'craft:stone_pickaxe', label: 'Craft stone_pickaxe', tool: 'craft_item', args: { itemName: 'stone_pickaxe', count: 1 } };
+  for (let i = 0; i < 3; i++) await routine.run(bot, craftAction, false);
+  const cooledMs = (routine.failures.get('craft:stone_pickaxe') || 0) - clock;
+  const starterBlocked = routine.starterAction(bot, routine.counts(bot), 'stone_pickaxe') === null;
+  const escapeTriggered = routine._loopBreaker.escapeNeeded === true;
+
+  await routine.run(bot, { key: 'biome:surface:dig', label: 'Escape', tool: 'go_to_surface', args: { walkOnly: false } }, false);
+  const clearedAfterMove = routine._loopBreaker.escapeNeeded === false && routine.ready({ key: 'station:table:unreachable' });
+  return {
+    ok: cooledMs >= 300000 && starterBlocked && escapeTriggered && clearedAfterMove,
+    deaths: 0,
+    healthLost: 0,
+    modelRequests: 0,
+    details: { cooledMs, starterBlocked, escapeTriggered, clearedAfterMove },
+  };
+}
+
 function formatTable(report) {
   const lines = [
     `Task Benchmark Scoreboard (${report.passed}/${report.total} passed | ${report.totalElapsedMs}ms | deaths=${report.totalDeaths} | healthLost=${report.totalHealthLost} | llmRequests=${report.totalModelRequests})`,
@@ -475,6 +518,7 @@ async function main() {
     await runScenario('upper_floor_addition', upperFloorAddition),
     await runScenario('resume_interrupted_build', resumeInterruptedBuild),
     await runScenario('crop_farming', cropFarming),
+    await runScenario('cramped_hole_recovery', crampedHoleRecovery),
   ];
   const report = {
     benchmark: 'offline_task_scoreboard',

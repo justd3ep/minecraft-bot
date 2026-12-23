@@ -86,6 +86,7 @@ class SurvivalRoutine {
     this._noPathMoveStreak = 0;
     this._noPathMovePos = null;
     this._recentIdleSpots = [];
+    this._loopBreaker = { sig: null, count: 0, escapeNeeded: false };
     this._lastLiveViewAt = -Infinity;
     this.modelHandoffReady = false;
     this.jobProgressAt = this.now();
@@ -139,6 +140,7 @@ class SurvivalRoutine {
       this._idleAt = this.now();
       this._lastIdleNudgeAt = -Infinity;
       this._recentIdleSpots = [];
+      this._loopBreaker = { sig: null, count: 0, escapeNeeded: false };
     };
     let context = `${gameModeFrom(bot)}/${bot.game?.dimension}`;
     this.onGame = () => {
@@ -1170,9 +1172,11 @@ class SurvivalRoutine {
         args: { searchRadius: 6, walkOnly: true }, routeTarget: feet };
       const surfaceClimb = { key: 'biome:surface:dig', label: 'Dig a safe way out of the cave', tool: 'go_to_surface',
         args: { searchRadius: 8, walkOnly: false }, timeoutMs: 45000, allowDig: true, routeTarget: feet };
-      if (this.biome?.underground && (needsStarter || readyFoodPoints(bot) < (this.config.safety.survivalFoodReserve ?? 24))) {
+      if ((this.biome?.underground && (needsStarter || readyFoodPoints(bot) < (this.config.safety.survivalFoodReserve ?? 24))) ||
+          (this._loopBreaker?.escapeNeeded && !this.emergencyHideout)) {
         if (this.ready(surfaceWalk) && this.routeReady(bot, surfaceWalk.key, feet)) action = surfaceWalk;
         else if (this.ready(surfaceClimb) && this.routeReady(bot, surfaceClimb.key, feet)) action = surfaceClimb;
+        if (action) this._loopBreaker.escapeNeeded = false;
       }
       if (!action) action = this.exploreAction(bot, urgent ? 'food' : needsStarter ? 'wood' : needsSupplies ? 'food' : null);
     }
@@ -1309,13 +1313,35 @@ class SurvivalRoutine {
           const backoffMs = action.tool === 'eat_food' ? 3000
             : action.tool === 'craft_item' && (code === 'MISSING_INGREDIENTS' || needsCraftTable) ? 5000
             : Math.min(300000, 30000 * Math.pow(2, count - 1));
+          const noRoomFailure =
+            (action.tool === 'craft_item' && code === 'CRAFTING_TABLE_REQUIRED' && beforeInventory.crafting_table > 0) ||
+            (action.tool === 'smelt_item' && code === 'FURNACE_REQUIRED' && beforeInventory.furnace > 0) ||
+            code === 'NO_BED_SPACE';
+          let effectiveBackoffMs = backoffMs;
           if (action.tool === 'craft_item' && code === 'CRAFTING_TABLE_REQUIRED') {
             this.failures.set('station:table:unreachable', this.now() + (beforeInventory.crafting_table > 0 ? 30000 : 60000));
           }
+          if (noRoomFailure) {
+            this._loopBreaker ||= { sig: null, count: 0, escapeNeeded: false };
+            this._loopBreaker.escapeNeeded = true;
+          }
+          if (beforePos && bot.entity?.position && bot.entity.position.distanceTo(beforePos) < 1 && !changed) {
+            const f = bot.entity.position.floored();
+            const sig = `${action.tool}|${code}|${f.x},${f.y},${f.z}`;
+            this._loopBreaker ||= { sig: null, count: 0, escapeNeeded: false };
+            if (this._loopBreaker.sig === sig) this._loopBreaker.count += 1;
+            else { this._loopBreaker.sig = sig; this._loopBreaker.count = 1; }
+            if (this._loopBreaker.count >= 3) {
+              effectiveBackoffMs = Math.max(effectiveBackoffMs, 300000);
+              this._loopBreaker.escapeNeeded = true;
+              this._loopBreaker.count = 0;
+              this.logger?.warn?.(`[Survival] Anti-loop breaker tripped for ${action.tool} (${code}) at (${f.x},${f.y},${f.z}); cooling 5m and seeking open space.`);
+            }
+          }
           if (action.routeTarget && (ROUTE_FAILURE.test(code) || deadlineExpired)) {
             if (this.routeFailures.size >= 128) this.routeFailures.delete(this.routeFailures.keys().next().value);
-            this.routeFailures.set(action.key, { context: routeKey(bot, action.routeTarget), until: this.now() + backoffMs });
-          } else this.failures.set(action.key, this.now() + backoffMs);
+            this.routeFailures.set(action.key, { context: routeKey(bot, action.routeTarget), until: this.now() + effectiveBackoffMs });
+          } else this.failures.set(action.key, this.now() + effectiveBackoffMs);
           if (action.tool === 'hunt_food' && /bed wool/.test(action.label || '')) {
             // Avoid repeatedly cancelling active starter work when sheep wool hunts fail.
             this.failures.set('night:wool:interrupt', this.now() + 120000);
@@ -1375,6 +1401,7 @@ class SurvivalRoutine {
           if (['move_to', 'go_to_surface'].includes(action.tool) && beforePos && bot.entity?.position &&
               bot.entity.position.distanceTo(beforePos) >= 2) {
             this.failures.delete('station:table:unreachable');
+            this._loopBreaker = { sig: null, count: 0, escapeNeeded: false };
           }
           if (action.label === 'Gather nearby tree wood') {
             this.harvestStreakFailures = 0;
