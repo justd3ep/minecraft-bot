@@ -63,6 +63,8 @@ function verifyAdditions(task, bot) {
     const block = bot?.blockAt?.(new Vec3(p.x, p.y + dy, p.z));
     return block && (['air', 'cave_air', 'void_air'].includes(block.name) || block.boundingBox === 'empty');
   });
+  let bestStairLength = 0;
+  let stairHeadroomClear = false;
   for (const start of cells.values()) {
     for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
       let length = 0;
@@ -72,16 +74,32 @@ function verifyAdditions(task, bot) {
         if (!p || !headroom(p)) break;
         length++; top = p;
       }
+      if (length > bestStairLength) bestStairLength = length;
       const needsFloor = getRequestedAdditions(task.instruction).includes('floor');
       const reachesFloor = !needsFloor || floorLevels.some(y => top && y === top.y &&
         [[1, 0], [-1, 0], [0, 1], [0, -1]].some(([ox, oz]) => cells.has(`${top.x + ox},${y},${top.z + oz}`)));
-      if (length >= 3 && reachesFloor) features.stairs = true;
+      if (length >= 3 && reachesFloor) {
+        features.stairs = true;
+        stairHeadroomClear = true;
+      }
     }
   }
   const required = getRequestedAdditions(task.instruction);
+  const floorVerified = Boolean(features.floor);
+  const stairsVerified = Boolean(features.stairs);
   const complete = !task.progress?.additionOverflow && targets.length > 0 && verifiedCount === targets.length &&
     required.every(feature => features[feature]);
-  task.progress.additionVerification = { complete, expectedCount: targets.length, verifiedCount, features };
+  task.progress.additionVerification = {
+    complete,
+    expectedCount: targets.length,
+    verifiedCount,
+    features,
+    floorVerified,
+    stairsVerified,
+    floorLevels,
+    stairLength: bestStairLength,
+    stairHeadroomClear,
+  };
   return task.progress.additionVerification;
 }
 

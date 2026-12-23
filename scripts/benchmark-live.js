@@ -61,6 +61,28 @@ async function main() {
       };
     }
 
+    if (process.argv.includes('--scoreboard')) {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const Database = require('better-sqlite3');
+      const dbFile = path.resolve(defaultConfig.storage.sqliteDbPath);
+      if (fs.existsSync(dbFile)) {
+        const db = new Database(dbFile, { readonly: true });
+        try {
+          const row = db.prepare("SELECT content FROM facts WHERE key='survival_scores_v1'").get();
+          const history = row?.content ? JSON.parse(row.content) : [];
+          report.scoreboard = {
+            latestRun: history[0] || null,
+            recentRuns: history.slice(0, 5),
+          };
+        } finally {
+          db.close();
+        }
+      } else {
+        report.scoreboard = { latestRun: null, recentRuns: [] };
+      }
+    }
+
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
   } finally {
     manager.disconnect();

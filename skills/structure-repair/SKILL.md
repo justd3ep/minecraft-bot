@@ -1,7 +1,7 @@
 ---
 name: structure-repair
 description: Inspect damaged structures, protect their original design, preview exact edits, and verify repairs.
-triggers: [fix, repair, restore, damage, damaged, grief, hole, broken, incomplete, finish, patch, roof, wall, remodel, clean, debris, cluster, stairs, staircase, floor, upper, balcony, extend]
+triggers: [fix, repair, restore, damage, damaged, grief, hole, broken, incomplete, finish, patch, roof, wall, remodel, clean, debris, cluster]
 always: false
 enabled: true
 priority: 5
@@ -14,4 +14,4 @@ priority: 5
 3. For confirmed individual defects, call `edit_structure(operations, previewOnly=true)` first. Inspect every `before` and `after` block. Preserve doors, windows, stations, storage, and existing structural blocks. Gather replacement materials before clearing anything.
 4. Apply only the confirmed point `place` or `clear` operations. If the tool returns `REPAIR_DESIGN_UNVERIFIED`, stop and report what design information is missing. Do not retry the same broad fill.
 5. Re-scan the same `rescanArgs` bounds and check actual edits, `occupiedSkipped`, `missingMaterials`, and remaining defects. An intact-looking scan alone does not prove a repair happened.
-6. For requested new stairs and an upper floor, use `add_upper_floor` with confirmed house bounds and verify both additions separately.
+6. For requested new stairs and an upper floor, follow `upper-floor-and-stairs` and use `add_upper_floor` with `previewOnly=true` first.

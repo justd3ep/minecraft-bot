@@ -114,11 +114,14 @@ function createBuildingTools({ config, memoryManager, logger }) {
       description: 'Locally plan and construct straight stairs to an existing flat roof as an upper floor, preserving fixtures, a stair opening, and headroom. Preflights materials before any edits. Supply the full confirmed house bounds.',
       parameters: {
         type: 'object',
-        properties: Object.fromEntries(['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'].map((k) => [k, { type: 'integer' }])),
+        properties: {
+          ...Object.fromEntries(['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'].map((k) => [k, { type: 'integer' }])),
+          previewOnly: { type: 'boolean', description: 'When true, plan and report floorY, stair direction, steps, and missingMaterials without editing blocks.' },
+        },
         required: ['minX', 'maxX', 'minY', 'maxY', 'minZ', 'maxZ'],
         additionalProperties: false,
       },
-      async execute(bounds, { bot, task, abortSignal }) {
+      async execute({ previewOnly = false, ...bounds }, { bot, task, abortSignal }) {
         if (task && getStructureObjective(task.instruction) !== 'modify') {
           return {
             ok: false,
@@ -128,6 +131,20 @@ function createBuildingTools({ config, memoryManager, logger }) {
         }
         const plan = planUpperFloor(bot, bounds, { maxBlocks: config?.safety?.maxBuildBlocks || 400 });
         if (!plan.ok) return plan;
+        if (previewOnly) {
+          return {
+            ok: true,
+            previewOnly: true,
+            baseY: plan.baseY,
+            floorY: plan.floorY,
+            direction: plan.direction,
+            steps: plan.steps,
+            clearCount: plan.clearCount,
+            newCount: plan.newCount,
+            neededMaterials: plan.neededMaterials,
+            missingMaterials: plan.missingMaterials,
+          };
+        }
         const targetTask = task || { instruction: 'add stairs and an upper floor', progress: {} };
         targetTask.progress ||= {};
         targetTask.progress.additionBaseY = plan.baseY;

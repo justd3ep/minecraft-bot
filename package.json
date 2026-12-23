@@ -15,6 +15,7 @@
     "test:team": "node --test tests/team-*.test.js",
     "test:connection": "node scripts/test-connection.js",
     "benchmark:live": "node scripts/benchmark-live.js",
+    "benchmark:tasks": "node scripts/benchmark-tasks.js",
     "test:objective": "node scripts/run-goal.js",
     "audit:layout": "node scripts/audit-layout.js"
   },
