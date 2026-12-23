@@ -273,7 +273,7 @@ class ExperienceBrain extends EventEmitter {
     this.observeState(context.bot);
     const before = captureLearningState(context.bot);
     const safeArgs = this._clean(args || {});
-    let rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.mobType || safeArgs.filename || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
+    let rawTarget = safeArgs.blockType || safeArgs.itemName || safeArgs.outputItem || safeArgs.mobType || safeArgs.filename || safeArgs.template || safeArgs.generator || safeArgs.entityName || '';
     if (!rawTarget && name === 'mine_block' && [safeArgs.x, safeArgs.y, safeArgs.z].every(Number.isFinite) && typeof context.bot?.blockAt === 'function') {
       const blk = context.bot.blockAt(new Vec3(safeArgs.x, safeArgs.y, safeArgs.z));
       if (blk?.name && blk.name !== 'air') rawTarget = blk.name;

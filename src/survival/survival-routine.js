@@ -687,9 +687,18 @@ class SurvivalRoutine {
       .reduce((sum, [, count]) => sum + count, 0);
     if (!this.emergencyHideout && totalDisposable < Math.min(4, missing.length)) return null;
 
-    const target = missing.find(p => REPLACEABLE_RE.test(bot.blockAt(p)?.name || '') &&
+    const hasAdjacentSolid = p => [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]
+      .some(([dx, dy, dz]) => bot.blockAt(p.offset(dx, dy, dz))?.boundingBox === 'block');
+    const replaceable = p => REPLACEABLE_RE.test(bot.blockAt(p)?.name || '') &&
       !this.memoryManager?.isProtectedPosition?.(p, dim)?.protected &&
-      this.ready({ key: `hideout:place:${p}` }));
+      this.ready({ key: `hideout:place:${p}` });
+    let target = missing.find(p => hasAdjacentSolid(p) && replaceable(p));
+    // A bare 1x1 roof slot has no orthogonal neighbor; place a single lip block above one wall first.
+    if (!target && missing.length === 1 && missing[0].y === feet.y + 2) {
+      const lip = [feet.offset(1, 2, 0), feet.offset(-1, 2, 0), feet.offset(0, 2, 1), feet.offset(0, 2, -1)]
+        .find(p => hasAdjacentSolid(p) && replaceable(p));
+      if (lip) target = lip;
+    }
     if (!target) return null;
     const blockType = blockEntry[0];
     return {
@@ -1061,6 +1070,7 @@ class SurvivalRoutine {
         if (hideout?.hold) {
           this.campHolding = true;
           this.job = 'emergency-shelter';
+          this.jobProgressAt = this.now();
           return;
         }
         if (hideout && this.ready(hideout)) {
@@ -1071,6 +1081,7 @@ class SurvivalRoutine {
         if (this.emergencyHideout && !urgent && Number.isFinite(time) && time >= 12541 && time <= 23458) {
           this.campHolding = true;
           this.job = 'emergency-shelter';
+          this.jobProgressAt = this.now();
           return;
         }
       }
@@ -1160,6 +1171,7 @@ class SurvivalRoutine {
       if (!action) action = this.exploreAction(bot, urgent ? 'food' : needsStarter ? 'wood' : needsSupplies ? 'food' : null);
     }
     if (!action) {
+      if (urgent) return;
       const nudge = this.idleNudgeAction(bot, survival);
       if (nudge) return this.run(bot, nudge, false);
       return;

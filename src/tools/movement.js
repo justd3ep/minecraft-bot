@@ -840,7 +840,7 @@ function createMovementTools({ config, memoryManager, logger } = {}) {
           },
           targetBlock: {
             type: 'string',
-            description: 'Optional block/resource name to re-search on each leg and at arrival (e.g. spruce_log, iron_ore).',
+            description: 'Optional exact block name only (NOT mobs/animals), e.g. spruce_log, iron_ore.',
           },
           searchRadius: {
             type: 'integer',
