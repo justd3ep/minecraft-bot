@@ -28,12 +28,17 @@ const OBSERVATION_TOOLS = new Set([
   'find_flat_build_site',
 ]);
 
-// Initial one-time setup discovery lookups shouldn't burn scan/repair loop budget unless repeated
-const ONE_SHOT_SETUP_TOOLS = new Set([
+// Static metadata lookups remain valid when moving between coordinates.
+const STATIC_CACHE_TOOLS = new Set([
   'list_build_generators',
-  'plan_crafting_dependencies',
   'list_schematics',
   'inspect_schematic',
+]);
+
+// Initial one-time setup discovery lookups shouldn't burn scan/repair loop budget unless repeated
+const ONE_SHOT_SETUP_TOOLS = new Set([
+  ...STATIC_CACHE_TOOLS,
+  'plan_crafting_dependencies',
   'find_flat_build_site',
 ]);
 
@@ -66,7 +71,7 @@ class ToolCaller {
     onThought = null,
   }) {
     const limit = maxToolCalls ?? this.config?.ai?.maxToolCallsPerCycle ?? 8;
-    const tools = this.registry.toOpenAITools(categories);
+    const tools = this.registry.toOpenAITools(categories, { compact: this.config?.ai?.fastMode !== false });
     const workingMessages = this._trimConversation(systemPrompt, messages);
     // Persist limits across cycles; restarting a cycle must not reset spending.
     const progress = toolContext?.task
@@ -96,6 +101,14 @@ class ToolCaller {
     const observationCache = cacheOwner
       ? (this.observationCache.get(cacheOwner) || new Map()) : new Map();
     if (cacheOwner) this.observationCache.set(cacheOwner, observationCache);
+    const clearDynamicObservations = ({ keepCraftingPlan = false } = {}) => {
+      for (const k of [...observationCache.keys()]) {
+        const toolName = k.startsWith('[') ? k.slice(2, k.indexOf('"', 2)) : '';
+        if (STATIC_CACHE_TOOLS.has(toolName)) continue;
+        if (keepCraftingPlan && toolName === 'plan_crafting_dependencies') continue;
+        observationCache.delete(k);
+      }
+    };
     const executeCached = async (name, args, context) => {
       context = { ...context, toolCallerReportsFailures: true };
       if (!isObservation(name, args) || (name === 'rollback_structure_edits' && args?.previewOnly === true)) {
@@ -109,7 +122,7 @@ class ToolCaller {
       return result;
     };
     const trackResult = (name, args, result) => {
-      if (result?.ok === false && /PATH|STUCK|REACH|SURFACE|ELEVATED_WOOD|ROUTE_FAILURE/.test(result.errorCode || '')) observationCache.clear();
+      if (result?.ok === false && /PATH|STUCK|REACH|SURFACE|ELEVATED_WOOD|ROUTE_FAILURE/.test(result.errorCode || '')) clearDynamicObservations({ keepCraftingPlan: true });
       if (name === 'run_checklist' && Array.isArray(result?.stepResults)) return; // Executed checklists count their substeps individually.
       let verifiedProgress = false;
       if (['build_blueprint', 'build_schematic', 'continue_project', 'edit_structure', 'add_upper_floor', 'place_block'].includes(name)) {
@@ -133,7 +146,7 @@ class ToolCaller {
         }
       }
       if (result?.ok && this.registry.get?.(name)?.category === 'movement') {
-        observationCache.clear();
+        clearDynamicObservations({ keepCraftingPlan: true });
       }
       const isBuildMutation = ['place_block', 'edit_structure', 'build_blueprint', 'build_schematic', 'continue_project', 'add_upper_floor', 'clear_build_area'].includes(name);
       const explicitZeroBuild =
@@ -209,7 +222,7 @@ class ToolCaller {
         efficiency.failures = {};
         efficiency.repeatedObservations = 0;
         efficiency.lastProgressAt = Date.now();
-        observationCache.clear();
+        clearDynamicObservations();
       }
       if (result?.ok === false && !(isBuildMutation && madeBuildChange)) {
         if (name === 'craft_item' && ['CRAFT_RESULT_UNVERIFIED', 'CRAFT_GRID_BUSY', 'CRAFT_SYNC_TIMEOUT'].includes(result.errorCode)) {
@@ -393,7 +406,9 @@ class ToolCaller {
         };
       }
 
-      for (const tc of completion.toolCalls) {
+      const pendingCalls = completion.toolCalls;
+      let idx = 0;
+      while (idx < pendingCalls.length) {
         if (toolContext?.abortSignal?.aborted) {
           return {
             status: 'cancelled',
@@ -403,88 +418,132 @@ class ToolCaller {
           };
         }
 
-        if (totalToolCallsExecuted >= limit) {
-          const skippedResult = {
-            ok: false,
-            tool: tc.name,
-            errorCode: 'TOOL_CALL_LIMIT_REACHED',
-            error: `Reached maximum tool calls per cycle (${limit}). Stop calling tools and summarize progress or yield.`,
-          };
+        // Prefetch contiguous pure read-only observation calls in parallel while
+        // preserving exact sequential result processing and strict mutation order.
+        const isParallelizableObs = call => Boolean(
+          call && !call.parseError && !blockedReason &&
+          isObservation(call.name, call.arguments) &&
+          !(call.name === 'rollback_structure_edits' && call.arguments?.previewOnly === true)
+        );
+        let batchEnd = idx + 1;
+        if (isParallelizableObs(pendingCalls[idx])) {
+          while (
+            batchEnd < pendingCalls.length &&
+            isParallelizableObs(pendingCalls[batchEnd]) &&
+            totalToolCallsExecuted + (batchEnd - idx + 1) <= limit &&
+            (!actionObjective || efficiency.observations + (batchEnd - idx + 1) <= observationLimit)
+          ) {
+            batchEnd++;
+          }
+        }
+        const batch = pendingCalls.slice(idx, batchEnd);
+        let prefetched = null;
+        if (batch.length > 1) {
+          prefetched = await Promise.all(batch.map(call => {
+            if (this.logger) {
+              this.logger.info(`Executing tool "${call.name}" args=${JSON.stringify(call.arguments)}`);
+            }
+            return executeCached(call.name, call.arguments, toolContext);
+          }));
+        }
+
+        for (let b = 0; b < batch.length; b++) {
+          const tc = batch[b];
+          if (toolContext?.abortSignal?.aborted) {
+            return {
+              status: 'cancelled',
+              finalText: 'Cycle cancelled during tool execution.',
+              executedTools,
+              messages: workingMessages,
+            };
+          }
+
+          if (totalToolCallsExecuted >= limit) {
+            const skippedResult = {
+              ok: false,
+              tool: tc.name,
+              errorCode: 'TOOL_CALL_LIMIT_REACHED',
+              error: `Reached maximum tool calls per cycle (${limit}). Stop calling tools and summarize progress or yield.`,
+            };
+            workingMessages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              content: JSON.stringify(skippedResult),
+            });
+            continue;
+          }
+
+          totalToolCallsExecuted += 1;
+          let result;
+
+          if (prefetched) {
+            result = prefetched[b];
+          } else if (tc.parseError) {
+            result = {
+              ok: false,
+              tool: tc.name,
+              errorCode: 'MALFORMED_TOOL_ARGUMENTS',
+              error: tc.parseError,
+            };
+          } else {
+            if (this.logger) {
+              this.logger.info(`Executing tool "${tc.name}" args=${JSON.stringify(tc.arguments)}`);
+            }
+            const enrichedContext = {
+              ...toolContext,
+              executeTool: async (subName, subArgs, subCtx = toolContext) => {
+                if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(subName, subArgs)) {
+                  blockedReason = `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`;
+                }
+                if (blockedReason) {
+                  return { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason };
+                }
+                return executeCached(subName, subArgs, subCtx);
+              },
+              onSubStepResult: async ({ toolCall: subCall, result: subRes, ignoredByChecklist = false }) => {
+                trackResult(subCall.name, subCall.arguments, subRes);
+                executedTools.push({
+                  name: subCall.name,
+                  args: subCall.arguments,
+                  result: subRes,
+                  ignoredByChecklist,
+                });
+                if (typeof onToolResult === 'function') {
+                  await onToolResult({ toolCall: subCall, result: subRes, totalToolCallsExecuted });
+                }
+              },
+            };
+            if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(tc.name, tc.arguments)) {
+              blockedReason = `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`;
+            }
+            if (blockedReason) {
+              result = { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason };
+            } else {
+              result = await executeCached(tc.name, tc.arguments, enrichedContext);
+            }
+          }
+          trackResult(tc.name, tc.arguments, result);
+          if (result?.ok === false) {
+            this.logger?.warn?.(`Tool "${tc.name}" blocked (${result.errorCode || 'FAILED'}): ${result.error || result.hint || 'See tool result.'}${result.suggestedProjectId ? ` Suggested saved project: ${result.suggestedProjectId}.` : ''}`);
+          }
+
+          executedTools.push({
+            name: tc.name,
+            args: tc.arguments,
+            result,
+          });
+
+          if (typeof onToolResult === 'function') {
+            await onToolResult({ toolCall: tc, result, totalToolCallsExecuted });
+          }
+
           workingMessages.push({
             role: 'tool',
             tool_call_id: tc.id,
-            content: JSON.stringify(skippedResult),
+            content: this._truncateToolOutput(result),
           });
-          continue;
         }
-
-        totalToolCallsExecuted += 1;
-        let result;
-
-        if (tc.parseError) {
-          result = {
-            ok: false,
-            tool: tc.name,
-            errorCode: 'MALFORMED_TOOL_ARGUMENTS',
-            error: tc.parseError,
-          };
-        } else {
-          if (this.logger) {
-            this.logger.info(`Executing tool "${tc.name}" args=${JSON.stringify(tc.arguments)}`);
-          }
-          const enrichedContext = {
-            ...toolContext,
-            executeTool: async (subName, subArgs, subCtx = toolContext) => {
-              if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(subName, subArgs)) {
-                blockedReason = `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`;
-              }
-              if (blockedReason) {
-                return { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason };
-              }
-              return executeCached(subName, subArgs, subCtx);
-            },
-            onSubStepResult: async ({ toolCall: subCall, result: subRes, ignoredByChecklist = false }) => {
-              trackResult(subCall.name, subCall.arguments, subRes);
-              executedTools.push({
-                name: subCall.name,
-                args: subCall.arguments,
-                result: subRes,
-                ignoredByChecklist,
-              });
-              if (typeof onToolResult === 'function') {
-                await onToolResult({ toolCall: subCall, result: subRes, totalToolCallsExecuted });
-              }
-            },
-          };
-          if (!blockedReason && actionObjective && efficiency.observations >= observationLimit && isObservation(tc.name, tc.arguments)) {
-            blockedReason = `Stopped after ${efficiency.observations} inspection calls without a successful action. Repair/build remains unverified; review the last scan and target bounds before rerunning.`;
-          }
-          if (blockedReason) {
-            result = { ok: false, errorCode: 'NO_PROGRESS', error: blockedReason };
-          } else {
-            result = await executeCached(tc.name, tc.arguments, enrichedContext);
-          }
-        }
-        trackResult(tc.name, tc.arguments, result);
-        if (result?.ok === false) {
-          this.logger?.warn?.(`Tool "${tc.name}" blocked (${result.errorCode || 'FAILED'}): ${result.error || result.hint || 'See tool result.'}${result.suggestedProjectId ? ` Suggested saved project: ${result.suggestedProjectId}.` : ''}`);
-        }
-
-        executedTools.push({
-          name: tc.name,
-          args: tc.arguments,
-          result,
-        });
-
-        if (typeof onToolResult === 'function') {
-          await onToolResult({ toolCall: tc, result, totalToolCallsExecuted });
-        }
-
-        workingMessages.push({
-          role: 'tool',
-          tool_call_id: tc.id,
-          content: this._truncateToolOutput(result),
-        });
+        idx = batchEnd;
       }
 
       if (blockedReason) return blocked(blockedCode, blockedReason);

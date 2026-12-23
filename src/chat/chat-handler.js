@@ -408,7 +408,7 @@ class ChatHandler extends EventEmitter {
       const lowerText = addr.text.toLowerCase();
       const isControlCmd =
         /^(?:say|chat)\s*:/i.test(addr.text) ||
-        ['stop', 'cancel', 'abort', 'halt', 'rerun', 'retry', 'status', 'inventory', 'inv', 'what is in your inventory?', 'stop following', 'unfollow', 'eat', 'come here', 'return to base', 'go home', 'help', 'tpaccept', 'tpyes'].includes(lowerText) ||
+        ['stop', 'cancel', 'abort', 'halt', 'rerun', 'retry', 'status', 'inventory', 'inv', 'what is in your inventory?', 'stop following', 'unfollow', 'eat', 'come here', 'return to base', 'go home', 'map', 'villages', 'farm', 'help', 'tpaccept', 'tpyes'].includes(lowerText) ||
         /^(?:follow|come\s+(?:to\s+)?)/i.test(lowerText) ||
         /^(?:please\s+|pls\s+|can\s+you\s+|could\s+you\s+|would\s+you\s+)?(?:accept\s+(?:my\s+|the\s+|this\s+)?(?:tp|tpa|tpahere|teleport)(?:\s+request)?|tpaccept|tpyes)(?:\s+(?:please|pls))?[?!.]*$/i.test(addr.text);
       const canPublicChat =
@@ -630,9 +630,47 @@ class ChatHandler extends EventEmitter {
       }
     }
 
+    if (lower === 'map') {
+      const map = this.taskManager?.survivalRoutine?.worldMap;
+      if (!map) {
+        replyInGame('No exploration map recorded yet.');
+        return { handled: true, mode: 'instant', command: 'map' };
+      }
+      const dim = bot?.game?.dimension || 'overworld';
+      const stats = map.getStats(dim);
+      replyInGame(`Map (${dim}): ${stats.chunks || 0} explored chunks, ${stats.villages || 0} remembered villages.`);
+      return { handled: true, mode: 'instant', command: 'map', stats };
+    }
+
+    if (lower === 'villages') {
+      const map = this.taskManager?.survivalRoutine?.worldMap;
+      if (!map) {
+        replyInGame('No villages remembered yet.');
+        return { handled: true, mode: 'instant', command: 'villages' };
+      }
+      const dim = bot?.game?.dimension || 'overworld';
+      const villages = map.listVillages(dim).slice(0, 5);
+      replyInGame(villages.length
+        ? `Villages: ${villages.map(v => `(${v.chunk_x * 16 + 8}, ${v.surface_y ?? '?'}, ${v.chunk_z * 16 + 8})`).join(', ')}`
+        : `No villages found yet in ${dim}.`);
+      return { handled: true, mode: 'instant', command: 'villages', villages };
+    }
+
+    if (lower === 'farm' && bot?.entity && this.registry?.has?.('farm_crops')) {
+      const res = await this.registry.executeTool(
+        'farm_crops',
+        { action: 'cycle', radius: 12, maxPlots: 6 },
+        { bot, config: this.config, memoryManager: this.memoryManager }
+      );
+      replyInGame(res.ok
+        ? `Farm cycle: harvested ${res.harvested}, tilled ${res.tilled}, planted ${res.planted} (replanted ${res.replanted}).`
+        : (res.error || 'Nothing to farm nearby.'));
+      return { handled: true, mode: 'instant', command: 'farm_crops', res };
+    }
+
     if (lower === 'help') {
       replyInGame(
-        `Commands: ${this.config.chat.prefix} <goal or chat> | stop | status | inventory | follow me | come to me | return to base`
+        `Commands: ${this.config.chat.prefix} <goal or chat> | stop | status | inventory | follow me | come to me | return to base | map | villages | farm`
       );
       return { handled: true, mode: 'instant', command: 'help' };
     }

@@ -13,6 +13,38 @@ const { Vec3 } = require('vec3');
  * Structured tool registry with JSON Schema validation, timeouts,
  * cancellation checks, and OpenAI/OpenRouter tool definition export.
  */
+function compactText(text, maxLen) {
+  const s = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!s) return undefined;
+  const withoutExample = s.length > maxLen ? s.replace(/\s*\(e\.g\.[^)]*\)/gi, '').trim() : s;
+  const firstSentence = maxLen >= 100 ? withoutExample.match(/^.{20,}?[.!?](?=\s|$)/)?.[0] || withoutExample : withoutExample;
+  if (firstSentence.length <= maxLen) return firstSentence;
+  return firstSentence.slice(0, maxLen).replace(/\s+\S*$/, '').trim();
+}
+
+function compactSchemaNode(node) {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return node;
+  const out = {};
+  for (const [key, val] of Object.entries(node)) {
+    if (key === 'description') {
+      const shortened = compactText(val, 68);
+      if (shortened) out.description = shortened;
+    } else if (key === 'properties' && val && typeof val === 'object') {
+      out.properties = {};
+      for (const [pKey, pVal] of Object.entries(val)) {
+        out.properties[pKey] = compactSchemaNode(pVal);
+      }
+    } else if (key === 'items') {
+      out.items = compactSchemaNode(val);
+    } else if ((key === 'anyOf' || key === 'oneOf' || key === 'allOf') && Array.isArray(val)) {
+      out[key] = val.map(compactSchemaNode);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
 class ToolRegistry {
   constructor({ config, logger, brain = null } = {}) {
     this.config = config;
@@ -72,10 +104,11 @@ class ToolRegistry {
   /**
    * Export tools in OpenAI/OpenRouter chat-completions function calling format.
    */
-  toOpenAITools(categories = null) {
-    const cacheKey = Array.isArray(categories) && categories.length > 0
+  toOpenAITools(categories = null, { compact = false } = {}) {
+    const baseKey = Array.isArray(categories) && categories.length > 0
       ? [...new Set(categories)].sort().join(',')
       : '__ALL__';
+    const cacheKey = `${baseKey}|${compact ? 'c' : 'f'}`;
     if (this._openAIToolsCache.has(cacheKey)) {
       return this._openAIToolsCache.get(cacheKey);
     }
@@ -89,8 +122,8 @@ class ToolRegistry {
       type: 'function',
       function: {
         name: t.name,
-        description: t.description,
-        parameters: t.parameters,
+        description: compact ? compactText(t.description, 120) || t.name : t.description,
+        parameters: compact ? compactSchemaNode(t.parameters) : t.parameters,
       },
     }));
     this._openAIToolsCache.set(cacheKey, exported);
