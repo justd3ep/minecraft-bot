@@ -203,30 +203,35 @@ function createCombatTools({ config, memoryManager }) {
         let bites = 0;
         const maxBites = 4;
 
-        while ((bot.food ?? 20) < 18 && bites < maxBites) {
-          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
-          let nextItem = null;
-          if (foodName) {
-            const norm = normalizeMinecraftName(foodName);
-            nextItem = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
-          } else {
-            nextItem = findBestFoodInInventory(bot, { allowRaw: rawAllowed });
+        try {
+          while ((bot.food ?? 20) < 18 && bites < maxBites) {
+            if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
+            let nextItem = null;
+            if (foodName) {
+              const norm = normalizeMinecraftName(foodName);
+              nextItem = (bot.inventory?.items() || []).find((i) => normalizeMinecraftName(i.name) === norm);
+            } else {
+              nextItem = findBestFoodInInventory(bot, { allowRaw: rawAllowed });
+            }
+            if (!nextItem) break;
+            await bot.equip(nextItem, 'hand');
+            if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
+            await bot.consume();
+            eatenItems.push(nextItem.name);
+            bites += 1;
+            // If mock doesn't change bot.food or only 1 bite was requested via full bar (>=18), break after 1st bite
+            if (bites === 1 && bot.food === beforeFood) break;
           }
-          if (!nextItem) break;
-          await bot.equip(nextItem, 'hand');
-          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
-          await bot.consume();
-          eatenItems.push(nextItem.name);
-          bites += 1;
-          // If mock doesn't change bot.food or only 1 bite was requested via full bar (>=18), break after 1st bite
-          if (bites === 1 && bot.food === beforeFood) break;
-        }
 
-        if (eatenItems.length === 0) {
-          await bot.equip(item, 'hand');
-          if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
-          await bot.consume();
-          eatenItems.push(item.name);
+          if (eatenItems.length === 0) {
+            await bot.equip(item, 'hand');
+            if (abortSignal?.aborted) return { ok: false, errorCode: 'CANCELLED', error: 'Eating cancelled.' };
+            await bot.consume();
+            eatenItems.push(item.name);
+          }
+        } catch (err) {
+          bot.deactivateItem?.();
+          throw err;
         }
 
         return {

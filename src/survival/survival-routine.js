@@ -1126,9 +1126,11 @@ class SurvivalRoutine {
     const local = this.localProgressionEnabled && !this.suspended;
     if (!this.taskManager.activeTask) this.recoverCampBatch(bot);
     if (this.config.safety.autoEatEnabled !== false && urgent && findBestFoodInInventory(bot, { allowRaw })) {
-      this.job = 'eat';
-      action = { key: 'eat', label: 'Eat before hunger becomes dangerous', tool: 'eat_food', args: { allowRaw } };
-      if (!this.ready(action)) return;
+      const eatAction = { key: 'eat', label: 'Eat before hunger becomes dangerous', tool: 'eat_food', args: { allowRaw } };
+      if (this.ready(eatAction)) {
+        this.job = 'eat';
+        action = eatAction;
+      }
     } else if ((needsSupplies && (urgent || !local)) || this.pendingCooking) {
       this.job = 'stock-food';
       action = this.foodAction(bot, counts, { urgent });
@@ -1344,10 +1346,12 @@ class SurvivalRoutine {
             if (this._loopBreaker.sig === sig) this._loopBreaker.count += 1;
             else { this._loopBreaker.sig = sig; this._loopBreaker.count = 1; }
             if (this._loopBreaker.count >= 3) {
-              effectiveBackoffMs = Math.max(effectiveBackoffMs, 300000);
+              effectiveBackoffMs = action.tool === 'eat_food'
+                ? Math.max(effectiveBackoffMs, 30000)
+                : Math.max(effectiveBackoffMs, 300000);
               this._loopBreaker.escapeNeeded = true;
               this._loopBreaker.count = 0;
-              this.logger?.warn?.(`[Survival] Anti-loop breaker tripped for ${action.tool} (${code}) at (${f.x},${f.y},${f.z}); cooling 5m and seeking open space.`);
+              this.logger?.warn?.(`[Survival] Anti-loop breaker tripped for ${action.tool} (${code}) at (${f.x},${f.y},${f.z}); cooling ${Math.round(effectiveBackoffMs / 1000)}s and seeking open space.`);
             }
           }
           if (action.routeTarget && (ROUTE_FAILURE.test(code) || deadlineExpired)) {
