@@ -170,8 +170,7 @@ class ChatHandler extends EventEmitter {
 
     const botName = bot.username || this.config.minecraft.username;
     this.logger?.info?.(
-      `In-game commands: @${botName} <goal> or /msg ${botName} <goal>. Authorized players: ${
-        this.config.chat.allowAllPlayers ? 'all players' : this.config.chat.authorizedPlayers.join(', ') || '(none)'
+      `In-game commands: @${botName} <goal> or /msg ${botName} <goal>. Authorized players: ${this.config.chat.allowAllPlayers ? 'all players' : this.config.chat.authorizedPlayers.join(', ') || '(none)'
       }.`
     );
   }
