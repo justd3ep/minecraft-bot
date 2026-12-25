@@ -289,8 +289,21 @@ class BotConnectionManager extends EventEmitter {
     );
   }
 
+  _isFatalVersionError(message) {
+    return /unsupported protocol version|this server is version .+ you are using version|please specify the correct version/i.test(String(message || ''));
+  }
+
   _scheduleReconnect(reason) {
     if (this.manualStop || this.reconnectTimer) return;
+    if (this._isFatalVersionError(reason)) {
+      const latest = mineflayer.latestSupportedVersion || '26.1';
+      this._setStatus('disconnected');
+      this.logger.error(
+        `Stopping automatic reconnect: Minecraft version mismatch (${reason}). Mineflayer supports up to ${latest}; install ViaVersion/ViaBackwards on the server or switch server/MC_VERSION to a supported version.`
+      );
+      this.emit('reconnect_exhausted', { attempts: this.reconnectAttempt, reason, fatal: true });
+      return;
+    }
 
     const mc = this.config.minecraft;
     if (this.reconnectAttempt >= mc.reconnectMaxAttempts) {

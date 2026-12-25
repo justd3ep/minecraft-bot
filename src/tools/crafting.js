@@ -368,7 +368,12 @@ function createCraftingTools({ memoryManager }) {
           }
           throw craftErr;
         }
-        const after = countItem(bot, target);
+        let after = countItem(bot, target);
+        // Allow delayed Aternos set_slot inventory updates to land before failing verification.
+        for (let wait = 0; wait < 3 && after <= before && !abortSignal?.aborted; wait++) {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          after = countItem(bot, target);
+        }
         if (after <= before) return {
           ok: false, errorCode: 'CRAFT_OUTPUT_UNVERIFIED',
           error: `Crafting ${target} produced no verified inventory gain. Check crafting synchronization before retrying; ingredient consumption is not success.`,
